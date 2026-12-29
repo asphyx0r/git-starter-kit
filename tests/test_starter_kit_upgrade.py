@@ -1044,6 +1044,28 @@ print(upgrade.VERSION)
                         self.assertEqual(archive.read(member), expected)
                     self.assertEqual(list(self.root.glob(output.name + ".*.tmp")), [])
 
+    def test_archive_builders_never_publish_outputs_exceeding_the_read_limit(self):
+        archive_module = importlib.import_module("starter_kit_upgrade.archive")
+        limit = max(
+            sum(map(len, files.values())) for files in (self.base_files, self.new_files)
+        )
+        for builder in (UPGRADE.build_upgrade, UPGRADE.build_toolkit):
+            with self.subTest(builder=builder.__name__):
+                output = self.root / f"{builder.__name__}.zip"
+                arguments = argparse.Namespace(
+                    base_package=self.base_package,
+                    new_package=self.new_package,
+                    output=output,
+                    dry_run=False,
+                )
+                with (
+                    mock.patch.object(archive_module, "MAX_ARCHIVE_SIZE", limit),
+                    self.assertRaisesRegex(UPGRADE.UpgradeError, "expands beyond"),
+                ):
+                    builder(arguments)
+                self.assertFalse(output.exists())
+                self.assertEqual(list(self.root.glob(output.name + ".*.tmp")), [])
+
     def test_archive_builders_clean_temporary_files_when_publication_fails(self):
         archive_module = importlib.import_module("starter_kit_upgrade.archive")
         for command in ("build", "toolkit"):
