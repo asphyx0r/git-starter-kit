@@ -3,40 +3,9 @@
 # shellcheck disable=SC2154
 
 run_commitlint() {
-  local from_ref=""
-  local root_commit=""
-  local to_ref=""
-  local commit_count
   local commitlint_cmd
   commitlint_cmd="$(resolve_hook_node_tool commitlint)" || return
-
-  to_ref="$(resolve_audit_to_ref)" || return
-
-  if ! from_ref="$(resolve_audit_from_ref)"; then
-    from_ref=""
-  fi
-
-  if [ "$from_ref" = "$audit_all_commits_marker" ]; then
-    root_commit="$(git rev-list --max-parents=0 --reverse "$to_ref" | tail -n 1)" || return
-    git log -1 --format=%B "$root_commit" |
-      "$commitlint_cmd" --config commitlint.config.cjs || return
-    from_ref="$root_commit"
-  fi
-
-  if [ -n "$from_ref" ]; then
-    commit_count="$(git rev-list --count "$from_ref..$to_ref")" || return
-    if [ "$commit_count" -eq 0 ]; then
-      return
-    fi
-
-    "$commitlint_cmd" \
-      --config commitlint.config.cjs \
-      --from "$from_ref" \
-      --to "$to_ref" || return
-  else
-    git log -1 --format=%B "$to_ref" |
-      "$commitlint_cmd" --config commitlint.config.cjs || return
-  fi
+  run_commitlint_readonly "$commitlint_cmd"
 }
 
 run_markdown() {
@@ -155,28 +124,30 @@ run_commitlint_readonly() {
   fi
 }
 
+audit_shell_paths=(
+  .githooks/pre-commit
+  .githooks/pre-push
+  .githooks/commit-msg
+  tests/test_commit_message_validation.sh
+  tests/test_quality_hooks.sh
+  tests/test_quality_pre_commit.sh
+  tests/test_quality_pre_push.sh
+  tests/test_agent_rules_transfer.sh
+  tests/test_repository_audit.sh
+  tools/git-init.sh
+  tools/repository-audit.sh
+  tools/repository-audit/common.sh
+  tools/repository-audit/agent-rules-transfer.sh
+  tools/repository-audit/contracts.sh
+  tools/repository-audit/hooks.sh
+  tools/repository-audit/profiles.sh
+  tools/repository-audit/security.sh
+  tools/repository-audit/smoke.sh
+)
+
 run_shell_syntax_checks() {
   local shell_path
-
-  for shell_path in \
-    .githooks/pre-commit \
-    .githooks/pre-push \
-    .githooks/commit-msg \
-    tests/test_commit_message_validation.sh \
-    tests/test_quality_hooks.sh \
-    tests/test_quality_pre_commit.sh \
-    tests/test_quality_pre_push.sh \
-    tests/test_agent_rules_transfer.sh \
-    tests/test_repository_audit.sh \
-    tools/git-init.sh \
-    tools/repository-audit.sh \
-    tools/repository-audit/common.sh \
-    tools/repository-audit/agent-rules-transfer.sh \
-    tools/repository-audit/contracts.sh \
-    tools/repository-audit/hooks.sh \
-    tools/repository-audit/profiles.sh \
-    tools/repository-audit/security.sh \
-    tools/repository-audit/smoke.sh; do
+  for shell_path in "${audit_shell_paths[@]}"; do
     bash -n "${shell_path}" || return
   done
 }
@@ -184,55 +155,15 @@ run_shell_syntax_checks() {
 run_shellcheck_checks() {
   local shellcheck_cmd="$1"
   local shell_path
-
   "${shellcheck_cmd}" --version || return
-  for shell_path in \
-    .githooks/pre-commit \
-    .githooks/pre-push \
-    .githooks/commit-msg \
-    tests/test_commit_message_validation.sh \
-    tests/test_quality_hooks.sh \
-    tests/test_quality_pre_commit.sh \
-    tests/test_quality_pre_push.sh \
-    tests/test_agent_rules_transfer.sh \
-    tests/test_repository_audit.sh \
-    tools/git-init.sh \
-    tools/repository-audit.sh \
-    tools/repository-audit/common.sh \
-    tools/repository-audit/agent-rules-transfer.sh \
-    tools/repository-audit/contracts.sh \
-    tools/repository-audit/hooks.sh \
-    tools/repository-audit/profiles.sh \
-    tools/repository-audit/security.sh \
-    tools/repository-audit/smoke.sh; do
+  for shell_path in "${audit_shell_paths[@]}"; do
     "${shellcheck_cmd}" "${shell_path}" || return
   done
 }
 
 run_shfmt_checks() {
   local shfmt_cmd="$1"
-
-  "${shfmt_cmd}" -d -i 2 \
-    tests/test_commit_message_validation.sh \
-    tests/test_quality_hooks.sh \
-    tests/test_quality_pre_commit.sh \
-    tests/test_quality_pre_push.sh || return
-  "${shfmt_cmd}" -d -i 2 tools/git-init.sh || return
-  "${shfmt_cmd}" -d -i 2 \
-    .githooks/commit-msg \
-    .githooks/pre-commit \
-    .githooks/pre-push || return
-  "${shfmt_cmd}" -d -i 2 \
-    tests/test_agent_rules_transfer.sh \
-    tests/test_repository_audit.sh \
-    tools/repository-audit.sh \
-    tools/repository-audit/agent-rules-transfer.sh \
-    tools/repository-audit/common.sh \
-    tools/repository-audit/contracts.sh \
-    tools/repository-audit/hooks.sh \
-    tools/repository-audit/profiles.sh \
-    tools/repository-audit/security.sh \
-    tools/repository-audit/smoke.sh || return
+  "${shfmt_cmd}" -d -i 2 "${audit_shell_paths[@]}"
 }
 
 run_python_coverage() {
