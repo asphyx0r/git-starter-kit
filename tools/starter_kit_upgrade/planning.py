@@ -513,10 +513,12 @@ def exact_release_alignment(plan: dict[str, Any]) -> str:
 
 
 def operational_compliance(
-    plan: dict[str, Any], target_state_current: bool = False
+    plan: dict[str, Any], target_state_current: bool | None = None
 ) -> str:
+    if target_state_current is None:
+        target_state_current = plan["provenance"] == "target"
     actions = {action["action"] for action in plan["actions"]}
-    if (not target_state_current and plan["provenance"] != "target") or any(
+    if not target_state_current or any(
         action.startswith("conflict-") for action in actions
     ):
         return "NON_COMPLIANT"
@@ -544,22 +546,20 @@ def target_adoption_is_current(
     starter = adoption.get("starterKit")
     target_starter = manifest["target"]["provenance"].get("starterKit")
     evidence_commit = adoption.get("repositoryCommit")
-    evidence_is_ancestor = (
-        isinstance(evidence_commit, str)
+    current = (
+        type(adoption.get("schemaVersion")) is int
+        and adoption["schemaVersion"] == 2
+        and adoption.get("baseArchiveSha256") == manifest["target"]["archiveSha256"]
+        and isinstance(starter, dict)
+        and isinstance(target_starter, dict)
+        and starter == target_starter
+        and isinstance(adoption.get("acceptedFiles"), dict)
+        and isinstance(evidence_commit, str)
         and bool(evidence_commit)
         and run_git(
             root, "merge-base", "--is-ancestor", evidence_commit, "HEAD"
         ).returncode
         == 0
-    )
-    current = (
-        adoption.get("schemaVersion") == 2
-        and adoption.get("baseArchiveSha256") == manifest["target"]["archiveSha256"]
-        and isinstance(starter, dict)
-        and isinstance(target_starter, dict)
-        and starter == target_starter
-        and evidence_is_ancestor
-        and isinstance(adoption.get("acceptedFiles"), dict)
     )
     expected_accepted_files: dict[str, str] = {}
     if current:
