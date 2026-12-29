@@ -338,8 +338,9 @@ default_project_configuration = _local_default
 $sourceRoot = (Get-Item -LiteralPath $env:QUALIFICATION_SOURCE -Force).FullName
 foreach ($reference in @('v9.0.0', 'preview')) {
     $targetRoot = (Get-Item -LiteralPath (Join-Path $PSScriptRoot $reference) -Force).FullName
+    $inventory = Get-GitFileInventory -Repository $sourceRoot -RepositoryReference $reference -Commit HEAD
     Copy-ProjectTemplate -SourceRoot $sourceRoot `
-        -TargetRoot $targetRoot `
+        -TargetRoot $targetRoot -Inventory $inventory `
         -RepositoryReference $reference -SnapshotRoot $env:QUALIFICATION_SNAPSHOT
 }
 """,
@@ -468,6 +469,21 @@ foreach ($reference in @('v9.0.0', 'preview')) {
                         repository_root=repository,
                         repository_ref=reference,
                         powershell_executable=host,
+                        upstream_override=r"""
+$gitLine = ${function:Invoke-GitLine}
+$script:treeReads = 0
+$script:hashBatches = 0
+function Invoke-GitLine {
+    param([string[]]$Arguments, [switch]$Raw)
+    if ($Arguments -contains 'ls-tree' -and ++$script:treeReads -gt 1) {
+        throw 'Package assembly read the Git tree more than once'
+    }
+    if ($Arguments -contains 'hash-object' -and ++$script:hashBatches -gt 2) {
+        throw 'Package assembly hashed files individually'
+    }
+    & $gitLine @PSBoundParameters
+}
+""",
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     with zipfile.ZipFile(output / "existing.zip") as archive:
