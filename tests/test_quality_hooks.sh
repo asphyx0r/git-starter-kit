@@ -243,6 +243,40 @@ if [[ "${1:-}" == --selection ]]; then
   if run_hook_affected_tests "${selected_root}" false true '' false ''; then
     fail 'empty mandatory shell selection silently passed'
   fi
+  (
+    repository_root="${test_temp}/removed tests"
+    mkdir -p "${repository_root}/tests"
+    initialize_fixture "${repository_root}"
+    cd "${repository_root}"
+    export QUALITY_REMAINING_TRACE="${test_temp}/remaining.trace"
+    printf 'raise AssertionError("deleted test executed")\n' >tests/test_git_init.py
+    cat >tests/test_remaining.py <<'PYTHON'
+import os
+import unittest
+
+
+class Remaining(unittest.TestCase):
+    def test_selected(self):
+        with open(os.environ["QUALITY_REMAINING_TRACE"], "a", newline="\n") as trace:
+            trace.write("python\n")
+PYTHON
+    cat >tests/test_quality_hooks.sh <<'SHELL_TEST'
+printf '%s\n' "$0" >>"$QUALITY_REMAINING_TRACE"
+SHELL_TEST
+    cp tests/test_quality_hooks.sh tests/test_remaining.sh
+    git add tests
+    git commit -q -m 'test: add original modules'
+    before="$(git rev-parse HEAD)"
+    git rm -q tests/test_git_init.py
+    git mv tests/test_quality_hooks.sh tests/test_renamed.sh
+    git commit -q -m 'test: remove and rename modules'
+    after="$(git rev-parse HEAD)"
+    printf 'refs/heads/main %s refs/heads/main %s\n' "${after}" "${before}" |
+      run_hook_pre_push origin example
+    printf '%s\n' python tests/test_remaining.sh tests/test_renamed.sh >"${test_temp}/expected.trace"
+    cmp -s "${test_temp}/expected.trace" "${QUALITY_REMAINING_TRACE}" ||
+      fail 'deletion and rename did not run the remaining test suites once'
+  )
   printf '%s\n' 'PASS: centralized affected-check selection'
   exit 0
 fi

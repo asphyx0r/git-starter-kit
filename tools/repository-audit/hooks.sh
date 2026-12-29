@@ -804,8 +804,29 @@ run_hook_commit_msg() (
 list_hook_push_changes() {
   local local_object_id="$1"
   local remote_object_id="$2"
-  git diff --no-renames --name-only -z \
+  git diff --no-renames --name-status -z \
     "${remote_object_id}..${local_object_id}" --
+}
+
+remaining_hook_tests() {
+  local root="$1" extension="$2" inventory="$3"
+  local path modules=''
+  git -C "${root}" ls-files -z -- ":(glob)tests/test_*.${extension}" >"${inventory}" || return
+  while IFS= read -r -d '' path; do
+    if [[ ! "${path}" =~ ^tests/test_[A-Za-z0-9_]+\.(py|sh)$ || ! -f "${root}/${path}" ]]; then
+      printf 'pre-push: invalid remaining test: %s\n' "${path}" >&2
+      return 1
+    fi
+    modules="${modules:+${modules} }${path#tests/}"
+  done <"${inventory}"
+  if [[ -z "${modules}" ]]; then
+    printf 'pre-push: no remaining %s tests.\n' "${extension}" >&2
+    return 1
+  fi
+  if [[ "${extension}" == py ]]; then
+    modules='*'
+  fi
+  printf '%s\n' "${modules}"
 }
 
 merge_hook_test_update() {
@@ -1068,6 +1089,7 @@ run_hook_pre_push() (
   local -a test_shell_modules=()
   local -a test_python_modules=()
   local -a test_workflow_flags=()
+  local deleted_test_families=''
   local -a release_updates=()
   local hook_selection_scope=source
 
@@ -1101,8 +1123,12 @@ run_hook_pre_push() (
         change_status=$?
         return "${change_status}"
       fi
-      while IFS= read -r -d '' changed_path; do
+      while IFS= read -r -d '' change_status; do
+        IFS= read -r -d '' changed_path || return 1
         classify_hook_path "${changed_path}"
+        if [[ "${change_status}" == D && "${changed_path}" =~ ^tests/test_[^/]*\.(py|sh)$ ]]; then
+          deleted_test_families+=" ${local_object_id}.${BASH_REMATCH[1]}"
+        fi
       done <"${changes_path}"
     fi
     merge_hook_test_update \
@@ -1154,6 +1180,15 @@ run_hook_pre_push() (
       printf 'Core validation scope: %s (pushed revision %s)\n' \
         "${pushed_scope}" "${test_object_ids[update_index]}"
       if [[ "${pushed_scope}" == source ]]; then
+        # A rename is a deletion and an addition. Rebuild only the affected family.
+        local pushed_oid="${test_object_ids[update_index]}"
+        local inventory="${hook_temp}/remaining"
+        if [[ "${deleted_test_families} " == *" ${pushed_oid}.py "* ]]; then
+          test_python_modules[update_index]="$(remaining_hook_tests "${validated_hook_root}" py "${inventory}")" || return
+        fi
+        if [[ "${deleted_test_families} " == *" ${pushed_oid}.sh "* ]]; then
+          test_shell_modules[update_index]="$(remaining_hook_tests "${validated_hook_root}" sh "${inventory}")" || return
+        fi
         run_hook_affected_tests \
           "${validated_hook_root}" \
           "${test_python_flags[update_index]}" \
