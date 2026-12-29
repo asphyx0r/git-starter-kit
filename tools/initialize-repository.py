@@ -321,15 +321,13 @@ def main() -> int:
     )
     try:
         root = args.path.resolve()
-        if args.dry_run:
-            if args.operation == "prepare":
-                validate_tag(args.tag)
+        if args.dry_run or args.operation == "validate":
+            validate_tag(args.tag)
             validate(root)
-            print(
-                f"Dry run: prepare system text and release artifacts from the main index for {args.tag}."
-            )
-        elif args.operation == "validate":
-            validate(root)
+            if args.dry_run:
+                print(
+                    f"Dry run: prepare system text and release artifacts from the main index for {args.tag}."
+                )
         else:
             release_date = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             prepare_index(root, args.tag, release_date)

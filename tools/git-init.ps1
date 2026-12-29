@@ -400,7 +400,7 @@ if ([string]::IsNullOrWhiteSpace($path)) {
     throw "--path is required."
 }
 
-if ([string]::IsNullOrWhiteSpace($tag) -or $tag -notmatch $SemVerTagPattern) {
+if ([string]::IsNullOrWhiteSpace($tag) -or $tag -cnotmatch $SemVerTagPattern) {
     throw "--tag must be a SemVer tag prefixed with v, for example v1.0.0."
 }
 

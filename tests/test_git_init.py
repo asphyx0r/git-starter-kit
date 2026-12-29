@@ -155,6 +155,17 @@ class InitializerTests(unittest.TestCase):
             for path in self.root.rglob("*")
         }
 
+    @unittest.skipUnless(POWERSHELL, "PowerShell is required")
+    def test_powershell_rejects_uppercase_tag_prefix_before_confirmation(self):
+        before = self.snapshot()
+        for options in (("--dry-run",), ()):
+            with self.subTest(options=options):
+                result = self.run_initializer("powershell", "--tag", "V1.2.3", *options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("SemVer", result.stderr)
+                self.assertEqual(self.snapshot(), before)
+                self.assertNotIn("Initialize Git using", result.stdout)
+
     def test_invalid_helper_tags_preserve_files_index_and_modes(self):
         self.git("init", "--quiet", "--initial-branch=main")
         self.git("add", "--", "README.md")

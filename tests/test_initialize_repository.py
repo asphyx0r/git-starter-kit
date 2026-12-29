@@ -149,6 +149,15 @@ class PackageInitializerTests(unittest.TestCase):
         ):
             INITIALIZER.load_inventory(self.root)
 
+    def test_validate_rejects_invalid_tag_before_git_initialization(self):
+        before = self.fixture.snapshot()
+        for options in ((), ("--dry-run",)):
+            with self.subTest(options=options):
+                code, _, error = self.cli("validate", "--tag", "V1.2.3", *options)
+                self.assertEqual(code, 1)
+                self.assertIn("SemVer", error)
+                self.assertEqual(self.fixture.snapshot(), before)
+
     def test_application_source_blocks_initial_system_commit(self):
         self.fixture.write("app/value.py", "value = 42\n")
         before = self.fixture.snapshot()
