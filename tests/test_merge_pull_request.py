@@ -781,10 +781,17 @@ class MergePullRequestTests(unittest.TestCase):
 
     def test_pull_request_requires_repository_audit_from_pull_request(self):
         for diagnostic, checks in (
-            ("Repository audit", []),
+            ("Repository audit.*missing", []),
             (
                 "pull_request",
                 [dict(valid_checks()[0], event="workflow_dispatch")],
+            ),
+            (
+                "wrong workflow identity",
+                [
+                    dict(valid_checks()[0], event="workflow_dispatch"),
+                    dict(valid_checks()[0], workflow="Other workflow"),
+                ],
             ),
         ):
             with self.subTest(diagnostic=diagnostic):

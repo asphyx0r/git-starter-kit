@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -405,6 +406,13 @@ def build_upgrade(args: argparse.Namespace, journal: RunJournal | None = None) -
             archive.writestr(UPGRADE_MANIFEST_PATH, write_json(manifest))
             for path, content in sorted(payload.items()):
                 archive.writestr(path, content)
+        if journal is not None:
+            journal.phase("post-verification", "START")
+        verified_manifest, verified_files = load_upgrade(temporary_path)
+        if verified_manifest["target"]["provenance"] != new_provenance:
+            raise UpgradeError("Created upgrade target provenance is inconsistent.")
+        if journal is not None:
+            journal.phase("post-verification", "END")
         _publish_archive(temporary_path, output_path)
     finally:
         if temporary_path is not None and temporary_path.exists():
@@ -417,13 +425,8 @@ def build_upgrade(args: argparse.Namespace, journal: RunJournal | None = None) -
             f"path={output_path} action=CREATE_UPGRADE_ARCHIVE",
         )
         journal.phase("artifact-write", "END")
-        journal.phase("post-verification", "START")
-    verified_manifest, verified_files = load_upgrade(output_path)
-    if verified_manifest["target"]["provenance"] != new_provenance:
-        raise UpgradeError("Created upgrade target provenance is inconsistent.")
     log_archive_contents(journal, "created-upgrade", output_path, verified_files)
     if journal is not None:
-        journal.phase("post-verification", "END")
         journal.set_outcome("ARTIFACT_CREATED", "ARTIFACT_COMPLIANT", "NOT_APPLICABLE")
     print(f"Created cumulative upgrade package: {output_path}")
     return 0
@@ -545,14 +548,45 @@ system temporary directory.
             delete=False,
         ) as temporary:
             temporary_path = Path(temporary.name)
-        with zipfile.ZipFile(
-            temporary_path, "w", compression=zipfile.ZIP_DEFLATED
-        ) as archive:
-            archive.write(script_path, script_path.name)
-            for member, source in package_members.items():
-                archive.write(source, member)
-            archive.write(package_path, f"packages/{package_path.name}")
-            archive.writestr("README.md", readme.encode("utf-8"))
+        with zipfile.ZipFile(temporary_path, "w") as archive:
+            # ZipInfo uses the ZIP epoch instead of checkout or build timestamps.
+            for member, source in (
+                (script_path.name, script_path),
+                *package_members.items(),
+                (f"packages/{package_path.name}", package_path),
+            ):
+                info = zipfile.ZipInfo(member)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o100644 << 16
+                with source.open("rb") as stream, archive.open(info, "w") as target:
+                    shutil.copyfileobj(stream, target)
+            archive.writestr(
+                zipfile.ZipInfo("README.md"),
+                readme.encode("utf-8"),
+                zipfile.ZIP_DEFLATED,
+            )
+        if journal is not None:
+            journal.phase("post-verification", "START")
+        verified_files = read_archive(temporary_path)
+        expected_members = {
+            script_path.name,
+            *package_members,
+            f"packages/{package_path.name}",
+            "README.md",
+        }
+        if set(verified_files) != expected_members:
+            raise UpgradeError("Created toolkit contains unexpected members.")
+        if verified_files[script_path.name] != script_path.read_bytes():
+            raise UpgradeError("Created toolkit contains an invalid updater.")
+        for member, source in package_members.items():
+            if verified_files[member] != source.read_bytes():
+                raise UpgradeError(
+                    f"Created toolkit contains an invalid module: {member}"
+                )
+        if verified_files[f"packages/{package_path.name}"] != package_path.read_bytes():
+            raise UpgradeError("Created toolkit contains an invalid full package.")
+        if journal is not None:
+            journal.phase("post-verification", "END")
         _publish_archive(temporary_path, output_path)
     finally:
         if temporary_path is not None and temporary_path.exists():
@@ -564,26 +598,8 @@ system temporary directory.
             f"path={output_path} action=CREATE_TOOLKIT_ARCHIVE",
         )
         journal.phase("artifact-write", "END")
-        journal.phase("post-verification", "START")
-    verified_files = read_archive(output_path)
-    expected_members = {
-        script_path.name,
-        *package_members,
-        f"packages/{package_path.name}",
-        "README.md",
-    }
-    if set(verified_files) != expected_members:
-        raise UpgradeError("Created toolkit contains unexpected members.")
-    if verified_files[script_path.name] != script_path.read_bytes():
-        raise UpgradeError("Created toolkit contains an invalid updater.")
-    for member, source in package_members.items():
-        if verified_files[member] != source.read_bytes():
-            raise UpgradeError(f"Created toolkit contains an invalid module: {member}")
-    if verified_files[f"packages/{package_path.name}"] != package_path.read_bytes():
-        raise UpgradeError("Created toolkit contains an invalid full package.")
     log_archive_contents(journal, "created-toolkit", output_path, verified_files)
     if journal is not None:
-        journal.phase("post-verification", "END")
         journal.set_outcome("ARTIFACT_CREATED", "ARTIFACT_COMPLIANT", "NOT_APPLICABLE")
     print(f"Created upgrade toolkit: {output_path}")
     return 0

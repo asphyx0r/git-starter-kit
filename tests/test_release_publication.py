@@ -105,6 +105,8 @@ if method == "POST":
     assets.append({"id": max((asset["id"] for asset in assets), default=100) + 1, "name": name, "state": "uploaded",
                    "size": len(content), "digest": "sha256:" + hashlib.sha256(content).hexdigest()})
     response = assets[-1]
+    if state.get("move_after_upload"):
+        state["tag_commit"] = "c" * 40
 elif method == "DELETE":
     asset_id = int(endpoint.rsplit("/", 1)[1])
     asset = next(asset for asset in assets if asset["id"] == asset_id)
@@ -120,6 +122,16 @@ elif method == "PATCH":
     assert args[args.index("-F") + 1] == "prerelease=false", args
     release["prerelease"] = False
     response = release
+elif endpoint == "repos/fixture/repo/git/ref/tags/v1.2.3":
+    target = {"type": "commit", "sha": state["tag_commit"]}
+    if state.get("annotated"):
+        target = {"type": "tag", "sha": "b" * 40}
+    if state.get("move_tag_at") == state.get("asset_reads", 0):
+        target = {"type": "commit", "sha": "c" * 40}
+    response = {"ref": "refs/tags/v1.2.3", "object": target}
+elif endpoint == "repos/fixture/repo/git/tags/" + "b" * 40:
+    response = {"sha": "b" * 40, "tag": "v1.2.3",
+                "object": {"type": "commit", "sha": state["tag_commit"]}}
 elif "/releases/assets/" in endpoint:
     asset_id = int(endpoint.rsplit("/", 1)[1])
     response = next(asset for asset in assets if asset["id"] == asset_id)
@@ -178,6 +190,7 @@ class ReleasePublicationTests(unittest.TestCase):
             (self.payload / name).write_bytes(content)
         self.state_path = self.root / "state.json"
         self.state = {
+            "tag_commit": "a" * 40,
             "release": {
                 "id": 42,
                 "tag_name": "v1.2.3",
@@ -226,6 +239,8 @@ class ReleasePublicationTests(unittest.TestCase):
             API_STATE=str(self.state_path),
             GH_REPO="fixture/repo",
             RELEASE_TAG="v1.2.3",
+            RELEASE_SHA="a" * 40,
+            RELEASE_ID="42",
             EVENT_NAME=self.event_name,
             PRERELEASE=self.prerelease,
             TRANSFER_ROOT=str(self.payload),
@@ -383,6 +398,103 @@ class ReleasePublicationTests(unittest.TestCase):
                 self.assertNotEqual(self.invoke().returncode, 0)
                 self.assertEqual(self.mutations(), [])
 
+    def test_release_checks_pin_identity_for_publication(self):
+        check = step_script(
+            "release-package",
+            "release-checks",
+            "Require successful release event workflows",
+        )
+        stubs = r"""
+timeout() {
+  case "$4" in
+    repos/fixture/repo/releases/tags/v1.2.3) printf '42\t2026-10-16T00:00:00Z\n' ;;
+    repos/fixture/repo/actions/workflows/*.yml) echo 123 ;;
+    *) return 92 ;;
+  esac
+}
+python() {
+  [[ "$*" == *"--sha $RELEASE_SHA --ref $RELEASE_TAG --created-after 2026-10-16T00:00:00Z"* ]]
+}
+"""
+        for event, event_id, sha, success in (
+            ("release", "42", "a" * 40, True),
+            ("release", "43", "a" * 40, False),
+            ("release", "42", "c" * 40, False),
+            ("workflow_dispatch", "", "c" * 40, True),
+        ):
+            with self.subTest(event=event, event_id=event_id, sha=sha):
+                output = self.root / "output"
+                output.write_text("", encoding="utf-8")
+                result = subprocess.run(
+                    [BASH, "--noprofile", "--norc", "-c", stubs + check],
+                    env=dict(
+                        isolated_environment(self.root),
+                        GITHUB_EVENT_NAME=event,
+                        GITHUB_SHA=sha,
+                        GITHUB_OUTPUT=output.as_posix(),
+                        EVENT_RELEASE_ID=event_id,
+                        RELEASE_TAG="v1.2.3",
+                        RELEASE_SHA="a" * 40,
+                        GH_REPO="fixture/repo",
+                    ),
+                    cwd=self.root,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                self.assertEqual(
+                    output.read_text(), "release_id=42\n" if success else ""
+                )
+
+    def test_recreated_release_is_rejected_before_publication(self):
+        self.state["release"]["id"] = 43
+        result = self.invoke()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("release identity changed", result.stderr)
+        self.assertEqual(self.mutations(), [])
+
+    def test_only_the_built_commit_can_be_published(self):
+        for annotated in (False, True):
+            with self.subTest(annotated=annotated):
+                self.state.update(annotated=annotated, tag_commit="c" * 40, trace=[])
+                result = self.invoke()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("tag target changed", result.stderr)
+                self.assertEqual(self.mutations(), [])
+
+    def test_annotated_tag_resolves_to_the_built_commit(self):
+        self.state["annotated"] = True
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            ["GET", "repos/fixture/repo/git/tags/" + "b" * 40], self.state["trace"]
+        )
+
+    def test_tag_move_after_inspection_prevents_deletion_and_promotion(self):
+        for phase in (1, 2):
+            with self.subTest(listing=phase):
+                assets = (
+                    [self.asset("package.zip", state="starter", size=0)]
+                    if phase == 1
+                    else [self.asset(name) for name in self.content]
+                )
+                self.state.update(
+                    move_tag_at=phase, assets=assets, trace=[], asset_reads=0
+                )
+                result = self.invoke()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("tag target changed", result.stderr)
+                self.assertEqual(self.mutations(), [])
+                self.assertEqual(self.state["asset_reads"], phase)
+
+    def test_tag_move_between_uploads_stops_the_remaining_writes(self):
+        self.state["move_after_upload"] = True
+        result = self.invoke()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tag target changed", result.stderr)
+        self.assertEqual([method for method, _ in self.mutations()], ["POST"])
+
     def test_exact_release_identity_and_published_status_are_revalidated(self):
         for changes in (
             {"id": 43},
@@ -403,7 +515,7 @@ class ReleasePublicationTests(unittest.TestCase):
 
     def test_release_change_after_upload_prevents_promotion(self):
         self.state.update(
-            release_changed={"tag_name": "v9.9.9"}, release_changed_after=2
+            release_change={"tag_name": "v9.9.9"}, release_change_at="listing"
         )
         self.assertNotEqual(self.invoke().returncode, 0)
         self.assertEqual(len(self.state["assets"]), 3)

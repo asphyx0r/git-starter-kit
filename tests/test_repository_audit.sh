@@ -44,7 +44,7 @@ run_nested_failure_checks() (
   )
   : >"${trace}"
   (
-    git() { printf '%s\n' first.ps1 second.ps1; }
+    git() { printf '%s\0' first.ps1 second.ps1; }
     failing_node() {
       printf 'node\n' >>"${trace}"
       return 23
@@ -52,6 +52,28 @@ run_nested_failure_checks() (
     check_powershell_line_endings failing_node || status=$?
     ((status == 23)) || fail 'actual line-ending helper ignored its intermediate Node failure'
     [[ "$(wc -l <"${trace}")" == 1 ]] || fail 'line-ending helper continued after failure'
+  )
+  (
+    git() {
+      printf 'partial.ps1\0'
+      return 23
+    }
+    check_powershell_line_endings true || status=$?
+    ((status == 23)) || fail 'line-ending helper ignored Git listing failure'
+  )
+  (
+    local fixture="${test_temp}/ps-paths" path='préparation [locale].ps1'
+    git init -q "${fixture}"
+    cd "${fixture}"
+    git config core.quotePath true
+    printf 'exit 0\r\n' >"${path}"
+    git add -- ./*.ps1
+    check_powershell_line_endings node || fail 'valid accented PowerShell path was misread'
+    printf 'exit 0\n' >"${path}"
+    if check_powershell_line_endings node 2>"${trace}"; then
+      fail 'LF in the accented PowerShell path was ignored'
+    fi
+    grep -F "uniform CRLF: ${path}" "${trace}" >/dev/null || fail 'PowerShell diagnostic lost the path'
   )
   (
     resolve_command() { return 23; }
@@ -201,6 +223,35 @@ run_profile_failure_checks() (
   # shellcheck disable=SC1090
   source "${dispatcher}"
   initialize_repository_root
+  (
+    bash() { printf '%s\n' "$2"; }
+    record_shellcheck() { [[ "$1" == --version ]] || printf '%s\n' "$1"; }
+    record_shfmt() {
+      [[ "$1 $2 $3" == '-d -i 2' ]] || fail 'unexpected shfmt options'
+      shift 3
+      printf '%s\n' "$@"
+    }
+    run_shell_syntax_checks >"${test_temp}/syntax.paths"
+    run_shellcheck_checks record_shellcheck >"${test_temp}/shellcheck.paths"
+    run_shfmt_checks record_shfmt >"${test_temp}/shfmt.paths"
+    git ls-files -- '.githooks/*' 'tests/*.sh' 'tools/*.sh' >"${test_temp}/tracked.paths"
+    LC_ALL=C sort "${test_temp}/syntax.paths" | cmp -s - "${test_temp}/tracked.paths" ||
+      fail 'shell checks omitted or duplicated a tracked script'
+    for tool in shellcheck shfmt; do
+      cmp -s "${test_temp}/syntax.paths" "${test_temp}/${tool}.paths" ||
+        fail "${tool} traversed a different script inventory"
+    done
+  )
+  (
+    resolve_hook_node_tool() { printf '%s\n' record_range; }
+    resolve_audit_from_ref() { printf '%s\n' base; }
+    resolve_audit_to_ref() { printf '%s\n' tip; }
+    git() { [[ "$*" == 'rev-list --count base..tip' ]] && printf '2\n'; }
+    record_range() { printf '%s\n' "$*"; }
+    local expected='--config commitlint.config.cjs --from base --to tip'
+    [[ "$(run_commitlint)" == "${expected}" ]] || fail 'standard Commitlint range changed'
+    [[ "$(run_commitlint_readonly record_range)" == "${expected}" ]] || fail 'readonly Commitlint range changed'
+  )
   resolve_validation_scope() { printf '%s\n' source; }
   profile_stage() {
     printf '%s\n' "$1" >>"${profile_trace}"
@@ -272,7 +323,7 @@ run_profile_failure_checks() (
       stages+=(versions ruff-check ruff-format mypy)
     fi
     if [[ "${mode}" != fast ]]; then
-      stages+=(markdown shellcheck-.githooks/pre-commit shfmt-tests/test_commit_message_validation.sh semver workflow artifacts commitlint-root)
+      stages+=(markdown shellcheck-.githooks/pre-commit shfmt-.githooks/pre-commit semver workflow artifacts commitlint-root)
       if [[ "${mode}" != readonly ]]; then
         stages+=(coverage bash-tests/test_repository_audit.sh smoke)
       else

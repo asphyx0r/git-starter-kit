@@ -59,6 +59,8 @@ def evaluate_audit(report: dict[str, Any]) -> dict[str, Any]:
                 or not via["url"]
                 or not isinstance(via.get("severity"), str)
                 or via["severity"] not in counts
+                or SEVERITIES.index(via["severity"])
+                > SEVERITIES.index(record["severity"])
             ):
                 raise ValueError(f"Invalid npm attribution: {name}")
         counts[record["severity"]] += 1
@@ -156,11 +158,13 @@ def audit(root: Path, *, dry_run: bool = False) -> dict[str, Any]:
                 raise subprocess.TimeoutExpired(
                     command, AUDIT_TIMEOUT_SECONDS, stdout, stderr
                 )
-            if scope.process.returncode not in {0, 1}:
-                raise ValueError(
-                    f"npm audit failed ({scope.process.returncode}): {stderr.strip()}"
-                )
-    return evaluate_audit(json.loads(stdout))
+            returncode = scope.process.returncode
+            if returncode not in {0, 1}:
+                raise ValueError(f"npm audit failed ({returncode}): {stderr.strip()}")
+    result = evaluate_audit(json.loads(stdout))
+    if returncode != int(bool(result["blocked"])):
+        raise ValueError("npm audit exit status contradicts the report")
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:

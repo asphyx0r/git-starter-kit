@@ -187,12 +187,17 @@ check_git_whitespace() {
 
 check_powershell_line_endings() {
   local node_cmd="$1"
-  local powershell_path
-  local powershell_paths
-  powershell_paths="$(git ls-files '*.ps1')" || return
+  local powershell_path paths_fd paths_pid
+  local -a powershell_paths=()
+  exec {paths_fd}< <(git ls-files -z -- '*.ps1') || return
+  paths_pid=$!
+  while IFS= read -r -d '' powershell_path; do
+    powershell_paths+=("${powershell_path}")
+  done <&"${paths_fd}"
+  exec {paths_fd}<&- || return
+  wait "${paths_pid}" || return
 
-  while IFS= read -r powershell_path; do
-    [[ -n "${powershell_path}" ]] || continue
+  for powershell_path in "${powershell_paths[@]}"; do
     POWERSHELL_PATH="$powershell_path" "$node_cmd" <<'JS' || return
 const fs = require("fs");
 
@@ -209,7 +214,7 @@ for (let index = 0; index < content.length; index += 1) {
   }
 }
 JS
-  done <<<"${powershell_paths}"
+  done
 }
 
 find_highest_reachable_stable_tag() {

@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import urlencode
 import zipfile
 
@@ -25,10 +25,13 @@ import zipfile
 REPOSITORY = "asphyx0r/git-starter-kit"
 WORKFLOW = ".github/workflows/repository-audit.yml"
 TTL = timedelta(days=7)
+ARCHIVE_LIMIT = 64 * 1024 * 1024
+API_TIMEOUT_SECONDS = 60
 TRUSTED_FILES = (
     WORKFLOW,
     "tools/quality/qualification.py",
     "tools/repository-audit/workflow-contracts.py",
+    "tools/process_runner.py",
 )
 INPUTS = (
     *TRUSTED_FILES,
@@ -62,15 +65,58 @@ SEMVER = re.compile(
 )
 
 
-def api_request(endpoint: str, *, binary: bool = False) -> Any:
-    """Read Actions metadata or archive bytes; never make a mutating request."""
+def api_request(endpoint: str) -> Any:
+    """Read Actions metadata without making a mutating request."""
     command = ["gh", "api"]
-    if not binary and "?per_page=" in endpoint:
+    if "?per_page=" in endpoint:
         command += ["--paginate", "--slurp"]
     result = subprocess.run(
-        [*command, endpoint], capture_output=True, check=True, timeout=60
+        [*command, endpoint],
+        capture_output=True,
+        check=True,
+        timeout=API_TIMEOUT_SECONDS,
     )
-    return result.stdout if binary else json.loads(result.stdout)
+    return json.loads(result.stdout)
+
+
+def read_archive(stream: BinaryIO) -> tuple[io.BytesIO, str]:
+    """Read at most one byte past the limit while hashing the original bytes."""
+    archive = io.BytesIO()
+    checksum = hashlib.sha256()
+    while chunk := stream.read(min(64 * 1024, ARCHIVE_LIMIT - archive.tell() + 1)):
+        if archive.tell() + len(chunk) > ARCHIVE_LIMIT:
+            raise ValueError("artifact archive exceeds size limit")
+        checksum.update(chunk)
+        archive.write(chunk)
+    archive.seek(0)
+    return archive, "sha256:" + checksum.hexdigest()
+
+
+def download_archive(endpoint: str, expected_digest: str, *, api=None) -> io.BytesIO:
+    """Verify the archive before handing its bounded buffer to the ZIP reader."""
+    if api is None:
+        runner = module("process_runner", Path(__file__).resolve().parents[1])
+        command = ["gh", "api", endpoint]
+        with runner.ProcessScope(
+            command,
+            timeout=API_TIMEOUT_SECONDS,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as scope:
+            archive, checksum = read_archive(scope.process.stdout)
+            status = scope.process.wait(timeout=scope.work_remaining())
+            if scope.expired.is_set():
+                raise subprocess.TimeoutExpired(command, API_TIMEOUT_SECONDS)
+            if status:
+                raise subprocess.CalledProcessError(status, command)
+    else:
+        payload = api(endpoint, binary=True)
+        if not isinstance(payload, bytes):
+            raise ValueError("expected binary artifact archive")
+        archive, checksum = read_archive(io.BytesIO(payload))
+    if checksum != expected_digest:
+        raise ValueError("artifact archive digest mismatch")
+    return archive
 
 
 def load(path: Path) -> dict[str, Any]:
@@ -256,9 +302,9 @@ def trusted_inputs(root: Path, branch: str, api) -> dict[str, str]:
     return {path: digest(root / path) for path in INPUTS}
 
 
-def module(name: str):
+def module(name: str, directory: Path = Path(__file__).parent):
     spec = importlib.util.spec_from_file_location(
-        name.replace("-", "_"), Path(__file__).with_name(f"{name}.py")
+        name.replace("-", "_"), directory / f"{name}.py"
     )
     assert spec is not None and spec.loader is not None
     loaded = importlib.util.module_from_spec(spec)
@@ -352,18 +398,18 @@ def verify(
     """Emit one fail-closed decision; preserve the original packet unchanged."""
     from coverage.exceptions import CoverageException
 
-    api = api or api_request
+    metadata = api or api_request
     if candidate.get("decision") == "full":
         return full(
             str(candidate.get("reason", "candidate requires full qualification"))
         )
     try:
-        current = resolve(root, context, api=api, now=now)
+        current = resolve(root, context, api=metadata, now=now)
         if current != candidate:
             raise ValueError("candidate disappeared or changed after selection")
         producer = candidate["producer"]
         run = mapping(
-            api(f"repos/{REPOSITORY}/actions/runs/{producer['run']}"), "producer"
+            metadata(f"repos/{REPOSITORY}/actions/runs/{producer['run']}"), "producer"
         )
         if (
             str(run["id"]) != producer["run"]
@@ -380,27 +426,25 @@ def verify(
             or run["head_repository"]["full_name"] != REPOSITORY
         ):
             raise ValueError("producer changed after selection")
-        inputs = trusted_inputs(root, producer["branch"], api)
+        inputs = trusted_inputs(root, producer["branch"], metadata)
         artifact = mapping(
-            api(f"repos/{REPOSITORY}/actions/artifacts/{candidate['artifact']['id']}"),
+            metadata(
+                f"repos/{REPOSITORY}/actions/artifacts/{candidate['artifact']['id']}"
+            ),
             "artifact",
         )
         if artifact.get("expired") is not False or any(
             artifact.get(k) != v for k, v in candidate["artifact"].items()
         ):
             raise ValueError("artifact disappeared or changed")
-        archive = api(
-            f"repos/{REPOSITORY}/actions/artifacts/{artifact['id']}/zip", binary=True
+        archive = download_archive(
+            f"repos/{REPOSITORY}/actions/artifacts/{artifact['id']}/zip",
+            artifact["digest"],
+            api=api,
         )
-        if (
-            not isinstance(archive, bytes)
-            or len(archive) > 64 * 1024 * 1024
-            or "sha256:" + hashlib.sha256(archive).hexdigest() != artifact["digest"]
-        ):
-            raise ValueError("artifact archive digest mismatch")
         with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
             unpacked = Path(temporary)
-            with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
+            with archive, zipfile.ZipFile(archive) as zipped:
                 members = zipped.infolist()
                 files = [member for member in members if not member.is_dir()]
                 if (
@@ -411,7 +455,7 @@ def verify(
                         for m in members
                         if m.is_dir()
                     )
-                    or sum(m.file_size for m in members) > 64 * 1024 * 1024
+                    or sum(m.file_size for m in members) > ARCHIVE_LIMIT
                 ):
                     raise ValueError("unexpected qualification archive members")
                 for member in files:

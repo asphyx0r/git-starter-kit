@@ -195,6 +195,9 @@ def run_tests(output: Path, *, suite: unittest.TestSuite | None = None) -> int:
             "seconds": time.monotonic() - started,
         },
     )
+    if result.testsRun <= len(result.skipped):
+        print("No non-skipped Python tests ran", file=sys.stderr)
+        return 1
     return 0 if result.wasSuccessful() else 1
 
 

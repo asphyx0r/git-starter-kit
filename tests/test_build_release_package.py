@@ -338,8 +338,9 @@ default_project_configuration = _local_default
 $sourceRoot = (Get-Item -LiteralPath $env:QUALIFICATION_SOURCE -Force).FullName
 foreach ($reference in @('v9.0.0', 'preview')) {
     $targetRoot = (Get-Item -LiteralPath (Join-Path $PSScriptRoot $reference) -Force).FullName
+    $inventory = Get-GitFileInventory -Repository $sourceRoot -RepositoryReference $reference -Commit HEAD
     Copy-ProjectTemplate -SourceRoot $sourceRoot `
-        -TargetRoot $targetRoot `
+        -TargetRoot $targetRoot -Inventory $inventory `
         -RepositoryReference $reference -SnapshotRoot $env:QUALIFICATION_SNAPSHOT
 }
 """,
@@ -468,6 +469,21 @@ foreach ($reference in @('v9.0.0', 'preview')) {
                         repository_root=repository,
                         repository_ref=reference,
                         powershell_executable=host,
+                        upstream_override=r"""
+$gitLine = ${function:Invoke-GitLine}
+$script:treeReads = 0
+$script:hashBatches = 0
+function Invoke-GitLine {
+    param([string[]]$Arguments, [switch]$Raw)
+    if ($Arguments -contains 'ls-tree' -and ++$script:treeReads -gt 1) {
+        throw 'Package assembly read the Git tree more than once'
+    }
+    if ($Arguments -contains 'hash-object' -and ++$script:hashBatches -gt 2) {
+        throw 'Package assembly hashed files individually'
+    }
+    & $gitLine @PSBoundParameters
+}
+""",
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     with zipfile.ZipFile(output / "existing.zip") as archive:
@@ -641,6 +657,27 @@ function Remove-Item {
             with zipfile.ZipFile(root / "existing.zip") as archive:
                 self.assertIsNone(archive.testzip())
 
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 is required.")
+    def test_tag_package_rebuild_preserves_sealed_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repository = self.create_package_repository(root)
+            self.prepare_tagged_package_repository(repository)
+            digests = []
+            for year in (2024, 2025):
+                output = root / str(year)
+                result = self.run_package(
+                    SCRIPT_PATH,
+                    output,
+                    repository_root=repository,
+                    repository_ref="v9.0.0",
+                    upstream_override=f"\nfunction Get-Date {{ [datetime]'{year}-01-01' }}",
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                package = output / "existing.zip"
+                digests.append(hashlib.sha256(package.read_bytes()).digest())
+            self.assertEqual(digests[0], digests[1])
+
     def prepare_tagged_package_repository(self, repository):
         tool = repository / "tools/starter-kit-manifest.py"
         shutil.copyfile(SOURCE_ROOT / "tools/starter-kit-manifest.py", tool)
@@ -678,6 +715,47 @@ function Remove-Item {
             capture_output=True,
         )
         subprocess.run(["git", "tag", "v9.0.0"], cwd=repository, check=True)
+
+    def test_zip_entry_open_failure_closes_source_stream(self):
+        source = SCRIPT_PATH.read_text(encoding="utf-8")
+        start = source.index("$source = [IO.File]::OpenRead(")
+        copy_entry = source[start : source.index("\n        }", start)]
+        hosts = [host for host in ("pwsh", "powershell.exe") if shutil.which(host)]
+        if not hosts:
+            self.skipTest("PowerShell is required")
+        for host in hosts:
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as temporary:
+                script = self.write_script(
+                    Path(temporary),
+                    """
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 3.0
+Add-Type -AssemblyName System.IO.Compression
+$file = Get-Item -LiteralPath $PSCommandPath
+$stagingRoot = $file.DirectoryName
+$name = $file.Name
+$zip = [IO.Compression.ZipArchive]::new([IO.MemoryStream]::new(), [IO.Compression.ZipArchiveMode]::Create)
+$entry = $zip.CreateEntry($name)
+$zip.Dispose()
+try {
+"""
+                    + copy_entry
+                    + """
+    throw 'Expected the disposed archive to reject opening the entry.'
+}
+catch {
+    if ($_.Exception.GetBaseException() -isnot [ObjectDisposedException]) { throw }
+    if ($source.CanRead) { throw 'Source stream still open after failed ZIP entry open.' }
+}
+""",
+                )
+                result = subprocess.run(
+                    [host, "-NoProfile", "-File", str(script)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_content_hash_accepts_empty_bytes_but_rejects_null(self):
         definitions = SCRIPT_PATH.read_text(encoding="utf-8").split(

@@ -694,8 +694,6 @@ def _validate_pull_request(
         for check in checks
         if isinstance(check, dict) and check.get("name") == "Repository audit"
     ]
-    if not repository_audits:
-        raise MergeRequestError("The required Repository audit check is missing.")
     if not any(check.get("event") == "pull_request" for check in repository_audits):
         raise MergeRequestError(
             "The required Repository audit check must come from pull_request."

@@ -243,8 +243,21 @@ def prepare_text(root: Path, tag: str, release_date: str) -> None:
     )
 
 
+def require_unborn_main(root: Path) -> None:
+    git = ["git", "-C", str(root)]
+    if not (root / ".git").exists() or not root.samefile(
+        os.fsdecode(run([*git, "rev-parse", "--show-toplevel"]).removesuffix(b"\n"))
+    ):
+        raise InitializationError("prepare requires the root of a Git repository.")
+    if run([*git, "symbolic-ref", "HEAD"]).strip() != b"refs/heads/main":
+        raise InitializationError("prepare requires the main branch.")
+    if run([*git, "rev-list", "--all", "--max-count=1"]):
+        raise InitializationError("prepare requires a repository without commits.")
+
+
 def prepare_index(root: Path, tag: str, release_date: str) -> None:
     validate_tag(tag)
+    require_unborn_main(root)
     modes = validate(root)
     prepare_text(root, tag, release_date)
     # Exact inventory paths prevent application files from being added implicitly.
@@ -308,15 +321,13 @@ def main() -> int:
     )
     try:
         root = args.path.resolve()
-        if args.dry_run:
-            if args.operation == "prepare":
-                validate_tag(args.tag)
+        if args.dry_run or args.operation == "validate":
+            validate_tag(args.tag)
             validate(root)
-            print(
-                f"Dry run: prepare system text and release artifacts from the main index for {args.tag}."
-            )
-        elif args.operation == "validate":
-            validate(root)
+            if args.dry_run:
+                print(
+                    f"Dry run: prepare system text and release artifacts from the main index for {args.tag}."
+                )
         else:
             release_date = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             prepare_index(root, args.tag, release_date)

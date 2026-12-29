@@ -275,6 +275,9 @@ while [ "$#" -gt 0 ]; do
     tag="$2"
     shift 2
     ;;
+  --remote=* | -r?*)
+    fail "--remote requires a separate value."
+    ;;
   *)
     fail "Unknown argument: $1"
     ;;
@@ -301,6 +304,11 @@ fi
 
 if ! [[ "$tag" =~ $semver_tag_pattern ]]; then
   fail "--tag must be a SemVer tag prefixed with v, for example v1.0.0."
+fi
+
+ssh_user_pattern='^(ssh|git\+ssh|ssh\+git)://[a-z0-9._-]+@[^/@]+(/|$)'
+if [[ "$remote" =~ ://.*[?#] || ("$remote" =~ ://[^/]*@ && ! "${remote,,}" =~ $ssh_user_pattern) ]]; then
+  fail "--remote must not contain credentials, a query or a fragment."
 fi
 
 target_path="$(absolute_path "$target_path")"

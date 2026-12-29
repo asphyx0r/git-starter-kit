@@ -200,6 +200,25 @@ class CoverageArtifactsTests(unittest.TestCase):
         )
         self.assertGreaterEqual(report["seconds"], 0)
 
+    def test_test_runner_requires_at_least_one_non_skipped_test(self):
+        output = self.root / "tests.json"
+        skip = unittest.FunctionTestCase(lambda: self.skipTest("skip"))
+        success = unittest.FunctionTestCase(lambda: None)
+        for tests, skipped, expected in (
+            ([], 0, 1),
+            ([skip], 1, 1),
+            ([skip, success], 1, 0),
+        ):
+            with self.subTest(run=len(tests), skipped=skipped):
+                suite = unittest.TestSuite(tests)
+                with redirect_stderr(io.StringIO()):
+                    status = self.artifacts.run_tests(output, suite=suite)
+                report = json.loads(output.read_text())
+                self.assertEqual(
+                    (report["run"], report["skipped"]), (len(tests), skipped)
+                )
+                self.assertEqual(status, expected)
+
     def test_coverage_script_runner_imports_root_namespace_without_pythonpath(self):
         tests = self.root / "tests"
         tests.mkdir()

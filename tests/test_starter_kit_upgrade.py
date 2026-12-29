@@ -392,12 +392,13 @@ class StarterKitUpgradeTests(unittest.TestCase):
         manifest, _ = UPGRADE.load_upgrade(self.upgrade_package)
         adoption_path = self.root / UPGRADE.ADOPTION_PATH
         valid = {
-            "starterKit": manifest["base"]["provenance"]["starterKit"],
-            "baseArchiveSha256": manifest["base"]["archiveSha256"],
+            "starterKit": manifest["target"]["provenance"]["starterKit"],
+            "baseArchiveSha256": manifest["target"]["archiveSha256"],
             "repositoryCommit": "a" * 40,
+            "acceptedFiles": {},
         }
         planning = importlib.import_module("starter_kit_upgrade.planning")
-        for schema in (True, False, [], {}, 1.0, "1", None, 0, 3):
+        for schema in (True, False, [], {}, 1.0, 2.0, "1", None, 0, 3):
             with self.subTest(schema=schema):
                 adoption_path.write_bytes(
                     json_bytes({**valid, "schemaVersion": schema})
@@ -409,6 +410,9 @@ class StarterKitUpgradeTests(unittest.TestCase):
                 ):
                     self.assertIsNone(
                         UPGRADE.validate_adoption(self.root, manifest, adoption_path)
+                    )
+                    self.assertFalse(
+                        UPGRADE.target_adoption_is_current(manifest, self.root)
                     )
 
     def build_mode_upgrade(self, path="a.txt", mode="100755"):
@@ -969,6 +973,22 @@ print(upgrade.VERSION)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.startswith("git version "))
 
+    def test_toolkit_rebuild_ignores_clock_and_package_mtime(self):
+        outputs = []
+        for timestamp in (1609459200, 1704067200):
+            os.utime(self.new_package, (timestamp, timestamp))
+            output = self.root / f"toolkit-{timestamp}.zip"
+            arguments = argparse.Namespace(
+                new_package=self.new_package, output=output, dry_run=False
+            )
+            with (
+                mock.patch("time.time", return_value=timestamp),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(UPGRADE.build_toolkit(arguments), 0)
+            outputs.append(output.read_bytes())
+        self.assertEqual(outputs[0], outputs[1])
+
     def test_archive_builders_preserve_raced_output_and_clean_temporary_files(self):
         close_zip = zipfile.ZipFile.close
         winner = b"concurrent archive winner\x00\xff"
@@ -1039,6 +1059,28 @@ print(upgrade.VERSION)
                         )
                         self.assertEqual(archive.read(member), expected)
                     self.assertEqual(list(self.root.glob(output.name + ".*.tmp")), [])
+
+    def test_archive_builders_never_publish_outputs_exceeding_the_read_limit(self):
+        archive_module = importlib.import_module("starter_kit_upgrade.archive")
+        limit = max(
+            sum(map(len, files.values())) for files in (self.base_files, self.new_files)
+        )
+        for builder in (UPGRADE.build_upgrade, UPGRADE.build_toolkit):
+            with self.subTest(builder=builder.__name__):
+                output = self.root / f"{builder.__name__}.zip"
+                arguments = argparse.Namespace(
+                    base_package=self.base_package,
+                    new_package=self.new_package,
+                    output=output,
+                    dry_run=False,
+                )
+                with (
+                    mock.patch.object(archive_module, "MAX_ARCHIVE_SIZE", limit),
+                    self.assertRaisesRegex(UPGRADE.UpgradeError, "expands beyond"),
+                ):
+                    builder(arguments)
+                self.assertFalse(output.exists())
+                self.assertEqual(list(self.root.glob(output.name + ".*.tmp")), [])
 
     def test_archive_builders_clean_temporary_files_when_publication_fails(self):
         archive_module = importlib.import_module("starter_kit_upgrade.archive")
@@ -2477,6 +2519,47 @@ print(upgrade.VERSION)
         finally:
             junction.rmdir()
         self.assertEqual((outside / "private.txt").read_bytes(), b"unchanged")
+
+    def test_apply_requires_valid_adoption_even_with_target_provenance(self):
+        target = self.create_target()
+        real_write = UPGRADE.write_payload
+
+        def invalidate_adoption(path, content, mode):
+            if path.name == UPGRADE.ADOPTION_PATH:
+                adoption = json.loads(content)
+                adoption["acceptedFiles"] = {"merge.txt": "unexpected"}
+                content = json_bytes(adoption)
+            real_write(path, content, mode)
+
+        with mock.patch.object(
+            UPGRADE, "write_payload", side_effect=invalidate_adoption
+        ):
+            code, stdout, _ = self.run_main(
+                [
+                    "apply",
+                    "--upgrade-package",
+                    str(self.upgrade_package),
+                    "--target",
+                    str(target),
+                    "--backup-directory",
+                    str(self.backup_directory),
+                ]
+            )
+        result = json.loads(stdout)
+        self.assertEqual(result["provenance"], "target")
+        self.assertNotEqual(code, 0)
+        self.assertTrue(Path(result["backup"]).is_file())
+        log = self.assert_timestamped_log(self.single_log())
+        self.assertIn("ADOPTION_STATUS=INVALID", log)
+        self.assertIn("UPDATE_STATUS=FAILED", log)
+        self.assertIn("OPERATIONAL_COMPLIANCE=NON_COMPLIANT", log)
+
+    def test_plan_and_final_verification_distinguish_unchecked_adoption(self):
+        plan = {"provenance": "target", "actions": []}
+        self.assertEqual(UPGRADE.operational_compliance(plan), "COMPLIANT")
+        self.assertEqual(UPGRADE.operational_compliance(plan, False), "NON_COMPLIANT")
+        plan["provenance"] = "adopted"
+        self.assertEqual(UPGRADE.operational_compliance(plan, True), "COMPLIANT")
 
     def test_final_non_compliance_fails_without_reverting_concurrent_content(self):
         target = self.create_target()

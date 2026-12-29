@@ -299,7 +299,8 @@ function Invoke-GitLine {
     param(
         [Parameter(Mandatory = $true)][string[]]$Arguments,
         [double]$TimeoutSeconds = $(
-            if ($Arguments -contains "ls-files" -or $Arguments -contains "ls-tree") {
+            if ($Arguments -contains "ls-files" -or $Arguments -contains "ls-tree" -or
+                $Arguments -contains "hash-object") {
                 $GitBulkTimeoutSeconds
             }
             else {
@@ -553,6 +554,7 @@ function Copy-TrackedRepositoryFile {
         [Parameter(Mandatory = $true)][string]$SourceRoot,
         [Parameter(Mandatory = $true)][string]$TargetRoot,
         [Parameter(Mandatory = $true)][string]$RepositoryReference,
+        [Parameter(Mandatory = $true)][pscustomobject]$Inventory,
         [Parameter(Mandatory = $true)][string]$SnapshotRoot
     )
 
@@ -570,7 +572,7 @@ function Copy-TrackedRepositoryFile {
             "rev-parse",
             "HEAD"
         )) -join "").Trim()
-        if ($tagCommit -cne $headCommit) {
+        if ($tagCommit -cne $headCommit -or $Inventory.Commit -cne $headCommit) {
             throw "RepositoryRef tag must resolve to HEAD for SemVer packaging."
         }
         Export-GitTreeSnapshot -SourceRoot $SourceRoot -SnapshotRoot $SnapshotRoot -Treeish $headCommit
@@ -582,7 +584,7 @@ function Copy-TrackedRepositoryFile {
             $manifestCheck = & python $manifestTool check `
                 --repository-root $SourceRoot `
                 --expected-ref $RepositoryReference `
-                --treeish HEAD 2>&1
+                --treeish $headCommit 2>&1
             if ($LASTEXITCODE -ne 0) {
                 $message = @($manifestCheck | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
                 throw "Starter-kit manifest validation failed: $message"
@@ -593,7 +595,7 @@ function Copy-TrackedRepositoryFile {
         }
 
         $releaseManifest = Invoke-GitLine -Raw -Arguments @(
-            "-C", $SourceRoot, "show", "HEAD:$StarterKitManifestPath"
+            "-C", $SourceRoot, "show", "${headCommit}:$StarterKitManifestPath"
         ) | ConvertFrom-Json
         $trackedFiles = @(
             @($releaseManifest.files | ForEach-Object { [string]$_.path }) +
@@ -602,15 +604,10 @@ function Copy-TrackedRepositoryFile {
         )
     }
     else {
-        $trackedFiles = @(
-            ([string](Invoke-GitLine -Raw -Arguments @(
-                "-C", $SourceRoot, "ls-files", "-z"
-            ))).Split([char[]]@([char]0), [StringSplitOptions]::RemoveEmptyEntries)
-            $StarterKitManifestPath
-        ) | Sort-Object -Unique
+        $trackedFiles = @($Inventory.Modes.Keys) + $StarterKitManifestPath | Sort-Object -Unique
     }
 
-    foreach ($relativePath in $trackedFiles) {
+    $packagePaths = foreach ($relativePath in $trackedFiles) {
         if ([string]::IsNullOrWhiteSpace($relativePath)) {
             continue
         }
@@ -624,31 +621,19 @@ function Copy-TrackedRepositoryFile {
                 break
             }
         }
-        if ($isStarterOnly) {
-            continue
+        if (-not $isStarterOnly) {
+            $relativePath
         }
+    }
 
+    $copyRoot = $SourceRoot
+    if ($RepositoryReference -match $SemVerTagPattern) {
+        Assert-GitFileContent -SourceRoot $SourceRoot -Paths $packagePaths -ObjectIds $Inventory.ObjectIds
+        $copyRoot = $SnapshotRoot
+    }
+    foreach ($relativePath in $packagePaths) {
         $nativePath = $relativePath -replace "/", [System.IO.Path]::DirectorySeparatorChar
-        $sourcePath = Join-Path $SourceRoot $nativePath
-        if ($RepositoryReference -match $SemVerTagPattern) {
-            $headObject = ((Invoke-GitLine -Arguments @(
-                "-C",
-                $SourceRoot,
-                "rev-parse",
-                ("HEAD:{0}" -f $relativePath)
-            )) -join "").Trim()
-            $worktreeObject = ((Invoke-GitLine -Arguments @(
-                "-C",
-                $SourceRoot,
-                "hash-object",
-                ("--path={0}" -f $relativePath),
-                $sourcePath
-            )) -join "").Trim()
-            if ($headObject -cne $worktreeObject) {
-                throw "Packaged file differs from HEAD: $relativePath"
-            }
-            $sourcePath = Join-Path $SnapshotRoot $nativePath
-        }
+        $sourcePath = Join-Path $copyRoot $nativePath
 
         $targetPath = Join-Path $TargetRoot $nativePath
         $targetDirectory = Split-Path -Parent $targetPath
@@ -661,20 +646,23 @@ function Copy-TrackedRepositoryFile {
     }
 }
 
-function Get-GitFileModeMap {
+function Get-GitFileInventory {
     param(
         [Parameter(Mandatory = $true)][string]$Repository,
-        [string]$RepositoryReference = ""
+        [Parameter(Mandatory = $true)][string]$RepositoryReference,
+        [Parameter(Mandatory = $true)][string]$Commit
     )
 
-    $modes = @{}
+    $modes = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    $objectIds = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    $templates = [Collections.Generic.List[string]]::new()
     if ($RepositoryReference -match $SemVerTagPattern) {
-        $gitArguments = @("-C", $Repository, "ls-tree", "-r", "-z", "HEAD")
-        $pattern = "^(?<mode>[0-9]{6}) (blob|commit) [0-9a-f]+`t(?<path>.+)$"
+        $gitArguments = @("-C", $Repository, "ls-tree", "-r", "-z", $Commit)
+        $pattern = "^(?<mode>[0-9]{6}) (blob|commit) (?<oid>[0-9a-f]+)`t(?<path>.+)$"
     }
     else {
         $gitArguments = @("-C", $Repository, "ls-files", "--stage", "-z")
-        $pattern = "^(?<mode>[0-9]{6}) [0-9a-f]+ (?<stage>[0-9]+)`t(?<path>.+)$"
+        $pattern = "^(?<mode>[0-9]{6}) (?<oid>[0-9a-f]+) (?<stage>[0-9]+)`t(?<path>.+)$"
     }
     $records = ([string](Invoke-GitLine -Raw -Arguments $gitArguments)).Split(
         [char[]]@([char]0), [StringSplitOptions]::RemoveEmptyEntries
@@ -687,10 +675,48 @@ function Get-GitFileModeMap {
         if ($match.Groups["stage"].Success -and $match.Groups["stage"].Value -cne "0") {
             throw "The Git index contains unmerged entries."
         }
-        $modes[$match.Groups["path"].Value] = $match.Groups["mode"].Value
+        $path = $match.Groups["path"].Value
+        $modes[$path] = $match.Groups["mode"].Value
+        $objectIds[$path] = $match.Groups["oid"].Value
+        if ($path.StartsWith("templates/project/", [StringComparison]::Ordinal)) {
+            $templates.Add($path)
+        }
     }
 
-    return $modes
+    return [pscustomobject]@{
+        Commit = $Commit
+        Modes = $modes
+        ObjectIds = $objectIds
+        TemplatePaths = $templates.ToArray()
+    }
+}
+
+function Assert-GitFileContent {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceRoot,
+        [Parameter(Mandatory = $true)][string[]]$Paths,
+        [Parameter(Mandatory = $true)][Collections.IDictionary]$ObjectIds
+    )
+
+    # Bound native command lines on Windows while letting Git apply each path's clean filters.
+    for ($first = 0; $first -lt $Paths.Count; $first = $end) {
+        $end = $first
+        $length = 0
+        do {
+            $length += $Paths[$end].Length + 3
+            $end++
+        } while ($end -lt $Paths.Count -and $length -lt 16384)
+
+        $batch = @($Paths[$first..($end - 1)])
+        $hashes = @(Invoke-GitLine -Arguments (@("-C", $SourceRoot, "hash-object", "--") + $batch))
+        if ($hashes.Count -ne $batch.Count) { throw "Git returned an incomplete set of file hashes." }
+        for ($index = 0; $index -lt $batch.Count; $index++) {
+            $path = $batch[$index]
+            if ($ObjectIds[$path] -cne $hashes[$index]) {
+                throw "Packaged file differs from HEAD: $path"
+            }
+        }
+    }
 }
 
 function Get-Sha256 {
@@ -939,7 +965,8 @@ function Resolve-PackageFilePath {
 }
 
 function Get-PackageFileRecord {
-    param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][hashtable]$Modes)
+    param([Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][Collections.IDictionary]$Modes)
 
     $records = @{}
     foreach ($file in Get-ChildItem -LiteralPath $Root -File -Recurse -Force) {
@@ -961,48 +988,22 @@ function Get-PackageFileRecord {
     foreach ($path in $paths) { $records[$path] }
 }
 
-function Assert-TrackedProjectTemplate {
-    param([Parameter(Mandatory = $true)][string]$SourceRoot,
-        [Parameter(Mandatory = $true)][string]$RepositoryReference)
-
-    if ($RepositoryReference -match $SemVerTagPattern) {
-        $trackedTemplates = @(([string](Invoke-GitLine -Raw -Arguments @(
-            "-C", $SourceRoot, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", "templates/project/"
-        ))).Split([char[]]@([char]0), [StringSplitOptions]::RemoveEmptyEntries))
-        if ($trackedTemplates.Count -eq 0) { throw "HEAD contains no consumer composition templates." }
-        foreach ($sourceRelativePath in $trackedTemplates) {
-            $sourcePath = Join-Path $SourceRoot $sourceRelativePath
-            if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
-                throw "Tracked composed template is missing: $sourceRelativePath"
-            }
-        }
-    }
-}
-
 function Copy-ProjectTemplate {
     param([Parameter(Mandatory = $true)][string]$SourceRoot, [Parameter(Mandatory = $true)][string]$TargetRoot,
         [Parameter(Mandatory = $true)][string]$RepositoryReference,
+        [Parameter(Mandatory = $true)][pscustomobject]$Inventory,
         [Parameter(Mandatory = $true)][string]$SnapshotRoot)
 
-    $templateArguments = if ($RepositoryReference -match $SemVerTagPattern) {
-        @("-C", $SourceRoot, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", "templates/project/")
+    if ($RepositoryReference -match $SemVerTagPattern) {
+        Assert-GitFileContent -SourceRoot $SourceRoot -Paths $Inventory.TemplatePaths -ObjectIds $Inventory.ObjectIds
     }
-    else {
-        @("-C", $SourceRoot, "ls-files", "-z", "--", "templates/project/")
-    }
-    $templatePaths = @(([string](Invoke-GitLine -Raw -Arguments $templateArguments)).Split(
-        [char[]]@([char]0), [StringSplitOptions]::RemoveEmptyEntries
-    ))
-    foreach ($sourceRelativePath in $templatePaths) {
+    foreach ($sourceRelativePath in $Inventory.TemplatePaths) {
         $relativePath = $sourceRelativePath.Substring("templates/project/".Length)
         $sourcePath = Join-Path $SourceRoot $sourceRelativePath
         if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
             throw "Tracked composed template is missing: $sourceRelativePath"
         }
         if ($RepositoryReference -match $SemVerTagPattern) {
-            $headObject = ((Invoke-GitLine -Arguments @("-C", $SourceRoot, "rev-parse", "HEAD:$sourceRelativePath")) -join "").Trim()
-            $worktreeObject = ((Invoke-GitLine -Arguments @("-C", $SourceRoot, "hash-object", "--path=$sourceRelativePath", $sourcePath)) -join "").Trim()
-            if ($headObject -cne $worktreeObject) { throw "Composed template differs from HEAD: $sourceRelativePath" }
             $sourcePath = Join-Path $SnapshotRoot $sourceRelativePath
         }
         $destination = Join-Path $TargetRoot $relativePath
@@ -1135,7 +1136,15 @@ try {
     if ($agentRulesCommit -cne [string]$resolvedAgentRules.Commit) {
         throw "Tracked agent rules commit differs from latest immutable upstream; synchronize with the official updater."
     }
-    Assert-TrackedProjectTemplate -SourceRoot $repoRoot -RepositoryReference $RepositoryRef
+    $inventory = Get-GitFileInventory -Repository $repoRoot -RepositoryReference $RepositoryRef -Commit $repositoryCommit
+    if ($RepositoryRef -match $SemVerTagPattern) {
+        if ($inventory.TemplatePaths.Count -eq 0) { throw "HEAD contains no consumer composition templates." }
+        foreach ($template in $inventory.TemplatePaths) {
+            if (-not (Test-Path -LiteralPath (Join-Path $repoRoot $template) -PathType Leaf)) {
+                throw "Tracked composed template is missing: $template"
+            }
+        }
+    }
     New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
     New-Item -ItemType Directory -Path $stagingRoot -Force | Out-Null
     $stagingRoot = (Get-Item -LiteralPath $stagingRoot -Force).FullName
@@ -1146,8 +1155,9 @@ try {
         -SourceRoot $repoRoot `
         -TargetRoot $stagingRoot `
         -RepositoryReference $RepositoryRef `
+        -Inventory $inventory `
         -SnapshotRoot $snapshotRoot
-    $fileModes = Get-GitFileModeMap -Repository $repoRoot -RepositoryReference $RepositoryRef
+    $fileModes = $inventory.Modes
 
     foreach ($ruleFile in $RequiredRuleFiles) {
         $rulePath = Join-Path $repoRoot $ruleFile
@@ -1182,12 +1192,20 @@ try {
     }
 
     Copy-ProjectTemplate -SourceRoot $repoRoot -TargetRoot $stagingRoot `
-        -RepositoryReference $RepositoryRef -SnapshotRoot $snapshotRoot
+        -RepositoryReference $RepositoryRef -Inventory $inventory -SnapshotRoot $snapshotRoot
     $fileModes[".starter-kit-project.json"] = "100644"
 
+    # Rebuilding a tagged release must reproduce the already sealed assets.
+    $generatedAt = if ($RepositoryRef -match $SemVerTagPattern) {
+        $seconds = Invoke-GitLine -Arguments @("-C", $repoRoot, "show", "-s", "--format=%ct", $repositoryCommit)
+        [DateTimeOffset]::FromUnixTimeSeconds([long]$seconds).UtcDateTime
+    }
+    else {
+        (Get-Date).ToUniversalTime()
+    }
     $manifest = [ordered]@{
         schemaVersion = 3
-        generatedAt   = (Get-Date).ToUniversalTime().ToString("o")
+        generatedAt   = $generatedAt.ToString("o", [Globalization.CultureInfo]::InvariantCulture)
         repository  = [ordered]@{
             name       = $repositoryName
             slug       = $RepositorySlug
@@ -1305,16 +1323,20 @@ path.write_bytes((json.dumps(state, indent=2, sort_keys=False) + "\n").encode("u
     Add-Type -AssemblyName System.IO.Compression
     $zip = [System.IO.Compression.ZipFile]::Open($temporaryPackagePath, [IO.Compression.ZipArchiveMode]::Create)
     try {
-        foreach ($file in Get-ChildItem -LiteralPath $stagingRoot -File -Recurse -Force) {
-            $name = $file.FullName.Substring($stagingRoot.Length + 1) -replace "\\", "/"
+        # The managed paths are already in ordinal order. Use the same ZIP epoch as the toolkit.
+        foreach ($name in @($managedFiles.path) + "_starter-kit-files.json") {
             $entry = $zip.CreateEntry($name, [IO.Compression.CompressionLevel]::Optimal)
+            $entry.LastWriteTime = [DateTimeOffset]::new(1980, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
             $unixMode = 33188
             if ($fileModes[$name] -ceq "100755") { $unixMode = 33261 }
             $entry.ExternalAttributes = $unixMode -shl 16
-            $source = [IO.File]::OpenRead($file.FullName)
-            $destination = $entry.Open()
-            try { $source.CopyTo($destination) }
-            finally { $source.Dispose(); $destination.Dispose() }
+            $source = [IO.File]::OpenRead((Join-Path $stagingRoot $name))
+            try {
+                $destination = $entry.Open()
+                try { $source.CopyTo($destination) }
+                finally { $destination.Dispose() }
+            }
+            finally { $source.Dispose() }
         }
     }
     finally { $zip.Dispose() }

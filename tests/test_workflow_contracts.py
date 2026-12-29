@@ -242,6 +242,20 @@ class WorkflowContractTests(unittest.TestCase):
         )
         self.validate("repository-audit", workflow)
 
+    def test_windows_checks_workflow_contracts_with_python315(self):
+        workflow = self.read_workflow("repository-audit")
+        steps = workflow["jobs"]["compatibility-windows"]["steps"]
+        setup = next(step for step in steps if step.get("id") == "python315")
+        self.assertEqual(setup["with"]["python-version"], "3.15")
+        self.assertFalse(setup["with"]["update-environment"])
+        check = next(step for step in steps if "PYTHON315" in step.get("env", {}))
+        self.assertIn("test_workflow_contracts.py", check["run"])
+        self.assertLess(steps.index(setup), steps.index(check))
+        self.validate("repository-audit", workflow)
+        steps.remove(check)
+        with self.assertRaises(self.validator.ContractError):
+            self.validate("repository-audit", workflow)
+
     def test_windows_provisions_consumer_shell_tools(self):
         workflow = self.read_workflow("repository-audit")
         installation = next(
