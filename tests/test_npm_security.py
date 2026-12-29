@@ -108,6 +108,19 @@ class NpmAuditPolicyTests(unittest.TestCase):
                 self.assertEqual(result["rawCounts"][severity], 2)
                 self.assertEqual(result["blocked"], [])
 
+    def test_direct_advisory_cannot_exceed_package_severity(self):
+        for advisory, package in (("high", "moderate"), ("critical", "high")):
+            with self.subTest(advisory=advisory, package=package):
+                report = high_report()
+                for record in report["vulnerabilities"].values():
+                    record["severity"] = package
+                report["vulnerabilities"]["braces"]["via"][0]["severity"] = advisory
+                counts = report["metadata"]["vulnerabilities"]
+                counts["high"] = 0
+                counts[package] = 2
+                with self.assertRaises(ValueError):
+                    security.evaluate_audit(report)
+
     def test_clean_report_has_no_blockers(self):
         report = clean_report()
         self.assertEqual(
@@ -382,7 +395,6 @@ class NpmSecurityTests(unittest.TestCase):
     def test_main_returns_audit_policy_status_for_npm_exit_zero_or_one(self):
         for report, npm_status, expected_status in (
             (clean_report(), 0, 0),
-            (clean_report(), 1, 0),
             (high_report(), 1, 1),
         ):
             with self.subTest(npm_status=npm_status, expected_status=expected_status):
@@ -404,6 +416,8 @@ class NpmSecurityTests(unittest.TestCase):
         for payload, exit_code in (
             ("invalid json", 0),
             (json.dumps({"error": {"code": "EAI_AGAIN"}}), 1),
+            (json.dumps(clean_report()), 1),
+            (json.dumps(high_report()), 0),
             (json.dumps(clean_report()), 2),
         ):
             with self.subTest(payload=payload, exit_code=exit_code):
