@@ -378,6 +378,39 @@ class PackageInitializerTests(unittest.TestCase):
         self.assertNotIn("literal-é.txt", actual)
         self.assertIn("case-é.txt", actual)
 
+    def assert_prepare_rejected_without_writes(self):
+        before = self.fixture.snapshot()
+        modes = {name: (self.root / name).stat().st_mode for name in before}
+        code, _, error = self.cli("prepare")
+        self.assertEqual(code, 1, error)
+        self.assertIn("prepare requires", error)
+        self.assertEqual(self.fixture.snapshot(), before)
+        self.assertEqual(
+            {name: (self.root / name).stat().st_mode for name in before}, modes
+        )
+
+    def test_prepare_rejects_uninitialized_package(self):
+        self.assert_prepare_rejected_without_writes()
+
+    def test_prepare_rejects_subdirectory_of_unborn_repository(self):
+        self.fixture.git("-C", "..", "init", "--initial-branch=main")
+        self.assert_prepare_rejected_without_writes()
+        self.assertFalse((self.root.parent / ".git/index").exists())
+
+    def test_prepare_rejects_other_unborn_branch(self):
+        self.fixture.git("init", "--initial-branch=other")
+        self.fixture.git("add", "--", "README.md")
+        self.assert_prepare_rejected_without_writes()
+
+    def test_prepare_rejects_history_on_main_or_another_branch(self):
+        self.fixture.git("init", "--initial-branch=main")
+        self.fixture.git("add", "--", "README.md")
+        self.fixture.git("commit", "-m", "test: existing history")
+        self.assert_prepare_rejected_without_writes()
+        self.fixture.git("branch", "-m", "previous")
+        self.fixture.git("symbolic-ref", "HEAD", "refs/heads/main")
+        self.assert_prepare_rejected_without_writes()
+
     def test_cli_dry_run_is_read_only_and_real_prepare_builds_checked_index(self):
         before = self.fixture.snapshot()
         code, output, error = self.cli("validate", "--dry-run")
