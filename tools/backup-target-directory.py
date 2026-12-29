@@ -304,7 +304,7 @@ def run_backup(
         reject_symlink=True,
     )
     target = resolve_directory(target_directory, "Target directory")
-    validate_source_tree(source)
+    source_inventory = validate_source_tree(source)
     validate_target_location(source, target)
 
     backup_head, backup_tag = resolve_git_identity(source)
@@ -349,7 +349,7 @@ def run_backup(
             )
 
         logger.debug("Creating Zip archive from staged data.")
-        create_archive(staged_source, archive_path)
+        create_archive(staged_source, archive_path, source_inventory)
     logger.info(f"Created Zip archive: {archive_path}")
 
 
@@ -362,7 +362,7 @@ def resolve_directory(
     if not expanded_directory.exists():
         raise BackupError(f"{label} does not exist: {expanded_directory}")
     if reject_symlink:
-        link_kind = source_link_kind(expanded_directory)
+        link_kind = source_link_kind(expanded_directory.lstat())
         if link_kind:
             raise BackupError(
                 f"{label} must not be a {link_kind}: {expanded_directory}"
@@ -372,8 +372,7 @@ def resolve_directory(
     return expanded_directory.resolve(strict=True)
 
 
-def source_link_kind(path: Path) -> Optional[str]:
-    entry_stat = path.lstat()
+def source_link_kind(entry_stat: os.stat_result) -> Optional[str]:
     if stat.S_ISLNK(entry_stat.st_mode):
         return "symbolic link"
     reparse_tag = getattr(entry_stat, "st_reparse_tag", None)
@@ -384,18 +383,32 @@ def source_link_kind(path: Path) -> Optional[str]:
     return None
 
 
-def validate_source_tree(source: Path) -> None:
-    link_kind = source_link_kind(source)
+def validate_source_tree(source: Path) -> dict[str, int]:
+    """Collect ZIP member names and sizes without suppressing scan or stat errors."""
+    link_kind = source_link_kind(source.lstat())
     if link_kind:
         raise BackupError(f"Source directory must not be a {link_kind}: {source}")
 
-    for root_name, directory_names, file_names in os.walk(source):
-        root = Path(root_name)
-        for entry_name in [*directory_names, *file_names]:
-            entry = root / entry_name
-            link_kind = source_link_kind(entry)
-            if link_kind:
-                raise BackupError(f"Source tree contains a {link_kind}: {entry}")
+    inventory = {source.name + "/": 0}
+    pending = [source]
+    while pending:
+        directory = pending.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                path = directory / entry.name
+                info = path.lstat()
+                link_kind = source_link_kind(info)
+                if link_kind:
+                    raise BackupError(f"Source tree contains a {link_kind}: {path}")
+                name = path.relative_to(source.parent).as_posix()
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(path)
+                    inventory[name + "/"] = 0
+                elif stat.S_ISREG(info.st_mode):
+                    inventory[name] = info.st_size
+                else:
+                    raise BackupError(f"Unsupported source entry: {path}")
+    return inventory
 
 
 def validate_target_location(source: Path, target: Path) -> None:
@@ -650,10 +663,23 @@ def is_accessible_directory(directory: Path) -> bool:
     return os.access(str(directory), os.R_OK | os.W_OK | os.X_OK)
 
 
-def create_archive(staged_source: Path, archive_path: Path) -> None:
+def create_archive(
+    staged_source: Path,
+    archive_path: Path,
+    source_inventory: dict[str, int] | None = None,
+) -> None:
     with _temporary_directory(prefix="archive-", dir=staged_source.parent) as local:
         local_archive = Path(local) / "backup.zip"
         write_zip_from_staged_tree(staged_source, local_archive)
+        if source_inventory is not None:
+            try:
+                with zipfile.ZipFile(local_archive) as archive:
+                    members = archive.infolist()
+                    sizes = {item.filename: item.file_size for item in members}
+            except zipfile.BadZipFile as error:
+                raise BackupError(f"Invalid local ZIP archive: {error}") from error
+            if len(members) != len(sizes) or sizes != source_inventory:
+                raise BackupError("ZIP inventory differs from the source tree.")
         _transfer_archive(local_archive, archive_path)
 
 
@@ -725,18 +751,13 @@ def write_zip_from_staged_tree(staged_source: Path, archive_path: Path) -> None:
         compresslevel=MAX_COMPRESSION,
         strict_timestamps=False,
     ) as archive:
-        add_directory_entry(archive, staged_source.name)
-        staged_paths = sorted(staged_source.rglob("*"))
-        for directory in (path for path in staged_paths if path.is_dir()):
-            add_directory_entry(
-                archive,
-                f"{staged_source.name}/{directory.relative_to(staged_source).as_posix()}",
-            )
-        for file_path in (path for path in staged_paths if path.is_file()):
-            archive.write(
-                file_path,
-                f"{staged_source.name}/{file_path.relative_to(staged_source).as_posix()}",
-            )
+        members = sorted(validate_source_tree(staged_source), key=Path)
+        for name in members:
+            if name.endswith("/"):
+                add_directory_entry(archive, name)
+        for name in members:
+            if not name.endswith("/"):
+                archive.write(staged_source.parent / name, name)
 
 
 def add_directory_entry(archive: zipfile.ZipFile, archive_name: str) -> None:

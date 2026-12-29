@@ -597,16 +597,13 @@ class BackupTargetDirectoryTest(unittest.TestCase):
                     )
                 return original_lstat(path)
 
-            def walk_before_descending():
-                yield str(source), [entry.name], []
-                self.fail("Source traversal descended through a junction")
-
-            with mock.patch.object(Path, "lstat", entry_stat):
-                with mock.patch.object(
-                    self.script.os, "walk", return_value=walk_before_descending()
-                ):
-                    with self.assertRaisesRegex(self.script.BackupError, "junction"):
-                        self.script.validate_source_tree(source)
+            with (
+                mock.patch.object(Path, "lstat", entry_stat),
+                mock.patch.object(os, "scandir", wraps=os.scandir) as scan,
+                self.assertRaisesRegex(self.script.BackupError, "junction"),
+            ):
+                self.script.validate_source_tree(source)
+            scan.assert_called_once_with(source)
 
     @unittest.skipUnless(sys.platform == "win32", "Windows junction test")
     def test_windows_junctions_abort_before_copy(self) -> None:
@@ -812,17 +809,13 @@ class BackupTargetDirectoryTest(unittest.TestCase):
             (staged_source / "root.txt").write_bytes(b"root\n")
             (nested_directory / "child.txt").write_bytes(b"child\n")
             archive_path = temp_path / "backup.zip"
-            calls = []
-            original_rglob = Path.rglob
-
-            def track_rglob(path: Path, pattern: str):
-                calls.append((path, pattern))
-                return original_rglob(path, pattern)
-
-            with mock.patch.object(Path, "rglob", track_rglob):
+            with mock.patch.object(os, "scandir", wraps=os.scandir) as scan:
                 self.script.write_zip_from_staged_tree(staged_source, archive_path)
 
-            self.assertEqual(calls, [(staged_source, "*")])
+            self.assertEqual(
+                scan.call_args_list,
+                [mock.call(staged_source), mock.call(nested_directory)],
+            )
             with zipfile.ZipFile(archive_path) as archive:
                 self.assertEqual(
                     archive.namelist(),
@@ -1089,6 +1082,73 @@ class LocalBackupPublicationTest(unittest.TestCase):
                 ],
             )
         self.assertEqual(list(self.target.iterdir()), [self.archive])
+
+    def test_source_and_staged_scan_errors_abort_without_publication(self) -> None:
+        blocked = self.source / "nested"
+        blocked.mkdir()
+        original_scandir = os.scandir
+
+        def fail_nested_scan(path):
+            if path == blocked or path == str(blocked):
+                raise PermissionError("cannot scan nested directory")
+            return original_scandir(path)
+
+        with mock.patch.object(os, "scandir", fail_nested_scan):
+            with (
+                self.subTest(stage="staging"),
+                self.assertRaisesRegex(PermissionError, "cannot scan"),
+            ):
+                self.script.create_archive(self.source, self.archive)
+            with (
+                self.subTest(stage="source"),
+                self.assertRaisesRegex(PermissionError, "cannot scan"),
+            ):
+                self.script.validate_source_tree(self.source)
+        self.assertEqual(list(self.target.iterdir()), [])
+        self.assert_no_archive_temporaries()
+
+    def test_staged_metadata_error_aborts_without_publication(self) -> None:
+        original_lstat = Path.lstat
+
+        def fail_file_stat(path):
+            if path == self.source / "data.txt":
+                raise PermissionError("cannot inspect staged file")
+            return original_lstat(path)
+
+        with (
+            mock.patch.object(Path, "lstat", fail_file_stat),
+            self.assertRaisesRegex(PermissionError, "cannot inspect"),
+        ):
+            self.script.create_archive(self.source, self.archive)
+        self.assertEqual(list(self.target.iterdir()), [])
+        self.assert_no_archive_temporaries()
+
+    def test_missing_or_truncated_staged_file_blocks_transfer(self) -> None:
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+
+                def incomplete_copy(source, destination, **kwargs):
+                    destination.mkdir()
+                    if not missing:
+                        (destination / "data.txt").write_bytes(b"")
+
+                with (
+                    mock.patch.object(
+                        self.script, "_is_linux_root", return_value=False
+                    ),
+                    mock.patch.object(
+                        self.script, "_is_local_directory", return_value=True
+                    ),
+                    mock.patch.object(shutil, "copytree", incomplete_copy),
+                    mock.patch.object(self.script, "_transfer_archive") as transfer,
+                    self.assertRaisesRegex(self.script.BackupError, "inventory"),
+                ):
+                    self.script.run_backup(
+                        self.source, self.target, self.buffer, False, self.logger
+                    )
+                transfer.assert_not_called()
+                self.assertEqual(list(self.target.iterdir()), [])
+                self.assert_no_archive_temporaries()
 
     def test_compression_failure_leaves_destination_untouched(self) -> None:
         def fail_write(source, archive):
