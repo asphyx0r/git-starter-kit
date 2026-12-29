@@ -1185,9 +1185,17 @@ try {
         -RepositoryReference $RepositoryRef -SnapshotRoot $snapshotRoot
     $fileModes[".starter-kit-project.json"] = "100644"
 
+    # Rebuilding a tagged release must reproduce the already sealed assets.
+    $generatedAt = if ($RepositoryRef -match $SemVerTagPattern) {
+        $seconds = Invoke-GitLine -Arguments @("-C", $repoRoot, "show", "-s", "--format=%ct", $repositoryCommit)
+        [DateTimeOffset]::FromUnixTimeSeconds([long]$seconds).UtcDateTime
+    }
+    else {
+        (Get-Date).ToUniversalTime()
+    }
     $manifest = [ordered]@{
         schemaVersion = 3
-        generatedAt   = (Get-Date).ToUniversalTime().ToString("o")
+        generatedAt   = $generatedAt.ToString("o", [Globalization.CultureInfo]::InvariantCulture)
         repository  = [ordered]@{
             name       = $repositoryName
             slug       = $RepositorySlug
@@ -1305,13 +1313,14 @@ path.write_bytes((json.dumps(state, indent=2, sort_keys=False) + "\n").encode("u
     Add-Type -AssemblyName System.IO.Compression
     $zip = [System.IO.Compression.ZipFile]::Open($temporaryPackagePath, [IO.Compression.ZipArchiveMode]::Create)
     try {
-        foreach ($file in Get-ChildItem -LiteralPath $stagingRoot -File -Recurse -Force) {
-            $name = $file.FullName.Substring($stagingRoot.Length + 1) -replace "\\", "/"
+        # The managed paths are already in ordinal order. Use the same ZIP epoch as the toolkit.
+        foreach ($name in @($managedFiles.path) + "_starter-kit-files.json") {
             $entry = $zip.CreateEntry($name, [IO.Compression.CompressionLevel]::Optimal)
+            $entry.LastWriteTime = [DateTimeOffset]::new(1980, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
             $unixMode = 33188
             if ($fileModes[$name] -ceq "100755") { $unixMode = 33261 }
             $entry.ExternalAttributes = $unixMode -shl 16
-            $source = [IO.File]::OpenRead($file.FullName)
+            $source = [IO.File]::OpenRead((Join-Path $stagingRoot $name))
             $destination = $entry.Open()
             try { $source.CopyTo($destination) }
             finally { $source.Dispose(); $destination.Dispose() }

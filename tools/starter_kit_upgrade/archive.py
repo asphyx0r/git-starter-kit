@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -547,14 +548,23 @@ system temporary directory.
             delete=False,
         ) as temporary:
             temporary_path = Path(temporary.name)
-        with zipfile.ZipFile(
-            temporary_path, "w", compression=zipfile.ZIP_DEFLATED
-        ) as archive:
-            archive.write(script_path, script_path.name)
-            for member, source in package_members.items():
-                archive.write(source, member)
-            archive.write(package_path, f"packages/{package_path.name}")
-            archive.writestr("README.md", readme.encode("utf-8"))
+        with zipfile.ZipFile(temporary_path, "w") as archive:
+            # ZipInfo uses the ZIP epoch instead of checkout or build timestamps.
+            for member, source in (
+                (script_path.name, script_path),
+                *package_members.items(),
+                (f"packages/{package_path.name}", package_path),
+            ):
+                info = zipfile.ZipInfo(member)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o100644 << 16
+                with source.open("rb") as stream, archive.open(info, "w") as target:
+                    shutil.copyfileobj(stream, target)
+            archive.writestr(
+                zipfile.ZipInfo("README.md"),
+                readme.encode("utf-8"),
+                zipfile.ZIP_DEFLATED,
+            )
         if journal is not None:
             journal.phase("post-verification", "START")
         verified_files = read_archive(temporary_path)

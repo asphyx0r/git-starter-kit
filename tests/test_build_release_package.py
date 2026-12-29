@@ -641,6 +641,27 @@ function Remove-Item {
             with zipfile.ZipFile(root / "existing.zip") as archive:
                 self.assertIsNone(archive.testzip())
 
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 is required.")
+    def test_tag_package_rebuild_preserves_sealed_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repository = self.create_package_repository(root)
+            self.prepare_tagged_package_repository(repository)
+            digests = []
+            for year in (2024, 2025):
+                output = root / str(year)
+                result = self.run_package(
+                    SCRIPT_PATH,
+                    output,
+                    repository_root=repository,
+                    repository_ref="v9.0.0",
+                    upstream_override=f"\nfunction Get-Date {{ [datetime]'{year}-01-01' }}",
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                package = output / "existing.zip"
+                digests.append(hashlib.sha256(package.read_bytes()).digest())
+            self.assertEqual(digests[0], digests[1])
+
     def prepare_tagged_package_repository(self, repository):
         tool = repository / "tools/starter-kit-manifest.py"
         shutil.copyfile(SOURCE_ROOT / "tools/starter-kit-manifest.py", tool)

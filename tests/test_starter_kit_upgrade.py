@@ -973,6 +973,22 @@ print(upgrade.VERSION)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.startswith("git version "))
 
+    def test_toolkit_rebuild_ignores_clock_and_package_mtime(self):
+        outputs = []
+        for timestamp in (1609459200, 1704067200):
+            os.utime(self.new_package, (timestamp, timestamp))
+            output = self.root / f"toolkit-{timestamp}.zip"
+            arguments = argparse.Namespace(
+                new_package=self.new_package, output=output, dry_run=False
+            )
+            with (
+                mock.patch("time.time", return_value=timestamp),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(UPGRADE.build_toolkit(arguments), 0)
+            outputs.append(output.read_bytes())
+        self.assertEqual(outputs[0], outputs[1])
+
     def test_archive_builders_preserve_raced_output_and_clean_temporary_files(self):
         close_zip = zipfile.ZipFile.close
         winner = b"concurrent archive winner\x00\xff"
