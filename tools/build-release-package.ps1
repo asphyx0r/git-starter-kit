@@ -1331,9 +1331,12 @@ path.write_bytes((json.dumps(state, indent=2, sort_keys=False) + "\n").encode("u
             if ($fileModes[$name] -ceq "100755") { $unixMode = 33261 }
             $entry.ExternalAttributes = $unixMode -shl 16
             $source = [IO.File]::OpenRead((Join-Path $stagingRoot $name))
-            $destination = $entry.Open()
-            try { $source.CopyTo($destination) }
-            finally { $source.Dispose(); $destination.Dispose() }
+            try {
+                $destination = $entry.Open()
+                try { $source.CopyTo($destination) }
+                finally { $destination.Dispose() }
+            }
+            finally { $source.Dispose() }
         }
     }
     finally { $zip.Dispose() }

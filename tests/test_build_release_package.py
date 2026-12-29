@@ -716,6 +716,47 @@ function Remove-Item {
         )
         subprocess.run(["git", "tag", "v9.0.0"], cwd=repository, check=True)
 
+    def test_zip_entry_open_failure_closes_source_stream(self):
+        source = SCRIPT_PATH.read_text(encoding="utf-8")
+        start = source.index("$source = [IO.File]::OpenRead(")
+        copy_entry = source[start : source.index("\n        }", start)]
+        hosts = [host for host in ("pwsh", "powershell.exe") if shutil.which(host)]
+        if not hosts:
+            self.skipTest("PowerShell is required")
+        for host in hosts:
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as temporary:
+                script = self.write_script(
+                    Path(temporary),
+                    """
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 3.0
+Add-Type -AssemblyName System.IO.Compression
+$file = Get-Item -LiteralPath $PSCommandPath
+$stagingRoot = $file.DirectoryName
+$name = $file.Name
+$zip = [IO.Compression.ZipArchive]::new([IO.MemoryStream]::new(), [IO.Compression.ZipArchiveMode]::Create)
+$entry = $zip.CreateEntry($name)
+$zip.Dispose()
+try {
+"""
+                    + copy_entry
+                    + """
+    throw 'Expected the disposed archive to reject opening the entry.'
+}
+catch {
+    if ($_.Exception.GetBaseException() -isnot [ObjectDisposedException]) { throw }
+    if ($source.CanRead) { throw 'Source stream still open after failed ZIP entry open.' }
+}
+""",
+                )
+                result = subprocess.run(
+                    [host, "-NoProfile", "-File", str(script)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_content_hash_accepts_empty_bytes_but_rejects_null(self):
         definitions = SCRIPT_PATH.read_text(encoding="utf-8").split(
             "$repoRoot = (Resolve-Path", 1
