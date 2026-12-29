@@ -323,7 +323,6 @@ SEALED_SCRIPTS = {
     "release-package/publish/publish": "sha256:9d312c3734fe0a587320b1e7838b9092a6a38432ba608130925a0cfff897cc43",
     "release-package/publish/verify": "sha256:324c33aed75e465d147b2b240a6ffd98419a7c2f9f0c6f75bebf52daa867985c",
     "release-package/release-checks/require-successful-release-event-workflows": "sha256:2e71c61c3297b051a6e4de91a58cc0b0ba41fe66c2be05e21574e8de1b068175",
-    "repository-audit/quality-linux/verify-exact-audit-revision": "sha256:07e874a372fb20ac4337d8333f223c2b351b46193b92201c7c74a6b549b4ad8c",
 }
 
 
@@ -408,18 +407,6 @@ def activation_contract(automation: str) -> dict:
                 },
                 "run": SEALED_SCRIPTS["agent-rules-update/activation/activation"],
             },
-        ],
-    }
-
-
-def audit_revision_step() -> dict:
-    return {
-        "shell": "bash",
-        "env": {
-            "AUDIT_COMMIT_SHA": "${{ github.event.pull_request.head.sha || github.sha }}"
-        },
-        "run": SEALED_SCRIPTS[
-            "repository-audit/quality-linux/verify-exact-audit-revision"
         ],
     }
 
