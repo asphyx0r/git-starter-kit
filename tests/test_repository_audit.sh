@@ -44,7 +44,7 @@ run_nested_failure_checks() (
   )
   : >"${trace}"
   (
-    git() { printf '%s\n' first.ps1 second.ps1; }
+    git() { printf '%s\0' first.ps1 second.ps1; }
     failing_node() {
       printf 'node\n' >>"${trace}"
       return 23
@@ -52,6 +52,28 @@ run_nested_failure_checks() (
     check_powershell_line_endings failing_node || status=$?
     ((status == 23)) || fail 'actual line-ending helper ignored its intermediate Node failure'
     [[ "$(wc -l <"${trace}")" == 1 ]] || fail 'line-ending helper continued after failure'
+  )
+  (
+    git() {
+      printf 'partial.ps1\0'
+      return 23
+    }
+    check_powershell_line_endings true || status=$?
+    ((status == 23)) || fail 'line-ending helper ignored Git listing failure'
+  )
+  (
+    local fixture="${test_temp}/ps-paths" path='préparation [locale].ps1'
+    git init -q "${fixture}"
+    cd "${fixture}"
+    git config core.quotePath true
+    printf 'exit 0\r\n' >"${path}"
+    git add -- ./*.ps1
+    check_powershell_line_endings node || fail 'valid accented PowerShell path was misread'
+    printf 'exit 0\n' >"${path}"
+    if check_powershell_line_endings node 2>"${trace}"; then
+      fail 'LF in the accented PowerShell path was ignored'
+    fi
+    grep -F "uniform CRLF: ${path}" "${trace}" >/dev/null || fail 'PowerShell diagnostic lost the path'
   )
   (
     resolve_command() { return 23; }
