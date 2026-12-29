@@ -378,6 +378,9 @@ for ($index = 0; $index -lt $args.Count; $index++) {
             $index++
         }
         default {
+            if ($args[$index] -match '^(--remote=|-r.)') {
+                throw "--remote requires a separate value."
+            }
             throw "Unknown argument: $($args[$index])"
         }
     }
@@ -399,6 +402,11 @@ if ([string]::IsNullOrWhiteSpace($path)) {
 
 if ([string]::IsNullOrWhiteSpace($tag) -or $tag -notmatch $SemVerTagPattern) {
     throw "--tag must be a SemVer tag prefixed with v, for example v1.0.0."
+}
+
+$sshUserPattern = '^(ssh|git\+ssh|ssh\+git)://[a-z0-9._-]+@[^/@]+(/|$)'
+if ($remote -match '://.*[?#]' -or ($remote -match '://[^/]*@' -and $remote -notmatch $sshUserPattern)) {
+    throw "--remote must not contain credentials, a query or a fragment."
 }
 
 $targetPath = Get-FullPath -InputPath $path

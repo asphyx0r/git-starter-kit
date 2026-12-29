@@ -463,6 +463,44 @@ class InitializerTests(unittest.TestCase):
             if shell != self.shells()[-1]:
                 self.reset_fixture()
 
+    def test_remote_credentials_are_rejected_before_output_or_mutation(self):
+        self.git("init", "--quiet")
+        before = self.snapshot()
+        marker = os.urandom(12).hex()
+        user_info = f"user:{marker}"
+        for shell in self.shells():
+            for case, arguments in (
+                ("password", ("--remote", f"https://{user_info}@example.test/repo")),
+                ("token", ("-r", f"https://{marker}@example.test/repo", "--dry-run")),
+                ("ssh", ("-r", f"ssh://git:{marker}@example.test/repo")),
+                ("query", ("-r", f"https://example.test/repo?token={marker}")),
+                ("fragment", ("-r", f"https://example.test/repo#{marker}")),
+                ("inline", (f"--remote=https://{marker}@example.test/repo",)),
+            ):
+                with self.subTest(shell=shell, case=case):
+                    result = self.run_initializer(
+                        shell, "--verbose", *arguments, answers="n\n"
+                    )
+                    self.assertFalse(marker in result.stdout + result.stderr)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                    self.assertNotIn("git -C", result.stderr)
+                    self.assertIn("--remote", result.stderr)
+                    self.assertEqual(self.snapshot(), before)
+
+    def test_remote_paths_and_ssh_usernames_are_accepted(self):
+        for shell in self.shells():
+            for remote in (
+                "git@example.test:org/repo.git",
+                "ssh://git@example.test:2222/org/repo.git",
+                "https://example.test/org/repo.git",
+                str(self.root.parent / "local @remote #1.git"),
+            ):
+                with self.subTest(shell=shell, remote=remote):
+                    result = self.run_initializer(shell, "-r", remote, answers="n\n")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("Remote: ", result.stdout)
+
     def test_dry_run_does_not_change_target_or_unborn_git(self):
         for shell in self.shells():
             for unborn in (False, True):
