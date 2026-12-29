@@ -252,6 +252,8 @@ jobs:
     if: github.repository == 'asphyx0r/git-starter-kit'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    outputs:
+      release_id: ${{ steps.checks.outputs.release_id }}
     permissions:
       contents: read
       actions: read
@@ -266,19 +268,27 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Require successful release event workflows
+        id: checks
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
           RELEASE_SHA: ${{ needs.build.outputs.release_sha }}
+          EVENT_RELEASE_ID: ${{ github.event.release.id }}
         run: |
           set -euo pipefail
           deadline=$((SECONDS + 1800))
-          published_at="$(timeout 30s gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" \
-            --jq 'select(.draft == false) | .published_at')"
-          if [[ -z "$published_at" || "$published_at" == null ]]; then
+          release_info="$(timeout 30s gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" \
+            --jq 'select(.draft == false) | [.id, .published_at] | @tsv')"
+          IFS=$'\t' read -r release_id published_at <<<"$release_info"
+          if [[ ! "$release_id" =~ ^[1-9][0-9]*$ || -z "$published_at" || "$published_at" == null ]]; then
             echo "A published release is required for event verification." >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == release &&
+            ( "$release_id" != "$EVENT_RELEASE_ID" || "$RELEASE_SHA" != "$GITHUB_SHA" ) ]]; then
+            echo "Release identity does not match the published event." >&2
             exit 1
           fi
           workflow_ids=()
@@ -297,6 +307,7 @@ jobs:
               --created-after "$published_at" --timeout-seconds "$remaining" \
               --poll-seconds 5 --verbose
           done
+          printf 'release_id=%s\n' "$release_id" >> "$GITHUB_OUTPUT"
 
   publish:
     name: Publish release package
@@ -366,6 +377,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          RELEASE_SHA: ${{ needs.build.outputs.release_sha }}
+          RELEASE_ID: ${{ needs.release-checks.outputs.release_id }}
           EVENT_NAME: ${{ github.event_name }}
           PRERELEASE: ${{ github.event.release.prerelease }}
           TRANSFER_ROOT: ${{ runner.temp }}/release-package-publish
@@ -412,8 +425,11 @@ jobs:
 
           release = api(f"repos/{repository}/releases/tags/{quote(tag, safe='')}")
           release_id = release["id"]
-          if type(release_id) is not int or release_id <= 0:
-              raise SystemExit("Invalid release ID.")
+          if type(release_id) is not int or release_id <= 0 or str(release_id) != os.environ["RELEASE_ID"]:
+              raise SystemExit("Selected published release identity changed.")
+          release_sha = os.environ["RELEASE_SHA"]
+          if not re.fullmatch(r"[0-9a-f]{40}", release_sha):
+              raise SystemExit("Invalid release commit.")
           release_endpoint = f"repos/{repository}/releases/{release_id}"
 
           def require_release(current):
@@ -423,6 +439,20 @@ jobs:
                   or type(current.get("prerelease")) is not bool
               ):
                   raise SystemExit("Selected published release identity changed.")
+              ref = api(f"repos/{repository}/git/ref/tags/{quote(tag, safe='')}")
+              if ref["ref"] != f"refs/tags/{tag}":
+                  raise SystemExit("Release tag reference changed.")
+              target = ref["object"]
+              if target["type"] == "tag":
+                  tag_sha = target["sha"]
+                  if not re.fullmatch(r"[0-9a-f]{40}", tag_sha):
+                      raise SystemExit("Invalid release tag object.")
+                  annotated = api(f"repos/{repository}/git/tags/{tag_sha}")
+                  if annotated["sha"] != tag_sha or annotated["tag"] != tag:
+                      raise SystemExit("Release tag object changed.")
+                  target = annotated["object"]
+              if target["type"] != "commit" or target["sha"] != release_sha:
+                  raise SystemExit("Release tag target changed.")
               return current
 
           def asset_endpoint(asset):
@@ -480,15 +510,16 @@ jobs:
 
           require_release(release)
           existing, starters = classify_assets(allow_starter=True)
-          require_release(api(release_endpoint))
           for asset in starters:
               confirmed = api(asset_endpoint(asset))
               if any(confirmed.get(key) != asset.get(key) for key in ("id", "name", "state", "size")):
                   raise SystemExit("Incomplete release asset changed before repair.")
           for asset in starters:
+              require_release(api(release_endpoint))
               api(asset_endpoint(asset), "--method", "DELETE")
           for name in expected:
               if name not in existing or existing[name] in starters:
+                  require_release(api(release_endpoint))
                   api(
                       f"https://uploads.github.com/repos/{repository}/releases/{release_id}"
                       f"/assets?name={quote(name, safe='')}",

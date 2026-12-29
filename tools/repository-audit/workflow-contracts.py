@@ -313,9 +313,9 @@ SEALED_SCRIPTS = {
     "release-package/build/seal": "sha256:a85539b5646f749bf93e5b5626aae5181eb0e4eb71a5ecdb947d2858d52552a8",
     "release-package/build/toolkit": "sha256:d6136325baee4819d3a9aafbb5443aee5e99fb35a2e5ea683212141bfa63fe71",
     "release-package/build/validate-composed-package": "sha256:c3300c59f222ca456ad803f2dedbe8ec12bafab4e611d60cf2cf28c4f4476459",
-    "release-package/publish/publish": "sha256:a3cebbeb68284f3ae220c847b40dd5f40dc30c49e69f04ea6adf334d5de30dd6",
+    "release-package/publish/publish": "sha256:9d312c3734fe0a587320b1e7838b9092a6a38432ba608130925a0cfff897cc43",
     "release-package/publish/verify": "sha256:324c33aed75e465d147b2b240a6ffd98419a7c2f9f0c6f75bebf52daa867985c",
-    "release-package/release-checks/require-successful-release-event-workflows": "sha256:9fce436f57a77b549350f42a8e49574ef3af47a2bb101131ee2e741b83788aff",
+    "release-package/release-checks/require-successful-release-event-workflows": "sha256:2e71c61c3297b051a6e4de91a58cc0b0ba41fe66c2be05e21574e8de1b068175",
     "repository-audit/quality-linux/verify-exact-audit-revision": "sha256:07e874a372fb20ac4337d8333f223c2b351b46193b92201c7c74a6b549b4ad8c",
 }
 
@@ -530,6 +530,7 @@ def release_package_contract(node_version: str) -> dict:
                 "if": "github.repository == 'asphyx0r/git-starter-kit'",
                 "runs-on": "ubuntu-24.04",
                 "timeout-minutes": 35,
+                "outputs": {"release_id": "${{ steps.checks.outputs.release_id }}"},
                 "permissions": {"contents": "read", "actions": "read"},
                 "steps": [
                     {
@@ -542,12 +543,14 @@ def release_package_contract(node_version: str) -> dict:
                         },
                     },
                     {
+                        "id": "checks",
                         "shell": "bash",
                         "env": {
                             "GH_TOKEN": "${{ github.token }}",
                             "GH_REPO": "${{ github.repository }}",
                             "RELEASE_TAG": "${{ needs.build.outputs.release_tag }}",
                             "RELEASE_SHA": "${{ needs.build.outputs.release_sha }}",
+                            "EVENT_RELEASE_ID": "${{ github.event.release.id }}",
                         },
                         "run": SEALED_SCRIPTS[
                             "release-package/release-checks/require-successful-release-event-workflows"
@@ -591,6 +594,8 @@ def release_package_contract(node_version: str) -> dict:
                             "GH_TOKEN": "${{ github.token }}",
                             "GH_REPO": "${{ github.repository }}",
                             "RELEASE_TAG": "${{ needs.build.outputs.release_tag }}",
+                            "RELEASE_SHA": "${{ needs.build.outputs.release_sha }}",
+                            "RELEASE_ID": "${{ needs.release-checks.outputs.release_id }}",
                             "EVENT_NAME": "${{ github.event_name }}",
                             "PRERELEASE": "${{ github.event.release.prerelease }}",
                             "TRANSFER_ROOT": "${{ runner.temp }}/release-package-publish",
