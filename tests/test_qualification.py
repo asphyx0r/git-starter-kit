@@ -310,6 +310,19 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("{resolve,verify,seal}", result.stdout)
 
+    def test_archive_transport_stops_after_first_excess_byte(self):
+        source = io.BytesIO(b"123456789extra")
+        with (
+            mock.patch.object(self.q, "ARCHIVE_LIMIT", 8),
+            mock.patch.object(self.q, "module") as loader,
+        ):
+            scope = loader.return_value.ProcessScope.return_value
+            scope.__enter__.return_value.process.stdout = source
+            with self.assertRaisesRegex(ValueError, "size limit"):
+                self.q.download_archive("repos/owner/repo/artifacts/1/zip", "unused")
+            self.assertEqual(source.tell(), 9)
+            scope.__exit__.assert_called_once()
+
     def test_api_transport_is_get_only_bounded_and_preserves_binary(self):
         payload = subprocess.CompletedProcess([], 0, stdout=b'[{"workflow_runs": []}]')
         with mock.patch.object(subprocess, "run", return_value=payload) as process:
@@ -328,11 +341,46 @@ class QualificationTests(unittest.TestCase):
                 ],
             )
             self.assertEqual(process.call_args.kwargs["timeout"], 60)
-            payload.stdout = b"raw archive"
+        archive = b"\x00\xff" * 32768 + b"\r\n"
+        endpoint = "repos/owner/repo/artifacts/1/zip"
+        expected = "sha256:" + hashlib.sha256(archive).hexdigest()
+        with (
+            mock.patch.object(self.q, "ARCHIVE_LIMIT", len(archive)),
+            mock.patch.object(self.q, "module") as loader,
+        ):
+            scope = loader.return_value.ProcessScope.return_value.__enter__.return_value
+            scope.process.stdout = io.BytesIO(archive)
+            scope.process.wait.return_value = 0
+            scope.expired.is_set.return_value = False
             self.assertEqual(
-                self.q.api_request("repos/owner/repo/artifacts/1/zip", binary=True),
-                b"raw archive",
+                self.q.download_archive(endpoint, expected).read(), archive
             )
+            loader.return_value.ProcessScope.assert_called_once_with(
+                ["gh", "api", endpoint],
+                timeout=60,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+
+    def test_archive_transport_rejects_timeout_or_failed_command(self):
+        for expired, failure in (
+            (True, subprocess.TimeoutExpired),
+            (False, subprocess.CalledProcessError),
+        ):
+            with (
+                self.subTest(expired=expired),
+                mock.patch.object(self.q, "module") as loader,
+            ):
+                scope = loader.return_value.ProcessScope.return_value
+                running = scope.__enter__.return_value
+                running.process.stdout = io.BytesIO(b"partial")
+                running.process.wait.return_value = 1
+                running.expired.is_set.return_value = expired
+                with self.assertRaises(failure):
+                    self.q.download_archive(
+                        "repos/owner/repo/artifacts/1/zip", "unused"
+                    )
+                scope.__exit__.assert_called_once()
 
     def test_invalid_json_types_links_and_api_pages_are_rejected(self):
         path = self.root / "value.json"
@@ -700,6 +748,7 @@ class QualificationPacketTests(unittest.TestCase):
             "/workflows/repository-audit.yml",
             "/runs/40",
             "/artifacts/71",
+            "/artifacts/71/zip",
         ):
             for invalid in ([], None):
                 with self.subTest(endpoint=suffix, value=invalid):
@@ -749,6 +798,18 @@ class QualificationPacketTests(unittest.TestCase):
         result = self.verify()
         self.assertEqual(result["decision"], "full")
         self.assertIn("Coverage FAIL", result["reason"])
+
+    def test_download_runner_must_match_trusted_revision(self):
+        def changed_runner(endpoint):
+            if "/contents/tools/process_runner.py?" in endpoint:
+                return {
+                    "encoding": "base64",
+                    "content": base64.b64encode(b"other runner").decode(),
+                }
+            return self.api(endpoint)
+
+        with self.assertRaisesRegex(ValueError, "process_runner"):
+            self.q.trusted_inputs(self.root, "main", changed_runner)
 
     def test_trust_changes_and_invalid_commits_are_full_without_writing_proof(self):
         for response in ([], [None], [{"sha": "short"}], [{"sha": "f" * 40}]):
