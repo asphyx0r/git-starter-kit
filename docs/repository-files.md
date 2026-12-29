@@ -7,8 +7,11 @@ template.
 
 ## Scope
 
-This inventory covers repository-level files and directories that are included,
-deferred, or explicitly excluded from the template.
+This inventory describes the tracked files and directories of the starter
+repository. It also documents `_starter-kit-files.json`, which the builder
+generates in the initialization ZIP. See
+[Consumer package composition](#consumer-package-composition) for the files
+the builder replaces or excludes.
 
 ## Status definitions
 
@@ -254,11 +257,12 @@ deferred, or explicitly excluded from the template.
   Reference deletions report that no new commit exists and skip content checks.
 - Notes: The seven-job graph contains activation, two fresh OS checks, one
   common qualification decision, two conditional heavy OS suites and the
-  aggregate. Linux uses Ubuntu 24.04 with Python 3.11; Windows uses Windows
-  2025 with Python 3.14. Both use Node.js
-  24.20.0, actions pinned by SHA, locked Python and npm dependencies, and the
-  integrity-pinned external-tool installer without a Go bootstrap. Download
-  caches use the dependency locks and runtime policy; installs still verify
+  aggregate. Linux uses Ubuntu 24.04 with Python 3.11. Windows Server 2025
+  runs Python 3.14 and also checks selected source workflow contracts on
+  Python 3.15. Both platforms use Node.js 24.20.0, actions pinned by SHA,
+  locked Python and npm dependencies, and the integrity-pinned external-tool
+  installer without a Go bootstrap. Download caches use the dependency locks and runtime
+  policy. Installs still verify
   hashes and disable npm lifecycle scripts. Each dependency family is installed
   once per isolated job. Superseded PR and ordinary branch-push runs are cancelled;
   tags, releases, manual runs and release-preflight branches retain their evidence.
@@ -340,19 +344,21 @@ deferred, or explicitly excluded from the template.
   dispatch.
 - Notes: A read-only `build` job validates the canonical repository and release
   inputs, installs each locked quality environment once, and seals exactly the
-  full package, upgrade toolkit, and `SHA256SUMS` as three regular files. The
-  dependent `publish` job alone has `contents: write` and the `release`
-  environment. It checks out no repository, executes no downloaded payload,
-  revalidates the three names and SHA-256 values before exposing its
-  write-scoped token, compares all remote assets before mutation, reuses
-  identical uploads and sends only missing files. It refuses mismatches,
+  full package, upgrade toolkit, and `SHA256SUMS` as three regular files.
+  The read-only `release-checks` job verifies the release and passes its ID to
+  `publish`. Only `publish` has `contents: write` and the `release` environment.
+  It runs without a checkout and never executes downloaded payloads. It checks
+  the three names and SHA-256 values before exposing its write-scoped token.
+  Before changing assets, it verifies the release ID and confirms that the
+  tag still points to the checked commit. It compares all remote assets,
+  reuses identical uploads and sends only missing files. It refuses mismatches,
   duplicates and unknown assets; an absent digest is verified by streaming
   the exact asset ID. Only a confirmed empty `starter` residue is repairable.
   Tag-scoped concurrency does not cancel an in-progress run. Automatic runs use
   `latest` and promote a prerelease only after checking the release identity
   and all three remote assets again; manual runs validate an
   explicit release tag and never promote. Actions are pinned by SHA, checkout
-  credentials are not persisted, and both jobs are limited to the exact
+  credentials are not persisted, and all three jobs are limited to the exact
   canonical repository. This source-only workflow is excluded from derived
   packages.
 
@@ -474,6 +480,17 @@ deferred, or explicitly excluded from the template.
   sibling sections. Repository-specific proper-name and link-style policies
   remain local extensions.
 
+### `.starter-kit-project.json`
+
+- Type: `file`
+- Status: `required`
+- Goal: Declares the source repository role, release kind and automation
+  settings.
+- Usage: Keep the source role and deployment releases enabled for starter
+  maintenance.
+- Notes: All three automations are enabled. The builder generates separate
+  defaults for new projects.
+
 ### `.vscode/`
 
 - Type: `directory`
@@ -561,13 +578,14 @@ deferred, or explicitly excluded from the template.
 - Status: `optional`
 - Goal: Describes the exact tagged release tree and its explicit release
   metadata.
-- Usage: Validate it with `templates/release/manifest.schema.json` and compare
-  its inventory with `SHA256SUMS`.
-- Notes: Generated from `templates/release/manifest.template.json`. The release
-  workflow resolves values from explicit current input, authoritative project
-  sources, exact release facts, or a non-conflicting previous manifest. It asks
-  the user only for unresolved or contradictory values and never invents a
-  default. Starter packages omit this source-release state.
+- Usage: Use the `check` command of `tools/release-artifacts.py` to verify the
+  manifest and `SHA256SUMS` against the index or a tagged tree.
+- Notes: Repository releases use the Git tree inventory schema. Deployment
+  releases use `templates/release/manifest.template.json` and explicit metadata.
+  The deployment workflow resolves values from current input, authoritative
+  project sources, exact release facts or a compatible previous manifest.
+  It requests clarification for missing or contradictory values. Starter
+  packages omit this source-release state.
 
 ### `AGENTS.md`
 
@@ -722,6 +740,16 @@ deferred, or explicitly excluded from the template.
 - Usage: Keep tools generic and tied to documented repository workflows.
 - Notes: Avoid project-specific build, test, or deploy automation here.
 
+### `tools/automation_config.py`
+
+- Type: `file`
+- Status: `required`
+- Goal: Decides whether to run an optional automation.
+- Usage: Workflows use the shared configuration reader to check activation for
+  the current event.
+- Notes: Guarded merges read the target configuration from one immutable
+  default-branch commit.
+
 ### `tools/backup-target-directory.py`
 
 - Type: `file`
@@ -730,11 +758,12 @@ deferred, or explicitly excluded from the template.
   the archive name.
 - Usage: Run with an existing source and external target directory; use
   `--dry-run` before creating the archive.
-- Notes: Uses only the Python standard library, includes `.git` and all files
-  present during staging, and rejects symbolic links and Windows junctions.
-  Source staging and ZIP creation use a verified local buffer. The closed ZIP
-  is transferred to a temporary target file and published without overwriting
-  an existing archive; Windows uses rename, while Linux requires hard-link
+- Notes: Uses the Python standard library to back up regular files, including
+  those in `.git`. It rejects symbolic links, Windows junctions and special
+  files. It stages the source in a verified local buffer and checks the staged
+  tree and ZIP against the source inventory before transfer. It copies the
+  closed ZIP to a temporary target file and publishes it without overwriting
+  an existing archive. Windows uses rename, while Linux requires hard-link
   support. See the [backup tool reference](../tools/README.md#backup-target-directorypy)
   for the v2.11.2 publication regression, buffer policy, and integration tests.
   The archive name contains the captured 12-character `HEAD` and only a SemVer
@@ -748,10 +777,11 @@ deferred, or explicitly excluded from the template.
 - Status: `optional`
 - Goal: Generates a starter-kit release package enriched with agent rules.
 - Usage: Run from the release package workflow or manually with PowerShell.
-- Notes: Copies core paths from the tracked release manifest for SemVer
-  packages, reads contents and modes from the selected `HEAD` with its explicit
-  CRLF text attributes, resolves `latest` through the public GitHub release API by default,
-  and verifies tracked rule hashes and
+- Notes: For SemVer packages, reads tracked paths once and batches Git object
+  reads to preserve the selected commit's bytes and file modes. It applies
+  explicit CRLF attributes, uses the tagged commit time and fixes ZIP metadata
+  for reproducible builds. It resolves `latest` through the public GitHub
+  release API by default and verifies tracked rule hashes and
   provenance against that release. It writes repository provenance plus
   per-file raw and canonical SHA-256 hashes, content kinds, modes, and upgrade
   strategies for every distributed file, including dotfiles, validates package
@@ -832,8 +862,9 @@ deferred, or explicitly excluded from the template.
   directories before running `check-coverage.py`.
 - Notes: Source-only tool, excluded from consumer packages. Requires exact
   commit/run/attempt identity, locked Coverage and policy,
-  data/source hashes and safe relative source paths. Rejects missing or stale
-  inputs; produces union and Linux recheck reports without relaxing floors.
+  data/source hashes and safe relative source paths. Rejects stale or missing
+  inputs and runs with no discovered tests or only skipped tests. Produces
+  union and Linux recheck reports without relaxing floors.
 
 ### `tools/quality/qualification.py`
 
@@ -843,7 +874,8 @@ deferred, or explicitly excluded from the template.
 - Usage: The source workflow invokes `resolve`, `verify` and `seal` with its
   event identity and immutable evidence paths. Follow the
   [canonical protocol](release-package.md#controlled-ci-qualification).
-- Notes: Source-only and excluded from consumer packages. Missing proof before
+- Notes: Source-only and excluded from consumer packages. The trusted process
+  runner limits archive downloads during transfer. Missing proof before
   the common decision selects both full suites; lost proof after reuse fails
   the aggregate. Consumers cannot renew the producer's identity or lifetime.
 
@@ -882,8 +914,9 @@ deferred, or explicitly excluded from the template.
 - Goal: Locks the complete npm dependency graph used by repository quality
   checks.
 - Usage: Install it with `npm ci --ignore-scripts --prefix tools/quality`.
-- Notes: Records exact package versions and registry integrity values; do not
-  edit it independently from `package.json`.
+- Notes: Records exact versions and registry integrity values. Keep direct
+  dependencies and overrides aligned with `package.json`. Transitive security
+  updates can change the lockfile alone.
 
 ### `tools/quality/package.json`
 
@@ -912,9 +945,10 @@ deferred, or explicitly excluded from the template.
   findings without advisory exclusions.
 - Usage: Run `audit` for a bounded registry check. See
   [the tool guide](../tools/README.md#qualitynpm-securitypy).
-- Notes: Preserves raw reports, isolates temporary caches and fails closed on
-  invalid reports or registry errors. The retired `patch` and `verify` commands
-  are rejected; clean npm installations restore upstream package bytes.
+- Notes: Preserves raw reports and isolates temporary caches. Rejects registry
+  errors, inconsistent exit codes and reports that understate advisory severity.
+  Clean installations restore upstream package bytes. The retired `patch` and
+  `verify` commands are rejected.
 
 ### `tools/initialize-repository.py`
 
@@ -922,10 +956,12 @@ deferred, or explicitly excluded from the template.
 - Status: `required`
 - Goal: Validates generated package ownership and prepares the exact initial
   system index used by the public initializers.
-- Usage: Use the public initializer normally; helper `validate` and `prepare`
-  accept `--path`, with `--tag` and a side-effect-free `--dry-run`.
-- Notes: Reuses the release SemVer validator before changelog, chmod or index
-  mutations. The required sibling release/runtime files travel with the package.
+- Usage: Use the public initializer. Both `validate` and `prepare` accept
+  `--path`, `--tag` and `--dry-run`.
+- Notes: Validates the tag and checks the inventory before changing files.
+  An actual `prepare` requires the repository root, an unborn `main` branch
+  and no existing history. It prepares the changelog, release artifacts and
+  index modes only after those checks pass.
 
 ### `tools/quality/pyproject.toml`
 
@@ -1039,6 +1075,7 @@ deferred, or explicitly excluded from the template.
   helper functions.
 - Notes: Keeps cleanup bounded to audit-owned temporary directories and
   resolves push, pull-request, release, and local audit ranges explicitly.
+  Tracked PowerShell paths retain non-ASCII characters and embedded spaces.
 
 ### `tools/repository-audit/contracts.sh`
 
@@ -1062,10 +1099,12 @@ deferred, or explicitly excluded from the template.
   retains release-tag artifact validation. Clone guards compare directory
   identities so equivalent Git Bash mount paths remain valid. One affected-path
   mapping selects snapshots and test modules for both hooks.
-  Source test edits select their own suite; initializer tools select initializer
-  tests. Hook wrappers select common and focused shell suites. Shared/unknown
-  paths retain all Python tests and all six shell suites: common hooks, commit
-  messages, pre-commit, pre-push, repository audit and agent rules transfer.
+  Source test edits select their own suite. A deleted or renamed test selects
+  the remaining tests in its family from the pushed revision. Initializer
+  tools select initializer tests. Hook wrappers select common and focused
+  shell suites. Shared or unknown paths retain all Python tests and all six
+  shell suites covering common hooks, commit messages, pre-commit, pre-push,
+  repository audit and agent rules transfer.
   Missing selections fail.
 
 ### `tools/repository-audit/profiles.sh`
@@ -1076,8 +1115,9 @@ deferred, or explicitly excluded from the template.
 - Usage: The dispatcher selects the requested full, read-only, focused, fast,
   platform-specific, or hook profile.
 - Notes: The full/static profile owns exhaustive quality, guarded-workflow
-  contract, coverage, behavior, smoke, and commit-range validation; focused
-  profiles avoid repeating unrelated work.
+  contract, coverage, behavior, smoke and commit-range validation. Bash
+  syntax checks, ShellCheck and shfmt share a script inventory. Full and
+  read-only audits share Commitlint range checks.
 
 ### `tools/repository-audit/security.sh`
 
@@ -1118,9 +1158,63 @@ deferred, or explicitly excluded from the template.
   changes and bounded download-cache edits do not require policy updates;
   permissions, dependencies, action SHAs, credential placement and executed
   guards remain enforced. Named script seals hash normalized shell structure and
-  embedded Python syntax trees without duplicating the executable bodies. Runtime versions
-  come from the quality registry. Default selection preserves the source-only
-  release workflow boundary; explicit workflow selection remains strict.
+  embedded Python syntax trees. Normalization preserves fingerprints for
+  ordinary imports across Python versions and distinguishes lazy imports on
+  Python 3.15. Runtime versions come from the quality registry. Default
+  selection preserves the source-only release workflow boundary. Explicit
+  workflow selection remains strict.
+
+### `tools/git-inventory-context/`
+
+- Type: `directory`
+- Status: `required`
+- Goal: Lets Git list committable files before a project has a `.git`
+  directory.
+- Usage: The initializer passes this directory to `git ls-files` with the
+  target as the work tree.
+- Notes: The initializer checks the exact entries and contents and rejects
+  links before using the context.
+
+### `tools/git-inventory-context/HEAD`
+
+- Type: `file`
+- Status: `required`
+- Goal: Identifies `main` as the initial branch in the static Git context.
+- Usage: Keep the symbolic reference to `refs/heads/main` intact.
+- Notes: This file belongs to the inventory context and does not set the target
+  repository's branch.
+
+### `tools/git-inventory-context/objects/`
+
+- Type: `directory`
+- Status: `required`
+- Goal: Provides the object directory Git expects in the static context.
+- Usage: Ship this directory with its empty marker.
+- Notes: Stored Git objects would invalidate the context.
+
+### `tools/git-inventory-context/objects/.gitkeep`
+
+- Type: `file`
+- Status: `required`
+- Goal: Keeps the empty object directory in Git and the initialization ZIP.
+- Usage: Leave this marker empty.
+- Notes: The initializer verifies its contents before listing files.
+
+### `tools/git-inventory-context/refs/`
+
+- Type: `directory`
+- Status: `required`
+- Goal: Provides the reference directory Git expects in the static context.
+- Usage: Ship this directory with its empty marker.
+- Notes: The initial branch has no commit or stored reference.
+
+### `tools/git-inventory-context/refs/.gitkeep`
+
+- Type: `file`
+- Status: `required`
+- Goal: Keeps the empty reference directory in Git and the initialization ZIP.
+- Usage: Leave this marker empty.
+- Notes: The initializer rejects additional entries in this directory.
 
 ### `tools/git_objects.py`
 
@@ -1143,6 +1237,17 @@ deferred, or explicitly excluded from the template.
 - Notes: Contains ordinary child processes in a Windows Job Object or a POSIX
   process group. Distributed with the release validator and standalone toolkit.
 
+### `tools/project_config.py`
+
+- Type: `file`
+- Status: `required`
+- Goal: Parses `.starter-kit-project.json` and defines defaults for new
+  projects.
+- Usage: Validation, automation and packaging share the same configuration
+  rules.
+- Notes: A missing file selects legacy behavior. Invalid content fails
+  validation.
+
 ### `tools/project_validation.py`
 
 - Type: `file`
@@ -1159,13 +1264,13 @@ deferred, or explicitly excluded from the template.
 - Status: `required`
 - Goal: Prepares and validates `VERSION`, `SHA256SUMS`, and `manifest.json`
   against an exact Git tree.
-- Usage: Run `prepare` with a SemVer tag, one UTC release timestamp, and an
-  explicit metadata JSON file outside the repository; run `check` against the
-  index or a tagged tree.
-- Notes: Inventories Git blobs rather than working-tree files, ignores
-  untracked and ignored content, validates Draft 2020-12 JSON Schema formats,
-  and never derives unknown business metadata. Preparation validates template
-  and schema from the selected inventory snapshot before writing outputs.
+- Usage: Run `prepare` with a SemVer tag and one UTC release timestamp.
+  The default `--kind deployment` requires `--metadata-file` outside the
+  repository. Use `--kind repository` without a metadata file for a Git tree
+  inventory. Run `check` against the index or a tagged tree.
+- Notes: Reads Git blobs, ignores untracked content and validates the selected
+  schema with Draft 2020-12 format checks. Deployment preparation also validates
+  the template from the selected snapshot before writing outputs.
 
 ### `tools/release-artifacts-requirements.txt`
 
@@ -1261,7 +1366,8 @@ deferred, or explicitly excluded from the template.
 - Usage: The CLI uses it for `build` and `toolkit` operations before target
   planning or application.
 - Notes: Enforces safe archive paths, exact starter provenance, hashes,
-  strategy manifests, and the complete source-only module inventory.
+  strategy manifests and the complete source-only module inventory. Uses
+  stable ZIP metadata and validates temporary archives before publication.
 
 ### `tools/starter_kit_upgrade/cli.py`
 
@@ -1291,8 +1397,9 @@ deferred, or explicitly excluded from the template.
 - Goal: Evaluates a target repository and produces a guarded upgrade plan.
 - Usage: `plan` and `apply` use it to validate adoption, classify file actions,
   and report operational compliance.
-- Notes: Handles three-way text merges, local ownership, conflicts, starter
-  manifest evolution, and exact-release alignment without writing the target.
+- Notes: Checks the adoption record and its Git evidence before reporting
+  compliance. Handles three-way text merges, local ownership, conflicts,
+  manifest evolution and exact-release alignment without writing the target.
 
 ### `tools/starter-kit-manifest.py`
 
@@ -1313,20 +1420,17 @@ deferred, or explicitly excluded from the template.
 - Goal: Initializes a target Git repository from PowerShell after explicit
   user confirmation.
 - Usage: Run with `--path <directory>` and optional `--tag <tag>`,
-  `--remote <url>`, and `--verbose`. Run without arguments to show help.
-- Notes: Requires Bash 4 or newer, validates SemVer tags covered by CI smoke
-  cases, requires
-  existing non-empty target directories,
-  previews committable files from Git porcelain status without creating target
-  Git metadata, explains invalid preexisting `.git` metadata, warns on risky
-  credential, direnv, and artifact paths, refuses
-  existing target commits, writes prompts without polluting confirmation
-  return values, writes verbose traces without polluting Git command return
-  values, reads confirmation answers from standard input for
-  deterministic CI smoke tests, warns on runtime storage paths, creates the
-  first Conventional Commit from one temporary UTF-8 message file validated by
-  Commitlint and the forced repository hooks, verifies the recorded message,
-  tags it, and only pushes when `--remote` is provided.
+  `--remote <url>`, `--dry-run` and `--verbose`. Run without arguments for help.
+- Notes: Requires a non-empty target directory and a SemVer tag with a
+  lowercase `v` prefix. Pass the remote as a separate argument. SSH usernames
+  are allowed. Embedded credentials, queries and fragments are rejected.
+  The initializer previews Git status without creating target metadata,
+  rejects invalid Git metadata or existing history and warns about sensitive
+  paths and runtime storage. It reads confirmations from standard input
+  and separates prompts and traces from command results. Commitlint and
+  the repository hooks validate the first commit message from a temporary
+  UTF-8 file. The initializer verifies the recorded message, tags the commit
+  and pushes only when `--remote` is supplied.
 
 ### `tools/git-init.sh`
 
@@ -1335,17 +1439,16 @@ deferred, or explicitly excluded from the template.
 - Goal: Initializes a target Git repository from Bash after explicit user
   confirmation.
 - Usage: Run with `--path <directory>` and optional `--tag <tag>`,
-  `--remote <url>`, and `--verbose`. Run without arguments to show help.
-- Notes: Validates SemVer tags covered by CI smoke cases, requires
-  existing non-empty target directories,
-  previews committable files from Git porcelain status without creating target
-  Git metadata, explains invalid preexisting `.git` metadata, warns on risky
-  credential, direnv, artifact, and runtime storage paths, refuses existing
-  target commits, writes verbose Git traces to standard error so they remain
-  visible when command output is suppressed, creates the first Conventional
-  Commit from one temporary message file validated by Commitlint and the
-  forced repository hooks, verifies the recorded message, tags it, and only
-  pushes when `--remote` is provided.
+  `--remote <url>`, `--dry-run` and `--verbose`. Run without arguments for help.
+- Notes: Requires Bash 4 or newer, a non-empty target directory and a SemVer
+  tag with a lowercase `v` prefix. Pass the remote as a separate argument.
+  SSH usernames are allowed. Embedded credentials, queries and fragments
+  are rejected. The initializer previews Git status without creating target
+  metadata, rejects invalid Git metadata or existing history and warns about
+  sensitive paths and runtime storage. Verbose traces go to standard error.
+  Commitlint and the repository hooks validate the first commit message from
+  a temporary file. The initializer verifies the recorded message, tags the
+  commit and pushes only when `--remote` is supplied.
 
 ### `tests/`
 
@@ -1367,6 +1470,16 @@ deferred, or explicitly excluded from the template.
   content, source and target races, lease-protected publication, pull request
   handling, signal cleanup, shallow Git clones and exact command boundaries. It is distributed by
   replacement with the universal synchronization workflow.
+
+### `tests/test_automation_config.py`
+
+- Type: `file`
+- Status: `optional`
+- Goal: Checks event-specific activation and trusted remote configuration.
+- Usage: Run
+  `python -B -m unittest discover -s tests -p test_automation_config.py`.
+- Notes: Covers manual sync, legacy behavior, invalid configuration and
+  mismatched Git object identities.
 
 ### `tests/test_backup_target_directory.py`
 
@@ -1403,12 +1516,42 @@ deferred, or explicitly excluded from the template.
   publication.
 - Usage: Run with Python where PowerShell 7 is available. On Windows, keep
   Windows PowerShell 5.1 available for the dedicated compatibility case.
-- Notes: Builds real packages from alternate Git indexes, checks source-only,
-  merge, initialize-only, and replace perimeters, and proves that build,
-  validation, or replacement failures preserve an existing destination. This
+- Notes: Builds real packages from alternate Git indexes. Checks reproducible
+  ZIP bytes, batched Git reads, stream cleanup and the source-only, merge,
+  initialize-only and replace strategies. Build, validation and replacement
+  failures must preserve an existing destination. This
   canonical-repository test is source-only. Measures inherited-pipe deadlines
   after synchronous process startup. The historical-builder fixture
   excludes newer empty markers.
+
+### `tests/test_external_tools_local.py`
+
+- Type: `file`
+- Status: `optional`
+- Goal: Verifies local and CI installation of pinned external tools.
+- Usage: Run
+  `python -B -m unittest discover -s tests -p test_external_tools_local.py`.
+- Notes: Covers platform selection, dry runs, download limits, archive safety
+  and cleanup after failed installation.
+
+### `tests/test_git_init.py`
+
+- Type: `file`
+- Status: `optional`
+- Goal: Exercises the Bash and PowerShell project initializers.
+- Usage: Run `python -B -m unittest discover -s tests -p test_git_init.py`.
+- Notes: Covers tag and remote validation, previews, cancellation, the first
+  commit and publication to a local remote.
+
+### `tests/test_gitignore.py`
+
+- Type: `file`
+- Status: `optional`
+- Goal: Checks which files the repository and application ignore policies
+  exclude.
+- Usage: Run `python -B -m unittest discover -s tests -p test_gitignore.py`.
+- Notes: Protects source files, fixtures and lockfiles while keeping local
+  outputs and secrets out of Git.
 
 ### `tests/test_historical_release_distribution.py`
 
@@ -1451,6 +1594,16 @@ deferred, or explicitly excluded from the template.
   installation; fixture metadata comes from its lock and the proxy invokes the
   real host CLI. Uses only temporary Git repositories and is source-only.
 
+### `tests/test_initialize_repository.py`
+
+- Type: `file`
+- Status: `optional`
+- Goal: Checks the managed inventory and first-commit preparation.
+- Usage: Run
+  `python -B -m unittest discover -s tests -p test_initialize_repository.py`.
+- Notes: Covers the static Git context, unsafe paths, dry runs and the
+  requirement for an unborn `main` at the repository root.
+
 ### `tests/test_merge_pull_request.py`
 
 - Type: `file`
@@ -1466,6 +1619,16 @@ deferred, or explicitly excluded from the template.
   command start failures from uncertain outcomes and rejects malformed
   repository identities and commit responses. GitHub operations are replaced
   by deterministic in-memory boundaries.
+
+### `tests/test_project_config.py`
+
+- Type: `file`
+- Status: `optional`
+- Goal: Verifies strict project configuration parsing and defaults.
+- Usage: Run
+  `python -B -m unittest discover -s tests -p test_project_config.py`.
+- Notes: Covers missing and malformed files, duplicate keys, automation flags
+  and working directory boundaries.
 
 ### `tests/test_project_validation.py`
 
@@ -1485,8 +1648,9 @@ deferred, or explicitly excluded from the template.
 - Usage: Run with Bash from the repository root.
 - Notes: Exercises argument, input, output, and failure propagation; missing
   dependency guidance; affected-path classification; initializer-owned hook
-  activation; both helper test modules from the pushed SHA; and one ownership
-  listing across managed/deleted and unrelated Unicode paths in disposable repositories.
+  activation and test selection at the pushed commit, including renames and
+  deletions. Checks that one ownership listing covers managed, deleted and
+  unrelated Unicode paths in disposable repositories.
 
 ### `tests/test_quality_pre_commit.sh`
 
@@ -1531,8 +1695,9 @@ deferred, or explicitly excluded from the template.
 - Status: `required`
 - Goal: Protects coverage artifact identity and cross-platform branch combination.
 - Usage: Run through Python unittest discovery with the locked Coverage runtime.
-- Notes: Covers OS path normalization, unioned branches, absent/stale/wrong-SHA
-  measurements, altered source/data, malformed metadata, unsafe paths and CLI errors.
+- Notes: Covers OS path normalization, combined branches, stale or missing
+  measurements, mismatched commits, altered source or data, unsafe paths,
+  malformed metadata, empty or fully skipped suites and CLI errors.
 
 ### `tests/test_qualification.py`
 
@@ -1541,7 +1706,8 @@ deferred, or explicitly excluded from the template.
 - Goal: Protects source CI qualification provenance and the shared fallback.
 - Usage: Run through Python unittest discovery with the locked quality runtime.
 - Notes: Exercises simulated read-only API responses, original-pair integrity,
-  eligibility, expiration, changing attempts and the three CLI commands.
+  eligibility, expiration, changing attempts, oversized downloads, timeouts,
+  process runner provenance and the three CLI commands.
 
 ### `tests/test_qualification_workflow.py`
 
@@ -1581,7 +1747,8 @@ deferred, or explicitly excluded from the template.
 - Usage: Run with Python unittest discovery and the locked quality dependencies.
 - Notes: Covers equivalent YAML presentation and negative mutations of workflow
   fields, job dependencies, commands, privileges and duplicate keys, including
-  source and generated-consumer workflow applicability.
+  source and generated-consumer workflow applicability. Tests ordinary and
+  lazy imports against the embedded Python normalization rules.
 
 ### `tests/test_quality_toolchain.py`
 
@@ -1603,9 +1770,36 @@ deferred, or explicitly excluded from the template.
 - Usage: Run `python -B -m unittest discover -s tests -p test_npm_security.py`.
   Controlled npm responses keep the suite offline and independent of installed
   checkout dependencies.
-- Notes: Covers all severities, stale counts, missing/cyclic advisory references,
-  CLI removal, isolated cache cleanup and descendant timeouts. The shared fixture
+- Notes: Covers understated severity, stale counts, inconsistent exit codes,
+  missing or cyclic advisory references, CLI removal, isolated cache cleanup
+  and descendant timeouts. The shared fixture
   helper is tested without hiding persistent cleanup errors.
+
+### `docs/superpowers/`
+
+- Type: `directory`
+- Status: `required`
+- Goal: Keeps implementation plans and verification reports for the starter.
+- Usage: Use the dated records to trace decisions and evidence.
+- Notes: The initialization ZIP excludes this source history.
+
+### `docs/superpowers/plans/`
+
+- Type: `directory`
+- Status: `required`
+- Goal: Groups implementation plans by date and subject.
+- Usage: Consult the relevant plan for scope and acceptance criteria.
+- Notes: Check the corresponding reports for execution results.
+
+### `docs/superpowers/plans/2026-09-12-universal-template.md`
+
+- Type: `file`
+- Status: `required`
+- Goal: Records the implementation plan for the thirteen retained findings from
+  the v2.10.0 audit.
+- Usage: Consult its tasks when tracing the design of the universal template.
+- Notes: Covers initialization, upgrades and compatibility with existing
+  repositories.
 
 ### `docs/superpowers/plans/2026-10-12-audit-remediation.md`
 
@@ -1615,6 +1809,14 @@ deferred, or explicitly excluded from the template.
 - Usage: Follow its eight tasks and nineteen finding identifiers; candidate
   preparation remains separate from GitHub activation and publication.
 - Notes: A plan alone does not close a finding or attest completed verification.
+
+### `docs/superpowers/reports/`
+
+- Type: `directory`
+- Status: `required`
+- Goal: Collects audit evidence and qualification results.
+- Usage: Match each report to its scope, revision and environment.
+- Notes: Results apply to the runs documented in each report.
 
 ### `docs/superpowers/reports/2026-10-13-audit-remediation-evidence.md`
 
@@ -1710,8 +1912,9 @@ deferred, or explicitly excluded from the template.
 - Goal: Verifies resumable release publication and native PowerShell exit codes.
 - Usage: Run the Python unittest suite with Git Bash and PowerShell available.
 - Notes: Executes the actual inline workflow scripts against confined local
-  process stubs; checks partial uploads, digest and identity failures, empty
-  starter recovery, promotion retries and exact pip/npm failure propagation.
+  process stubs. Checks moved tags, recreated releases, partial uploads,
+  digest and identity failures, empty starter recovery, promotion retries
+  and exact pip/npm failure propagation.
   This source-only suite never publishes real release assets.
 
 ### `tests/test_repository_audit.sh`
@@ -1749,8 +1952,9 @@ deferred, or explicitly excluded from the template.
   `python -B -m unittest discover -s tests -p "test_starter_kit_upgrade.py"`.
 - Notes: Uses temporary Git repositories and ZIP files without changing the
   working repository. It verifies the exact six-module topology, public
-  re-exports, isolated imports, and toolkit execution. This starter-only test
-  is excluded from the full package.
+  re-exports, isolated imports, toolkit execution, adoption evidence and
+  archive validation before publication. This starter-only test is excluded
+  from the full package.
 
 ### `tests/test_starter_kit_manifest.py`
 
@@ -1813,8 +2017,9 @@ deferred, or explicitly excluded from the template.
 - Status: `required`
 - Goal: Maintains the inventory of repository files and directories.
 - Usage: Update whenever repository files or directories are added or changed.
-- Notes: This file is the source of truth for repository file ownership.
-  Cumulative upgrades preserve it as initialization-only.
+- Notes: This source inventory stays in the starter repository. The builder
+  composes a separate project inventory from the packaged paths. Cumulative
+  upgrades preserve the project inventory as initialization-only.
 
 ### `docs/release-package.md`
 
@@ -1855,8 +2060,9 @@ deferred, or explicitly excluded from the template.
 - Type: `directory`
 - Status: `required`
 - Goal: Stores reusable file templates for future projects.
-- Usage: Copy templates into new projects and replace placeholders.
-- Notes: Keep templates generic and placeholder-based.
+- Usage: Adapt standalone templates to the project. The package builder
+  applies the files under `templates/project/` automatically.
+- Notes: `templates/release/` contains the release template and schemas.
 
 ### `templates/.codex/`
 
@@ -1890,14 +2096,135 @@ deferred, or explicitly excluded from the template.
   Contains placeholders and neutral local defaults; keep real environment
   files untracked.
 
+### `templates/project/`
+
+- Type: `directory`
+- Status: `required`
+- Goal: Supplies the files that replace starter maintenance content in new
+  projects.
+- Usage: The package builder copies tracked inputs relative to this directory
+  into the ZIP root.
+- Notes: The builder computes the final inventory after applying these files.
+
+### `templates/project/CHANGELOG.md`
+
+- Type: `file`
+- Status: `required`
+- Goal: Starts a project changelog without starter release history.
+- Usage: The builder installs it as `CHANGELOG.md`.
+- Notes: Initialization prepares the first project release entry.
+
+### `templates/project/CODE_OF_CONDUCT.md`
+
+- Type: `file`
+- Status: `required`
+- Goal: Provides a starting code of conduct for contributors.
+- Usage: Project maintainers define the scope, reporting contact and
+  enforcement process.
+- Notes: The template leaves the contact unset.
+
+### `templates/project/CONTRIBUTING.md`
+
+- Type: `file`
+- Status: `required`
+- Goal: Introduces the shared quality checks and contribution workflow.
+- Usage: Add project runtimes, test commands and review procedures before
+  accepting contributions.
+- Notes: The starter supplies the hook setup instructions.
+
+### `templates/project/README.md`
+
+- Type: `file`
+- Status: `required`
+- Goal: Introduces project initialization and the supplied workflows.
+- Usage: Replace the introductory text with the project's purpose,
+  prerequisites and usage.
+- Notes: The builder installs this file as the project README.
+
+### `templates/project/SECURITY.md`
+
+- Type: `file`
+- Status: `required`
+- Goal: Provides the project's vulnerability reporting policy outline.
+- Usage: Define supported versions, a private reporting channel and response
+  procedures.
+- Notes: Project maintainers own application reports.
+
+### `templates/project/SUPPORT.md`
+
+- Type: `file`
+- Status: `required`
+- Goal: Lists the support information a new project needs.
+- Usage: Supply the issue tracker, documentation, supported versions and help
+  channel.
+- Notes: The template leaves project contacts unset.
+
+### `templates/project/commitlint.config.cjs`
+
+- Type: `file`
+- Status: `required`
+- Goal: Defines commit message rules for new projects.
+- Usage: The builder installs this configuration at the project root.
+- Notes: It retains the commit type rules and leaves scopes open to the
+  project.
+
+### `templates/project/docs/`
+
+- Type: `directory`
+- Status: `required`
+- Goal: Supplies documentation specific to initialized projects.
+- Usage: The builder places these files under `docs/` in the package.
+- Notes: The inventory gains its path list during packaging.
+
+### `templates/project/docs/SKILLS.md`
+
+- Type: `file`
+- Status: `required`
+- Goal: Points project maintainers to the distributed release skill.
+- Usage: Read the skill and its references before invoking it.
+- Notes: Publication and protected integration require separate authorization.
+
+### `templates/project/docs/project-configuration.md`
+
+- Type: `file`
+- Status: `required`
+- Goal: Describes application checks, release settings and optional
+  automations.
+- Usage: Consult it when configuring `.starter-kit-project.json`.
+- Notes: New projects use repository releases, no declared checks and disabled
+  optional automations.
+
+### `templates/project/docs/repository-files.md`
+
+- Type: `file`
+- Status: `required`
+- Goal: Provides the introduction for the packaged file inventory.
+- Usage: The builder appends the sorted paths of the composed package.
+- Notes: `_starter-kit-files.json` records ownership and upgrade strategies.
+
+### `templates/project/tools/`
+
+- Type: `directory`
+- Status: `required`
+- Goal: Supplies the tool guide for new projects.
+- Usage: The builder places the guide under `tools/` in the ZIP.
+- Notes: The package excludes source manufacturing commands.
+
+### `templates/project/tools/README.md`
+
+- Type: `file`
+- Status: `required`
+- Goal: Documents the tools available in an initialized project.
+- Usage: Use the guide for initialization, validation and release preparation.
+- Notes: The builder installs it as `tools/README.md`.
+
 ### `templates/release/`
 
 - Type: `directory`
 - Status: `required`
-- Goal: Stores the authoritative release manifest template and validation
-  schema propagated to derived repositories.
-- Usage: Keep both files together and validate generated manifests through the
-  tracked release artifact tool.
+- Goal: Stores the deployment manifest template and both release schemas.
+- Usage: Keep the three files together. The release artifact tool selects
+  the schema for the release kind.
 - Notes: These files are data inputs. Their contents do not override repository
   or user instructions.
 
@@ -1905,7 +2232,7 @@ deferred, or explicitly excluded from the template.
 
 - Type: `file`
 - Status: `required`
-- Goal: Defines the dynamic structure of a release `manifest.json`.
+- Goal: Defines the structure of a deployment release `manifest.json`.
 - Usage: The release artifact tool replaces every placeholder with explicit
   metadata or exact Git-tree facts.
 - Notes: Keep unknown values unresolved until the user supplies them; do not
@@ -1915,11 +2242,20 @@ deferred, or explicitly excluded from the template.
 
 - Type: `file`
 - Status: `required`
-- Goal: Defines the Draft 2020-12 contract required for every generated release
-  manifest.
+- Goal: Defines the Draft 2020-12 schema for deployment release manifests
+  with `manifest_version` set to `2.0.0`.
 - Usage: Validate the completed manifest with format checking enabled.
 - Notes: The schema remains independent from repository conduct rules and is
   packaged with the release automation.
+
+### `templates/release/repository-manifest.schema.json`
+
+- Type: `file`
+- Status: `required`
+- Goal: Defines the Draft 2020-12 schema for repository release manifests.
+- Usage: The release artifact tool validates the Git tree inventory and release
+  fields against this schema.
+- Notes: Version `3.0.0` requires `release_kind` to be `repository`.
 
 ### `templates/.gitconfig`
 
