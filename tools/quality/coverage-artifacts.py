@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 
 SHELL_SUITE_TIMEOUT_SECONDS = 900
+RERUN_HINT = "Choose Re-run all jobs to regenerate both OS artifacts together."
 
 
 def digest(path: Path) -> str:
@@ -114,6 +115,14 @@ def export(root: Path, data_path: Path, destination: Path, platform: str) -> Non
     )
 
 
+def artifact_digest(path: Path) -> str:
+    """Keep the original missing or linked input diagnostic when advising a retry."""
+    try:
+        return digest(path)
+    except ValueError as error:
+        raise ValueError(f"{error}. {RERUN_HINT}") from error
+
+
 def combine(
     root: Path, directory: Path, *, expected_identity: dict[str, str] | None = None
 ) -> dict[str, Any]:
@@ -123,17 +132,22 @@ def combine(
     for platform in ("linux", "windows"):
         source = directory / platform
         metadata_path = source / "metadata.json"
-        digest(metadata_path)
+        artifact_digest(metadata_path)
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         if not isinstance(metadata, dict):
             raise ValueError(f"invalid coverage metadata: {platform}")
-        if any(
-            metadata.get(key) != value
+        mismatches = [
+            key
             for key, value in {**expected, "platform": platform}.items()
-        ):
-            raise ValueError(f"coverage metadata mismatch: {platform}")
+            if metadata.get(key) != value
+        ]
+        if mismatches:
+            detail = f"coverage metadata mismatch: {platform} ({', '.join(mismatches)})"
+            if {"commit", "run", "attempt"}.intersection(mismatches):
+                detail += f". {RERUN_HINT}"
+            raise ValueError(detail)
         data_path = source / ".coverage"
-        if digest(data_path) != metadata.get("digest"):
+        if artifact_digest(data_path) != metadata.get("digest"):
             raise ValueError(f"coverage data digest mismatch: {platform}")
         data, files = read_data(data_path, root)
         if files != metadata.get("sources"):

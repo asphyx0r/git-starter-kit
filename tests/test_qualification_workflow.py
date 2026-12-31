@@ -536,6 +536,53 @@ main "$MODE"
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(output.read_text())["run"], 1)
 
+    def test_partial_rerun_is_diagnosed_before_downloading_any_coverage(self):
+        aggregate = self.workflow["jobs"]["repository-audit"]
+        step = self.step("repository-audit", "Require one qualification attempt")
+        self.assertEqual(step["if"], "needs.quality-linux.outputs.scope == 'source'")
+        self.assertLess(
+            aggregate["steps"].index(step),
+            aggregate["steps"].index(
+                self.step("repository-audit", "Checkout repository")
+            ),
+        )
+        for variable, job in (
+            ("DECISION_ATTEMPT", "qualification"),
+            ("LINUX_ATTEMPT", "quality-linux-heavy"),
+            ("WINDOWS_ATTEMPT", "compatibility-windows-heavy"),
+        ):
+            self.assertEqual(
+                self.workflow["jobs"][job]["outputs"]["attempt"],
+                "${{ github.run_attempt }}",
+            )
+            self.assertEqual(
+                step["env"][variable], "${{ needs." + job + ".outputs.attempt }}"
+            )
+        for decision, selected, linux, windows, expected in (
+            ("full", "2", "2", "2", 0),
+            ("full", "2", "1", "2", 1),
+            ("full", "2", "2", "1", 1),
+            ("full", "2", "", "2", 1),
+            ("full", "2", "1", "1", 1),
+            ("reuse", "2", "", "", 0),
+            ("reuse", "1", "", "", 1),
+        ):
+            with self.subTest(path=decision, attempt=selected, pair=(linux, windows)):
+                result = self.run_step(
+                    step,
+                    ROOT,
+                    {
+                        "GITHUB_RUN_ATTEMPT": "2",
+                        "DECISION": decision,
+                        "DECISION_ATTEMPT": selected,
+                        "LINUX_ATTEMPT": linux,
+                        "WINDOWS_ATTEMPT": windows,
+                    },
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected:
+                    self.assertIn("Re-run all jobs", result.stderr)
+
     def test_proof_lost_after_common_decision_fails_aggregate(self):
         step = self.step(
             "repository-audit", "Recheck transported original qualification"

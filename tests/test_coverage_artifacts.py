@@ -164,10 +164,67 @@ class CoverageArtifactsTests(unittest.TestCase):
         self.artifacts.combine(self.root, self.output)
         self.assertEqual((Path.cwd(), relative_directory()), before)
 
-    def test_missing_platform_measurement_is_rejected(self):
-        (self.output / "windows/metadata.json").unlink()
-        with self.assertRaises((OSError, ValueError)):
-            self.artifacts.combine(self.root, self.output)
+    def test_rerun_rejects_missing_platform_measurements(self):
+        for name in ("metadata.json", ".coverage"):
+            path = self.output / "windows" / name
+            original = path.read_bytes()
+            path.unlink()
+            with (
+                self.subTest(missing=name),
+                self.assertRaisesRegex(
+                    ValueError,
+                    rf"missing or linked.*windows.*{re.escape(name)}.*Re-run all jobs",
+                ),
+            ):
+                self.artifacts.combine(self.root, self.output)
+            path.write_bytes(original)
+            self.assertFalse((self.output / "linux-rechecked.json").exists())
+            self.assertFalse((self.output / "combined.json").exists())
+
+    def test_rerun_rejects_mixed_attempts_or_runs_for_the_same_commit(self):
+        for variable, value, field in (
+            ("GITHUB_RUN_ATTEMPT", "2", "attempt"),
+            ("GITHUB_RUN_ID", "124", "run"),
+        ):
+            directory = self.root / field
+            self.artifacts.export(
+                self.root,
+                self.root / ".coverage.windows",
+                directory / "windows",
+                "windows",
+            )
+            with (
+                self.subTest(field=field),
+                mock.patch.dict(os.environ, {variable: value}),
+                mock.patch.object(Path, "cwd", return_value=self.root),
+                redirect_stderr(io.StringIO()) as errors,
+            ):
+                self.artifacts.export(
+                    self.root,
+                    self.root / ".coverage.linux",
+                    directory / "linux",
+                    "linux",
+                )
+                self.assertEqual(self.artifacts.main(["combine", str(directory)]), 1)
+                self.assertRegex(
+                    errors.getvalue(),
+                    rf"metadata mismatch: windows.*{field}.*Re-run all jobs",
+                )
+                self.assertFalse((directory / "linux-rechecked.json").exists())
+                self.assertFalse((directory / "combined.json").exists())
+
+    def test_rerun_accepts_both_fresh_measurements(self):
+        directory = self.root / "full-rerun"
+        with mock.patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}):
+            for platform in ("linux", "windows"):
+                self.artifacts.export(
+                    self.root,
+                    self.root / f".coverage.{platform}",
+                    directory / platform,
+                    platform,
+                )
+            report = self.artifacts.combine(self.root, directory)
+        self.assertEqual(report["totals"]["covered_branches"], 2)
 
     def test_stale_wrong_sha_version_and_policy_are_rejected(self):
         path = self.output / "windows/metadata.json"

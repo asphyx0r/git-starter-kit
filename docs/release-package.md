@@ -330,8 +330,7 @@ Manual acceptance and an explicit commit request remain separate user gates.
 
 The remediation plan approved on 2026-10-16 adds this narrow exception to the
 earlier validation pilot. It applies only to `asphyx0r/git-starter-kit` with
-`repositoryRole: source`. Local `all`, `full` and `static` remain exhaustive,
-in the order static checks, Python coverage, shell behavior, smoke and Commitlint.
+`repositoryRole: source`.
 
 A successful full default-branch push can supply an original Linux/Windows
 qualification for the exact same commit on a SemVer tag push or a published
@@ -381,22 +380,28 @@ environment facts are captured around the actual heavy execution and compared
 with the fresh preflights. A successful producer whose environments differ can
 remain a successful audit without supplying an admissible reuse packet.
 
-Missing, expired, ambiguous, altered or unverifiable proof before the common
-decision selects both current full qualifications. This includes API errors
-and proof lost after candidate resolution. Loss after the common reuse decision
-fails the aggregate; rerun all jobs to resolve again. It never turns skipped
-heavy jobs into successful proof.
+### Qualification failures and retries
 
-The aggregate recalculates the existing Linux and combined global and branch
-floors from the raw measurements: each required score must reach 85%. A green
-producer status alone is insufficient. Original run/attempt metadata is
-preserved. Ordinary current-run coverage still requires a matching Linux/Windows
-pair from the same attempt; operators must not edit identities or mix old and
-current OS data.
+Before the common decision, missing, expired, ambiguous, altered or unverifiable
+evidence selects both current heavy jobs. This includes API errors, a changed
+attempt, a mismatch on either OS or loss of the selected candidate. After
+`reuse`, the aggregate rechecks the transported pair. Missing or altered
+evidence then fails the audit.
 
-This helper and its protocol are source-only. Exported application workflows
-continue to work without it and execute their own checks on both OSes. It does
-not authorize a push, release, protection change or bypass of a release gate.
+Choose **Re-run all jobs** on the original `Repository audit` run. Retrying
+only failed jobs can leave one OS measurement on a previous attempt. Verify
+the commit SHA, run ID and attempt for both OS artifacts together. Never
+rename an artifact, edit its metadata or combine attempts to recover a run.
+
+The aggregate recalculates Linux and combined global and branch coverage
+from raw measurements. Each of the four scores must reach 85%. A successful
+producer status alone is insufficient. Reused measurements retain the
+original producer's run and attempt.
+
+Local `all`, `full` and `static` remain exhaustive, in the order static checks,
+Python coverage, shell behavior, smoke and Commitlint. Exported application
+workflows execute their own checks on both OSes without this helper.
+Qualification grants no permission to push, release or change protections.
 Hosted savings require measurement of a complete release sequence, including
 fallback overhead; local simulations alone do not establish that gain.
 

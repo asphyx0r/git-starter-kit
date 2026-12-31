@@ -1453,10 +1453,10 @@ consume one verified original pair through the separately guarded
 [controlled CI qualification](../docs/release-package.md#controlled-ci-qualification)
 protocol; it never substitutes an unverified OS artifact from another run.
 When retrying `Repository audit`, select **Re-run all jobs** on the original
-run. Both OS measurements must belong to that new attempt; rerunning only a
-failed job can leave the other OS artifact bound to an earlier attempt, which
-`combine` correctly rejects. Never rename artifacts or rewrite their metadata
-to bypass that mismatch.
+run. A full qualification needs both OS measurements from the new attempt.
+A reused pair keeps its original producer run and attempt. Retrying only a
+failed job can mix attempts, which `combine` rejects. Never rename artifacts
+or rewrite their metadata to bypass that mismatch.
 Consumer repositories skip source coverage but execute their declared project
 checks in both existing OS jobs. Ordinary branch pushes cancel superseded runs;
 PR, tag, release, manual and release-preflight evidence retain distinct groups.

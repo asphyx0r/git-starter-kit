@@ -421,6 +421,7 @@ jobs:
     if: needs.activation.outputs.enabled == 'true'
     outputs:
       decision: ${{ steps.decision.outputs.decision }}
+      attempt: ${{ github.run_attempt }}
     env:
       VERIFY_REUSE: ${{ github.repository == 'asphyx0r/git-starter-kit' && needs.quality-linux.outputs.scope == 'source'
         && needs.activation.outputs.consumer == 'true' && (github.event_name == 'release' ||
@@ -513,6 +514,8 @@ jobs:
     name: Measured qualification - linux
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      attempt: ${{ github.run_attempt }}
     needs:
       - activation
       - quality-linux
@@ -633,6 +636,8 @@ jobs:
     name: Measured qualification - windows
     runs-on: windows-2025
     timeout-minutes: 45
+    outputs:
+      attempt: ${{ github.run_attempt }}
     needs:
       - activation
       - quality-linux
@@ -811,6 +816,23 @@ jobs:
             *) exit 1 ;;
           esac
         name: Require selected checks to succeed
+      - name: Require one qualification attempt
+        if: needs.quality-linux.outputs.scope == 'source'
+        shell: bash
+        env:
+          DECISION: ${{ needs.qualification.outputs.decision }}
+          DECISION_ATTEMPT: ${{ needs.qualification.outputs.attempt }}
+          LINUX_ATTEMPT: ${{ needs.quality-linux-heavy.outputs.attempt }}
+          WINDOWS_ATTEMPT: ${{ needs.compatibility-windows-heavy.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          if [[ "$DECISION_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ||
+            ( "$DECISION" == full && ( "$LINUX_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ||
+              "$WINDOWS_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ) ) ]]; then
+            echo '::error::Incompatible qualification attempts. Select Re-run all jobs.' >&2
+            exit 1
+          fi
+          echo 'If an artifact is missing, select Re-run all jobs to produce a new pair.'
       - name: Checkout repository
         # actions/checkout@v7.0.1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

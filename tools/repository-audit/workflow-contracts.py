@@ -1201,7 +1201,10 @@ def repository_audit_contract(node_version: str) -> dict:
                 "permissions": {"contents": "read", "actions": "read"},
                 "needs": ["activation", "quality-linux", "compatibility-windows"],
                 "if": "needs.activation.outputs.enabled == 'true'",
-                "outputs": {"decision": "${{ steps.decision.outputs.decision }}"},
+                "outputs": {
+                    "decision": "${{ steps.decision.outputs.decision }}",
+                    "attempt": "${{ github.run_attempt }}",
+                },
                 "env": {
                     "VERIFY_REUSE": "${{ github.repository == 'asphyx0r/git-starter-kit' && "
                     "needs.quality-linux.outputs.scope == 'source' && "
@@ -1307,6 +1310,7 @@ def repository_audit_contract(node_version: str) -> dict:
                 "name": "Measured qualification - linux",
                 "runs-on": "ubuntu-24.04",
                 "timeout-minutes": 45,
+                "outputs": {"attempt": "${{ github.run_attempt }}"},
                 "needs": [
                     "activation",
                     "quality-linux",
@@ -1435,6 +1439,7 @@ def repository_audit_contract(node_version: str) -> dict:
                 "name": "Measured qualification - windows",
                 "runs-on": "windows-2025",
                 "timeout-minutes": 45,
+                "outputs": {"attempt": "${{ github.run_attempt }}"},
                 "needs": [
                     "activation",
                     "quality-linux",
@@ -1592,6 +1597,17 @@ def repository_audit_contract(node_version: str) -> dict:
                             "}}",
                         },
                         "run": "sha256:9601ddaf0bfb39156f8064bb255fafb370d99aa6bb049a0ba70b7c7d8063b015",
+                    },
+                    {
+                        "if": "needs.quality-linux.outputs.scope == 'source'",
+                        "shell": "bash",
+                        "env": {
+                            "DECISION": "${{ needs.qualification.outputs.decision }}",
+                            "DECISION_ATTEMPT": "${{ needs.qualification.outputs.attempt }}",
+                            "LINUX_ATTEMPT": "${{ needs.quality-linux-heavy.outputs.attempt }}",
+                            "WINDOWS_ATTEMPT": "${{ needs.compatibility-windows-heavy.outputs.attempt }}",
+                        },
+                        "run": "sha256:1de91cf34c63d07616e1199c39c0d2d029c9e73e5e5a6c46583341532d4341ad",
                     },
                     {
                         "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
