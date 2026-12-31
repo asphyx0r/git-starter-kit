@@ -262,6 +262,14 @@ def is_core_path(path: str) -> bool:
     )
 
 
+def _is_core_file(path: str, mode: str) -> bool:
+    if mode == "160000" or not is_core_path(path):
+        return False
+    if mode not in {"100644", "100755"}:
+        raise ManifestError(f"Unsupported Git mode for {path}: {mode}")
+    return True
+
+
 def index_records(root: Path) -> list[tuple[str, str, str]]:
     output = bytes(run_git(root, "ls-files", "--stage", "-z", binary=True))
     records: list[tuple[str, str, str]] = []
@@ -273,11 +281,8 @@ def index_records(root: Path) -> list[tuple[str, str, str]]:
         if stage != "0":
             raise ManifestError("The Git index contains unmerged entries.")
         path = validate_relative_path(raw_path.decode("utf-8"))
-        if mode not in {"100644", "100755"}:
-            raise ManifestError(f"Unsupported Git mode for {path}: {mode}")
-        if not is_core_path(path):
-            continue
-        records.append((path, mode, object_id))
+        if _is_core_file(path, mode):
+            records.append((path, mode, object_id))
     return records
 
 
@@ -290,11 +295,8 @@ def tree_records(root: Path, treeish: str) -> list[tuple[str, str, str]]:
         metadata, raw_path = raw.split(b"\t", 1)
         mode, object_type, object_id = metadata.decode("ascii").split(" ")
         path = validate_relative_path(raw_path.decode("utf-8"))
-        if object_type != "blob" or not is_core_path(path):
-            continue
-        if mode not in {"100644", "100755"}:
-            raise ManifestError(f"Unsupported Git mode for {path}: {mode}")
-        records.append((path, mode, object_id))
+        if object_type == "blob" and _is_core_file(path, mode):
+            records.append((path, mode, object_id))
     return records
 
 

@@ -96,6 +96,34 @@ class StarterKitManifestTests(unittest.TestCase):
             "cr.txt", {path for path, _, _ in MANIFEST.tree_entries(self.root, "HEAD")}
         )
 
+    def test_index_and_tree_filter_gitlinks_and_source_links_identically(self):
+        commit = self.run_git("rev-parse", "HEAD")
+        blob = self.run_git("rev-parse", "HEAD:a.txt")
+        self.run_git("update-index", "--add", "--cacheinfo", f"160000,{commit},vendor")
+        self.run_git(
+            "update-index", "--add", "--cacheinfo", f"120000,{blob},tests/link"
+        )
+        self.run_git("update-index", "--chmod=+x", "a.txt")
+        tree = self.run_git("write-tree")
+        entries = MANIFEST.core_entries(self.root, tree)
+        self.assertEqual(MANIFEST.core_entries(self.root, None), entries)
+        self.assertEqual(
+            {entry["path"]: entry["mode"] for entry in entries},
+            {
+                "README.md": "100644",
+                "a.txt": "100755",
+                "tools/release-artifacts.py": "100644",
+            },
+        )
+
+        self.run_git("update-index", "--add", "--cacheinfo", f"120000,{blob},link")
+        for revision in (None, self.run_git("write-tree")):
+            with (
+                self.subTest(revision=revision),
+                self.assertRaisesRegex(MANIFEST.ManifestError, "Unsupported Git mode"),
+            ):
+                MANIFEST.core_entries(self.root, revision)
+
     def test_core_metadata_does_not_retain_the_whole_payload(self):
         for index in range(24):
             (self.root / f"large-{index}.bin").write_bytes(
