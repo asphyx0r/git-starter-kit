@@ -57,11 +57,16 @@ if method == "POST" and endpoint == prefix + "/releases":
     assert release is None, "must never create duplicate releases"
     fields = json.loads(sys.stdin.read())
     assert fields["make_latest"] == "false" and "target_commitish" not in fields
-    assert fields["draft"] is False and fields["prerelease"] is False
-    release = dict(fields, id=42, updated_at="created", published_at="published")
+    assert fields["draft"] is True and fields["prerelease"] is False
+    state["created"] = fields
+    release = dict(fields, id=42, updated_at="created", published_at=None)
     state["release"] = release
     response = release
+    if state.pop("lose_create_response", False):
+        status = 76
 elif method == "POST":
+    if "created" in state:
+        assert release["draft"] is True, "never add assets to a premature publication"
     assert endpoint.startswith("https://uploads.github.com/" + prefix + f"/releases/{release['id']}/assets?name=")
     name = unquote(endpoint.split("?name=")[1])
     assert not any(asset["name"] == name for asset in state["assets"]), "overwrite forbidden"
@@ -75,6 +80,8 @@ elif method == "POST":
                         digest="sha256:" + hashlib.sha256(content).hexdigest())
         state["assets"].append(response)
         state["content"][name] = content.hex()
+        if state.get("change_after_upload") == name:
+            release["body"] = "concurrently changed"
         if state.get("update_timestamp"):
             release["updated_at"] = "upload-" + str(len(state["assets"]))
 elif method == "PATCH":
@@ -86,8 +93,14 @@ elif method == "PATCH":
         state.pop("fail_patch")
         status = 75
     else:
-        release.update(fields, updated_at="final")
-        response = release
+        release.update(fields, updated_at="final", published_at=release["published_at"] or "published")
+        response = dict(release)
+        if state.get("after_patch") == "release":
+            release["body"] = "unexpected change"
+        elif state.get("after_patch") == "asset":
+            state["assets"][0]["id"] += 500
+        elif state.get("after_patch") == "latest":
+            state["latest"]["id"] += 1
 elif method != "GET":
     raise AssertionError("Unexpected mutation " + repr(args))
 elif endpoint == prefix:
@@ -643,19 +656,98 @@ class HistoricalPublicationTests(unittest.TestCase):
                     self.mutations()[0], ["POST", f"repos/{REPOSITORY}/releases"]
                 )
                 self.assertEqual(self.state["release"]["tag_name"], tag)
+                self.assertEqual(
+                    self.mutations()[-1], ["PATCH", f"repos/{REPOSITORY}/releases/42"]
+                )
+                self.assertTrue(self.state["created"]["draft"])
+                self.assertIn(self.candidate_hash, self.state["created"]["body"])
+                self.assertFalse(self.state["release"]["draft"])
+                self.assertEqual(self.state["release"]["body"], self.candidate["notes"])
+                self.assertEqual(self.state["latest"]["id"], 999)
+                patch = self.state["trace"].index(self.mutations()[-1])
+                for asset in self.state["assets"]:
+                    read = ["GET", f"repos/{REPOSITORY}/releases/assets/{asset['id']}"]
+                    self.assertIn(read, self.state["trace"][:patch])
+                    self.assertIn(read, self.state["trace"][patch + 1 :])
                 self.assertFalse(
                     any("/git/" in endpoint for _, endpoint in self.mutations())
                 )
 
     def test_absent_release_created_before_interruption_resumes_without_duplicate(self):
-        self.configure("v1.7.3", absent=True)
+        for interruption, count in (
+            ("lose_create_response", 0),
+            ("fail_upload", 1),
+            ("fail_patch", 2),
+        ):
+            with self.subTest(interruption=interruption):
+                self.configure("v1.7.3", absent=True)
+                self.state[interruption] = (
+                    list(self.content)[1] if interruption == "fail_upload" else True
+                )
+                self.assertNotEqual(self.invoke().returncode, 0)
+                self.assertTrue(self.state["release"]["draft"])
+                self.assertIsNone(self.state["release"]["published_at"])
+                self.assertEqual(len(self.state["assets"]), count)
+                existing = copy.deepcopy(self.state["assets"])
+                self.state["trace"] = []
+                result = self.invoke()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(
+                    ["POST", f"repos/{REPOSITORY}/releases"], self.mutations()
+                )
+                self.assertEqual(self.state["release"]["id"], 42)
+                self.assertEqual(self.state["assets"][:count], existing)
+                self.assertEqual(len(self.mutations()), len(self.content) - count + 1)
+                self.state["trace"] = []
+                result = self.invoke()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.mutations(), [])
+
+    def test_absent_release_refuses_conflicting_progress_before_writes(self):
+        self.configure("v2.2.0", absent=True)
         self.state["fail_upload"] = list(self.content)[1]
         self.assertNotEqual(self.invoke().returncode, 0)
-        self.state["trace"] = []
-        result = self.invoke()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn(["POST", f"repos/{REPOSITORY}/releases"], self.mutations())
-        self.assertEqual(self.state["release"]["id"], 42)
+        baseline = copy.deepcopy(self.state)
+        for conflict in (
+            "marker",
+            "asset_id",
+            "digest",
+            "bytes",
+            "published",
+            "candidate",
+        ):
+            with self.subTest(conflict=conflict):
+                self.state = copy.deepcopy(baseline)
+                self.state["trace"] = []
+                asset = self.state["assets"][0]
+                if conflict == "marker":
+                    self.state["release"]["body"] = self.candidate["notes"]
+                elif conflict == "asset_id":
+                    asset["id"] = 0
+                elif conflict == "digest":
+                    asset["digest"] = "sha256:" + "0" * 64
+                elif conflict == "bytes":
+                    self.state["content"][asset["name"]] = b"corrupted".hex()
+                elif conflict == "published":
+                    self.state["release"].update(
+                        draft=False,
+                        published_at="premature",
+                        body=self.candidate["notes"],
+                    )
+                else:
+                    self.candidate["payload"].reverse()
+                self.assertNotEqual(self.invoke().returncode, 0)
+                self.assertEqual(self.mutations(), [])
+
+    def test_absent_release_checks_live_state_after_promotion(self):
+        for change in ("release", "asset", "latest"):
+            with self.subTest(change=change):
+                self.configure("v2.2.0", absent=True)
+                self.state["after_patch"] = change
+                self.assertNotEqual(self.invoke().returncode, 0)
+                self.assertEqual(
+                    self.mutations()[-1], ["PATCH", f"repos/{REPOSITORY}/releases/42"]
+                )
 
     def test_stable_v210_adds_only_sidecar_preserving_both_existing_archives(self):
         self.configure("v2.1.0")
@@ -882,10 +974,25 @@ class HistoricalPublicationTests(unittest.TestCase):
                 if extra:
                     extra.rmdir() if extra.is_dir() else extra.unlink()
 
-    def test_changed_release_during_upload_prevents_final_promotion(self):
-        self.state["change_release_after"] = 2
-        self.assertNotEqual(self.invoke().returncode, 0)
-        self.assertFalse(any(method == "PATCH" for method, _ in self.mutations()))
+    def test_changed_release_after_uploads_prevents_final_promotion(self):
+        self.state["change_after_upload"] = self.candidate["payload"][-1]["name"]
+        result = self.invoke()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(
+            [method for method, _ in self.mutations()], ["POST"] * len(self.content)
+        )
+        self.assertCountEqual(
+            [asset["name"] for asset in self.state["assets"]], self.content
+        )
+        self.assertIn("Release changed during repair.", result.stderr)
+        self.assertTrue(self.state["release"]["draft"])
+        self.assertEqual(self.state["release"]["body"], "concurrently changed")
+
+        self.state["trace"] = []
+        retry = self.invoke(reseal=False)
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertIn("Historical release identity or snapshot changed.", retry.stderr)
+        self.assertEqual(self.mutations(), [])
 
     def test_symlink_payload_is_rejected_before_remote_mutations(self):
         target = self.root / "outside"

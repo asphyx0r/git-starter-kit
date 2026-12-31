@@ -654,23 +654,34 @@ and does not claim that the original automatic completion gates succeeded.
 Normal modern releases retain the automatic completion gate above. Their exact
 three-asset publisher intentionally rejects the supplemental historical proof.
 
-| Tag | Repair assets and final state |
+### Completed repair campaign
+
+The six successful repair runs on 2026-10-30 used the final `v3.0.1`
+source (`d250f9413e703754ca006ddd3b135c6fea5e2f48`). Earlier previews were
+excluded. On 2026-12-31 the GitHub inventory showed 64 published releases and
+122 assets. Each of the six releases was stable and listed
+`historical-repair-proof.json`. GitHub still designated `v3.0.1` as latest.
+The inventory confirms the published metadata. Verifying file contents
+requires a separate download and hash comparison.
+
+| Tag | Recorded result, in addition to the proof |
 | --- | --- |
-| `v1.7.3` | Create stable release with one enriched ZIP and proof. |
-| `v2.0.1` | Preserve existing ZIP; add proof and promote to stable. |
-| `v2.1.0` | Preserve both ZIPs; add proof and keep stable. |
-| `v2.2.0` | Create stable release with both ZIPs and proof. |
-| `v2.8.0` | Reuse draft; add both ZIPs, `SHA256SUMS`, proof; publish stable. |
-| `v2.11.0` | Add both ZIPs, `SHA256SUMS`, proof; promote to stable. |
+| `v1.7.3` | Created a stable release with the enriched ZIP. |
+| `v2.0.1` | Preserved the existing ZIP and promoted the release to stable. |
+| `v2.1.0` | Preserved both ZIPs and the stable release. |
+| `v2.2.0` | Created a stable release with both ZIPs. |
+| `v2.8.0` | Published the existing draft with both ZIPs and `SHA256SUMS`. |
+| `v2.11.0` | Added both ZIPs and `SHA256SUMS` and promoted the release. |
 
-Every repair uses `make_latest=false`; the ordinary `v3.0.1` release remains
-latest. Existing tag objects, release identities, asset IDs and asset bytes
-must be preserved. The expected final inventory is 64 tags, 64 published
-releases and 122 assets only if the approved starting inventory is unchanged;
-fresh API checks take precedence over those totals.
+This record does not authorize another publication. Any separately approved
+repair must use a fresh inventory and preserve the original tags, release
+identities, asset IDs and bytes. The workflow checks the current default
+branch. A change to that branch invalidates an earlier candidate.
+Every repair uses `make_latest=false` and preserves the latest release
+observed at preparation time.
 
-Only four tags receive new builds: `v1.7.3`, `v2.2.0`, `v2.8.0`, and
-`v2.11.0`. Each uses its exact historical source tree and recipe, with all seven
+The campaign created new builds for four tags, `v1.7.3`, `v2.2.0`, `v2.8.0`, and
+`v2.11.0`. Each used its historical source tree and recipe, with all seven
 complete upstream rule files pinned to `v1.42.0`, commit
 `7cdf1cb2688813694c4982f909bf79be52880f22`. Existing ZIPs retain their actual
 embedded rules pins. New builds are dated as repairs, with their transformations
@@ -689,8 +700,11 @@ that sealed value without consulting the clock. Every new CI candidate must
 include it; older local candidates with `qualification=null` retain their
 original undated rendering and cannot be published.
 
-The known empty `v2.8.0` draft may return HTTP 403 to read-only CI. Capture its
-actual state with `observe-draft --output-file FILE` using the operator's
+### Original draft observation and retry procedure
+
+The `v2.8.0` draft is now published. The following observation procedure
+applies only to its original empty draft state. A read-only CI request can
+return HTTP 403. In that case, capture the draft state with `observe-draft --output-file FILE` using the operator's
 existing authenticated access. This command performs a real GET of release
 `383049548`, requires `draft=true` and no assets, and refuses to overwrite an
 existing output file. It changes no Git or release state. Without an explicit
@@ -717,6 +731,8 @@ The publisher must still GET the live release and compare all seven fields
 and assets before any write, then repeat the identity/state check immediately
 before mutation. HTTP 403 or any drift blocks publication.
 
+### Publication safeguards
+
 1. Run `Historical release repair` from the trusted default branch with the
     selected tag and `publish=false` to obtain a reviewable candidate.
 2. Review all six candidates before enabling publication. Preparation and
@@ -724,8 +740,8 @@ before mutation. HTTP 403 or any drift blocks publication.
     credentials. Use the local commands below with actual paths and an
     allowlisted tag. `DIR` must not already exist for preparation. Local
     candidates without CI qualification remain unqualified for remote
-    publication. All six final CI candidates must use the final `v3.0.1` source;
-    earlier previews do not satisfy the final lot validation.
+    publication. Preserve the source revision and the approval record for
+    each candidate.
 3. Require successful preparation and verification before the isolated publish
     job may consume its sealed candidate. Set `publish=true` with
     `candidate_artifact_id` and `expected_candidate_sha256` identifying the
@@ -736,11 +752,15 @@ before mutation. HTTP 403 or any drift blocks publication.
     under the existing `release` environment; it executes no downloaded code.
 4. Before any mutation, compare fresh remote refs, release identity, state,
     notes and every asset with the candidate. Reject collisions, drift or
-    unexpected files. Upload only missing assets, without clobber or deletion.
-    Retry an interrupted publication with the same qualified candidate and
-    identical bytes, reusing already uploaded identical payloads.
+    unexpected files. For an absent `v1.7.3` or `v2.2.0` release, create a
+    draft whose notes contain the approved candidate's SHA-256 marker.
+    After an interruption, resume only the matching draft. Verify each
+    existing asset and upload only missing payloads from the same sealed
+    candidate. An unrelated draft, an unexpected asset or different bytes
+    stop publication without overwriting or deleting anything.
 5. Recheck source and release identity, verify remote asset bytes, then publish
-    or promote to stable. Confirm that latest is unchanged. Qualification
+    or promote to stable. Restore the exact approved notes without the
+    temporary marker and confirm that latest is unchanged. Qualification
     identity in the proof is distinct from publication success: the final audit
     must independently verify the actual workflow result and all remote assets.
 
