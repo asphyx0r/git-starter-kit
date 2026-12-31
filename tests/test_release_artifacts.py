@@ -1287,6 +1287,14 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
             raise self.replacement_error
         self.replace(source, destination)
 
+    def block_checksum_restore(self, source, destination):
+        if (
+            destination == self.root / "SHA256SUMS"
+            and source.read_bytes() == self.originals["SHA256SUMS"]
+        ):
+            raise PermissionError("blocked checksum restoration")
+        self.replace_until_manifest(source, destination)
+
     def test_write_outputs_removes_temp_after_fsync_failure(self):
         error = OSError("simulated disk full")
         with patch.object(ARTIFACTS.os, "fsync", side_effect=error):
@@ -1316,6 +1324,13 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
         for name, content in self.outputs.items():
             self.assertEqual((self.root / name).read_bytes(), content)
 
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits")
+    def test_write_outputs_preserves_access_permissions_only(self):
+        version = self.root / "VERSION"
+        version.chmod(0o1640)
+        ARTIFACTS.write_outputs(self.root, self.outputs)
+        self.assertEqual(version.stat().st_mode & 0o7777, 0o640)
+
     def test_write_outputs_preserves_preexisting_temporary_file(self):
         unrelated = self.root / ".VERSION.unrelated.tmp"
         unrelated.write_bytes(b"unrelated\n")
@@ -1335,6 +1350,135 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
         for name, content in self.originals.items():
             self.assertEqual((self.root / name).read_bytes(), content)
         self.assertEqual(list(self.root.glob(".*.tmp")), [])
+
+    def test_publication_preserves_changes_to_pending_output(self):
+        version = self.root / "VERSION"
+        checksums = self.root / "SHA256SUMS"
+        concurrent = b"concurrent checksums\n"
+        for change in ("edit", "create", "delete"):
+            with self.subTest(change=change):
+                if change == "create":
+                    checksums.unlink()
+                else:
+                    checksums.write_bytes(self.originals[checksums.name])
+
+                def replace(source, destination):
+                    self.replace(source, destination)
+                    if (
+                        destination == version
+                        and version.read_bytes() == self.outputs["VERSION"]
+                    ):
+                        if change == "delete":
+                            checksums.unlink()
+                        else:
+                            checksums.write_bytes(concurrent)
+
+                with (
+                    patch.object(ARTIFACTS.os, "replace", replace),
+                    self.assertRaisesRegex(
+                        ARTIFACTS.ReleaseArtifactError, "Concurrent change.*SHA256SUMS"
+                    ),
+                ):
+                    ARTIFACTS.write_outputs(self.root, self.outputs)
+
+                if change == "delete":
+                    self.assertFalse(checksums.exists())
+                else:
+                    self.assertEqual(checksums.read_bytes(), concurrent)
+                self.assertEqual(version.read_bytes(), self.originals[version.name])
+                self.assertEqual(
+                    (self.root / "manifest.json").read_bytes(),
+                    self.originals["manifest.json"],
+                )
+                self.assertEqual(list(self.root.glob(".*.tmp")), [])
+
+    def test_rollback_preserves_same_size_edit_after_first_write(self):
+        target = self.root / "VERSION"
+        concurrent = b"alt version\n"
+        self.assertEqual(len(concurrent), len(self.outputs[target.name]))
+
+        def replace(source, destination):
+            self.replace(source, destination)
+            if destination == target:
+                status = target.stat()
+                target.write_bytes(concurrent)
+                os.utime(target, ns=(status.st_atime_ns, status.st_mtime_ns))
+                raise self.replacement_error
+
+        with (
+            patch.object(ARTIFACTS.os, "replace", replace),
+            self.assertRaisesRegex(ARTIFACTS.ReleaseArtifactError, "Concurrent change"),
+        ):
+            ARTIFACTS.write_outputs(self.root, self.outputs)
+
+        self.assertEqual(target.read_bytes(), concurrent)
+        self.assertEqual(list(self.root.glob(".*.tmp")), [])
+
+    def test_rollback_preserves_concurrent_changes_and_restores_other_outputs(self):
+        for change in ("delete", "replace", "edit-new"):
+            with self.subTest(change=change):
+                target = self.root / "SHA256SUMS"
+                if change == "edit-new":
+                    target.unlink()
+                else:
+                    target.write_bytes(self.originals[target.name])
+                concurrent = b"someone else's checksums\n"
+
+                def replace(source, destination):
+                    if destination == self.root / "manifest.json":
+                        if change == "delete":
+                            target.unlink()
+                        elif change == "replace":
+                            replacement = self.root / "replacement"
+                            replacement.write_bytes(self.outputs[target.name])
+                            self.replace(replacement, target)
+                        else:
+                            target.write_bytes(concurrent)
+                        raise self.replacement_error
+                    self.replace(source, destination)
+
+                with (
+                    patch.object(ARTIFACTS.os, "replace", replace),
+                    self.assertRaises(ARTIFACTS.ReleaseArtifactError) as raised,
+                ):
+                    ARTIFACTS.write_outputs(self.root, self.outputs)
+
+                if change == "delete":
+                    self.assertFalse(target.exists())
+                elif change == "replace":
+                    self.assertEqual(target.read_bytes(), self.outputs[target.name])
+                else:
+                    self.assertEqual(target.read_bytes(), concurrent)
+                self.assertIs(raised.exception.__cause__, self.replacement_error)
+                self.assertIn("Concurrent change preserved", str(raised.exception))
+                self.assertIn(target.name, str(raised.exception))
+                for name in ("VERSION", "manifest.json"):
+                    self.assertEqual(
+                        (self.root / name).read_bytes(), self.originals[name]
+                    )
+                self.assertEqual(list(self.root.glob(".*.tmp")), [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits")
+    def test_rollback_preserves_original_and_concurrently_changed_permissions(self):
+        version = self.root / "VERSION"
+        checksums = self.root / "SHA256SUMS"
+        version.chmod(0o640)
+        checksums.chmod(0o600)
+
+        def replace(source, destination):
+            if destination == self.root / "manifest.json":
+                checksums.chmod(0o644)
+                raise self.replacement_error
+            self.replace(source, destination)
+
+        with (
+            patch.object(ARTIFACTS.os, "replace", replace),
+            self.assertRaisesRegex(ARTIFACTS.ReleaseArtifactError, "Concurrent change"),
+        ):
+            ARTIFACTS.write_outputs(self.root, self.outputs)
+        self.assertEqual(version.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(checksums.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(checksums.read_bytes(), self.outputs[checksums.name])
 
     def test_write_outputs_restores_every_output_after_interrupt_at_each_replace(self):
         for interrupted_at in range(1, len(self.outputs) + 1):
@@ -1359,18 +1503,14 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
 
     def test_interrupt_keeps_primary_restore_and_cleanup_diagnostics(self):
         error = KeyboardInterrupt("publication interrupted")
-        write_bytes = Path.write_bytes
         unlink = Path.unlink
 
         def interrupt(source, destination):
             if Path(destination).name == "manifest.json":
                 raise error
-            self.replace(source, destination)
-
-        def restore(path, content):
-            if path == self.root / "VERSION":
+            if source.read_bytes() == self.originals["VERSION"]:
                 raise OSError("restore blocked")
-            return write_bytes(path, content)
+            self.replace(source, destination)
 
         def cleanup(path, *args, **kwargs):
             if path.name.startswith(".manifest.json."):
@@ -1379,7 +1519,6 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
 
         with (
             patch.object(ARTIFACTS.os, "replace", side_effect=interrupt),
-            patch.object(Path, "write_bytes", restore),
             patch.object(Path, "unlink", cleanup),
         ):
             with self.assertRaises(KeyboardInterrupt) as raised:
@@ -1408,16 +1547,8 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
         self.assertEqual(list(self.root.glob(".*.tmp")), [])
 
     def test_write_outputs_restores_other_files_when_one_restore_fails(self):
-        write_bytes = Path.write_bytes
-
-        def fail_checksum_restore(path, content):
-            if path == self.root / "SHA256SUMS":
-                raise PermissionError("blocked checksum restoration")
-            return write_bytes(path, content)
-
         with (
-            patch.object(ARTIFACTS.os, "replace", self.replace_until_manifest),
-            patch.object(Path, "write_bytes", fail_checksum_restore),
+            patch.object(ARTIFACTS.os, "replace", self.block_checksum_restore),
             self.assertRaises(Exception) as raised,
         ):
             ARTIFACTS.write_outputs(self.root, self.outputs)
@@ -1434,16 +1565,8 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
 
     def test_write_outputs_removes_new_output_despite_another_restore_failure(self):
         (self.root / "VERSION").unlink()
-        write_bytes = Path.write_bytes
-
-        def fail_checksum_restore(path, content):
-            if path == self.root / "SHA256SUMS":
-                raise PermissionError("blocked checksum restoration")
-            return write_bytes(path, content)
-
         with (
-            patch.object(ARTIFACTS.os, "replace", self.replace_until_manifest),
-            patch.object(Path, "write_bytes", fail_checksum_restore),
+            patch.object(ARTIFACTS.os, "replace", self.block_checksum_restore),
             self.assertRaises(Exception) as raised,
         ):
             ARTIFACTS.write_outputs(self.root, self.outputs)
@@ -1478,13 +1601,7 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
         self.assertIn("blocked temporary cleanup", str(raised.exception))
 
     def test_write_outputs_reports_write_restore_and_cleanup_failures(self):
-        write_bytes = Path.write_bytes
         unlink = Path.unlink
-
-        def fail_checksum_restore(path, content):
-            if path == self.root / "SHA256SUMS":
-                raise PermissionError("blocked checksum restoration")
-            return write_bytes(path, content)
 
         def fail_manifest_cleanup(path, *args, **kwargs):
             if path.parent == self.root and path.name.startswith(".manifest.json."):
@@ -1492,8 +1609,7 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
             return unlink(path, *args, **kwargs)
 
         with (
-            patch.object(ARTIFACTS.os, "replace", self.replace_until_manifest),
-            patch.object(Path, "write_bytes", fail_checksum_restore),
+            patch.object(ARTIFACTS.os, "replace", self.block_checksum_restore),
             patch.object(Path, "unlink", fail_manifest_cleanup),
             self.assertRaises(Exception) as raised,
         ):
