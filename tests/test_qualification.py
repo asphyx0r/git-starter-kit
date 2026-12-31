@@ -656,6 +656,244 @@ class QualificationPacketTests(unittest.TestCase):
             api=self.api,
         )
 
+    def prepare_pull(self):
+        repository = {"id": 13, "full_name": self.q.REPOSITORY}
+        self.pull = {
+            "number": 17,
+            "state": "open",
+            "head": {"ref": "feature/test", "sha": SHA, "repo": repository},
+            "base": {"ref": "main", "sha": "f" * 40, "repo": repository},
+        }
+        self.run.update(
+            event="pull_request",
+            head_branch="feature/test",
+            repository=repository,
+            head_repository=repository,
+            pull_requests=[copy.deepcopy(self.pull)],
+        )
+        self.pull_context = {
+            **self.context,
+            "event": "pull_request",
+            "action": "synchronize",
+            "ref": "refs/pull/17/merge",
+            "pr_number": 17,
+            "pull_request": self.pull,
+            "run": "40",
+            "attempt": "2",
+        }
+        self.context.update(ref="refs/heads/feature/test", pr_number="17")
+        self.pull_fresh = self.root / "pull-fresh"
+        self.pull_fresh.mkdir()
+        for platform in ("linux", "windows"):
+            (self.pull_fresh / f"{platform}.json").write_bytes(
+                (self.packet / platform / "environment-before.json").read_bytes()
+            )
+        original_api = self.api
+
+        def pull_api(endpoint, *, binary=False):
+            if endpoint.endswith("/git-starter-kit"):
+                return {**repository, "default_branch": "main"}
+            if "/pulls?" in endpoint:
+                self.assertIn("state=open", endpoint)
+                return (
+                    [self.pull] if "head=asphyx0r%3Afeature%2Ftest" in endpoint else []
+                )
+            return original_api(endpoint, binary=binary)
+
+        self.api = pull_api
+
+    def seal_pull(self):
+        return self.q.seal(
+            self.root,
+            self.pull_context,
+            self.measurements,
+            self.pull_fresh,
+            self.root / "pull-packet",
+            api=self.api,
+        )
+
+    def test_pull_pair_uses_event_number_for_seal_and_activation_hint_for_push(self):
+        self.prepare_pull()
+        event = self.root / "event.json"
+        event.write_text(
+            json.dumps(
+                {"number": 17, "action": "synchronize", "pull_request": self.pull}
+            )
+        )
+        environment = {
+            "GITHUB_EVENT_PATH": str(event),
+            "GITHUB_REPOSITORY": self.q.REPOSITORY,
+            "AUDIT_COMMIT_SHA": SHA,
+            "GITHUB_RUN_ID": "40",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REF": "refs/pull/17/merge",
+            "QUALIFICATION_PR_NUMBER": "18",
+        }
+        with mock.patch.dict(os.environ, environment):
+            self.assertEqual(self.q.context_from_environment(), self.pull_context)
+            os.environ["GITHUB_EVENT_NAME"] = "push"
+            self.assertEqual(self.q.context_from_environment()["pr_number"], "18")
+
+    def test_pull_pair_only_serves_the_exact_internal_branch_push(self):
+        self.prepare_pull()
+        self.assertEqual(
+            self.q.resolve(self.root, self.pull_context)["decision"], "full"
+        )
+        sealed = self.seal_pull()
+        self.assertTrue(sealed["sealed"], sealed)
+        self.packet = self.root / "pull-packet"
+        self.archive()
+        for change in (
+            {"event": "release", "action": "published", "ref": "refs/tags/v1.2.3"},
+            {"event": "push", "ref": "refs/tags/v1.2.3"},
+            {"event": "push", "ref": "refs/heads/main"},
+            {"ref": "refs/heads/codex/release-preflight-test"},
+            {"ref": "refs/heads/other"},
+            {"pr_number": "18"},
+            {"pr_number": ""},
+            {"repository": "other/repository"},
+            {"sha": "c" * 40},
+        ):
+            with self.subTest(change=change), mock.patch.dict(self.context, change):
+                self.assertEqual(self.verify()["decision"], "full")
+        with mock.patch.object(self.q.time, "sleep") as pause:
+            self.run.update(status="in_progress", conclusion=None)
+            pause.side_effect = lambda _: self.run.update(
+                status="completed", conclusion="success"
+            )
+            result = self.verify()
+            self.assertEqual(result["decision"], "reuse", result)
+            pause.assert_called_once_with(30)
+            self.assertEqual(result["producer"]["pull_request"]["number"], 17)
+
+    def test_pull_pair_rejects_forks_wrong_target_closed_or_wrong_run(self):
+        self.prepare_pull()
+        for item, change in (
+            (self.pull, {"state": "closed"}),
+            (self.pull["base"], {"ref": "other"}),
+            (self.pull["base"], {"sha": "d" * 40}),
+            (self.pull["head"], {"repo": {"id": 42, "full_name": "other/fork"}}),
+            (self.pull["head"], {"sha": "c" * 40}),
+            (self.run, {"id": 41}),
+            (self.run, {"run_attempt": 3}),
+            (self.run, {"pull_requests": []}),
+            (self.run, {"pull_requests": [self.pull, self.pull]}),
+            (self.run, {"head_repository": {"full_name": "other/fork"}}),
+        ):
+            with self.subTest(change=change), mock.patch.dict(item, change):
+                self.assertFalse(self.seal_pull()["sealed"])
+                self.assertFalse((self.root / "pull-packet").exists())
+
+    def test_pull_pair_rechecks_open_head_run_and_all_trusted_inputs(self):
+        self.prepare_pull()
+        self.assertTrue(self.seal_pull()["sealed"])
+        self.packet = self.root / "pull-packet"
+        self.archive()
+        original_api = self.api
+        for selector, response in (
+            ("/pulls?", []),
+            ("/pulls?", [self.pull, self.pull]),
+            ("/pulls?", [{**self.pull, "state": "closed"}]),
+            ("/runs?", [{"workflow_runs": []}]),
+            ("/runs?", [{"workflow_runs": [self.run, self.run]}]),
+            ("/runs/40", {**self.run, "run_attempt": 3}),
+            ("/runs/40", {**self.run, "conclusion": "failure"}),
+            ("/runs/40", {**self.run, "pull_requests": []}),
+            (
+                "/contents/tools/quality/requirements.lock?",
+                {"encoding": "base64", "content": "WA=="},
+            ),
+        ):
+
+            def changed(endpoint, *, binary=False):
+                if endpoint.endswith(selector) or (
+                    "?" in selector and selector in endpoint
+                ):
+                    return response
+                return original_api(endpoint, binary=binary)
+
+            with (
+                self.subTest(selector=selector, response=response),
+                mock.patch.object(self, "api", side_effect=changed),
+                mock.patch.object(self.q.time, "sleep") as pause,
+            ):
+                self.assertEqual(self.verify()["decision"], "full")
+                self.assertFalse((self.root / "verified").exists())
+                pause.assert_not_called()
+
+    def test_pull_pair_falls_back_when_default_branch_advances_during_wait(self):
+        self.prepare_pull()
+        self.assertTrue(self.seal_pull()["sealed"])
+        self.packet = self.root / "pull-packet"
+        self.archive()
+        self.run.update(status="queued", conclusion=None)
+        original_api = self.api
+
+        def moved_base(endpoint, *, binary=False):
+            if "/commits?" in endpoint and self.run["status"] == "completed":
+                return [{"sha": "d" * 40}]
+            return original_api(endpoint, binary=binary)
+
+        with (
+            mock.patch.object(self, "api", side_effect=moved_base),
+            mock.patch.object(self.q.time, "sleep") as pause,
+        ):
+            pause.side_effect = lambda _: self.run.update(
+                status="completed", conclusion="success"
+            )
+            result = self.verify()
+            self.assertEqual(result["decision"], "full")
+            self.assertIn("base changed", result["reason"])
+            self.assertFalse((self.root / "verified").exists())
+
+    def test_pull_pair_stops_waiting_on_deadline_or_changed_run(self):
+        self.prepare_pull()
+        self.run.update(status="in_progress", conclusion=None)
+        with (
+            mock.patch.object(self.q.time, "monotonic", side_effect=[0, 781]),
+            mock.patch.object(self.q.time, "sleep") as pause,
+        ):
+            result = self.verify()
+            self.assertEqual(result["decision"], "full")
+            self.assertIn("timed out", result["reason"])
+            pause.assert_not_called()
+        with mock.patch.object(self.q.time, "sleep") as pause:
+            pause.side_effect = lambda _: self.run.update(
+                status="completed", conclusion="success", run_attempt=3
+            )
+            result = self.verify()
+            self.assertEqual(result["decision"], "full")
+            self.assertIn("changed", result["reason"])
+            pause.assert_called_once_with(30)
+
+    def test_pull_pair_checks_trust_before_and_after_waiting(self):
+        self.prepare_pull()
+        self.run.update(status="queued", conclusion=None)
+        with (
+            mock.patch.object(
+                self.q, "trusted_inputs", side_effect=ValueError("drift")
+            ),
+            mock.patch.object(self.q.time, "sleep") as pause,
+        ):
+            result = self.verify()
+            self.assertEqual(result["decision"], "full")
+            self.assertEqual(result["reason"], "drift")
+            pause.assert_not_called()
+        with (
+            mock.patch.object(
+                self.q, "trusted_inputs", side_effect=[{}, ValueError("changed")]
+            ),
+            mock.patch.object(self.q.time, "sleep") as pause,
+        ):
+            pause.side_effect = lambda _: self.run.update(
+                status="completed", conclusion="success"
+            )
+            result = self.verify()
+            self.assertEqual(result["decision"], "full")
+            self.assertEqual(result["reason"], "changed")
+            pause.assert_called_once_with(30)
+
     def test_seal_retries_only_transient_windows_cleanup(self):
         for code, failures, attempts, sealed in (
             (145, 1, 2, True),

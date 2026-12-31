@@ -206,6 +206,20 @@ class WorkflowContractTests(unittest.TestCase):
     def validate(self, name, workflow):
         self.validator.validate_workflow(name, workflow, self.registry)
 
+    def test_repeated_validation_checks_the_actual_coverage_command(self):
+        workflow = self.read_workflow("repository-audit")
+        self.validate("repository-audit", workflow)
+        steps = workflow["jobs"]["repository-audit"]["steps"]
+        gate = next(
+            step for step in steps if "check-coverage.py" in step.get("run", "")
+        )
+        original = gate["run"]
+        gate["run"] = "exit 0"
+        with self.assertRaises(self.validator.ContractError):
+            self.validate("repository-audit", workflow)
+        gate["run"] = original
+        self.validate("repository-audit", workflow)
+
     def test_embedded_python_normalization_is_version_independent(self):
         script = (
             "python - <<'PY'\n"

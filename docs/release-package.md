@@ -328,15 +328,38 @@ Manual acceptance and an explicit commit request remain separate user gates.
 
 ## Controlled CI qualification
 
-The remediation plan approved on 2026-10-16 adds this narrow exception to the
-earlier validation pilot. It applies only to `asphyx0r/git-starter-kit` with
-`repositoryRole: source`.
+Only `asphyx0r/git-starter-kit` with `repositoryRole: source` can reuse a
+qualification. Each eligible producer must complete a full Linux and Windows
+qualification at the exact commit SHA. Identical trees at different commits
+are insufficient. The workflow permits two independent paths.
 
-A successful full default-branch push can supply an original Linux/Windows
-qualification for the exact same commit on a SemVer tag push or a published
-release. PRs, manual runs, preparation branches and application consumers run
-their normal complete qualifications. Equal trees with different commit SHAs
-are insufficient.
+| Original producer | Eligible consumer at the same SHA |
+| --- | --- |
+| Push to the default branch | SemVer tag push or published release |
+| Internal pull request targeting the default branch | Push to that PR's head branch while the PR is open |
+
+The PR always runs its own full qualification. Only a branch push matching
+exactly one open internal PR can wait for that PR. The head repository,
+branch and SHA must all match. The PR base SHA must also match the current
+default-branch tip before and after the wait. If the run loses its PR
+association or the tip moves, the push runs the full qualification.
+The default branch, release preflights
+(`codex/release-preflight-*`), tags, releases, manual runs and forks cannot
+consume PR evidence. The default branch remains the trust anchor for the
+workflow and validators on both paths.
+
+After both fresh preflights, the push passes the selected PR number through
+`QUALIFICATION_PR_NUMBER` to `verify`. If one matching PR run is in progress,
+the push checks every 30 seconds for up to 780 seconds. It rechecks the
+identity of the PR and run before accepting the packet. No matching PR or
+run, an ambiguous match, a changed identity or a timeout selects `full`.
+
+Push and PR runs have separate concurrency groups. Neither cancels the other.
+When both produce a `Repository audit` check, guarded merge requires both to
+succeed on the current head with the configured integration identity. One
+must come from the `Repository audit` workflow on `pull_request`. A skipped
+or cancelled push verdict blocks the merge. The separate
+`Repository audit (manual)` check cannot replace either verdict.
 
 The seven normal jobs cover activation, two fresh OS preflights, one shared
 decision, two conditional heavy OS jobs and the required aggregate. The
@@ -350,19 +373,21 @@ may be skipped after verification of an original pair.
 | Secrets and dependency vulnerability audits, static/config/runtime/workflow checks | Six Linux shell suites and the two focused Windows hook suites, with status, logs and durations |
 | Smoke and mutable network/latest resolution; declared project checks on both OSes | Original producer identities and actual heavy-job environments, without relabeling |
 
-Candidate resolution selects the newest eligible default-branch producer before
-examining its result. A newer failed or pending producer prevents selecting an
-older green one. The producer must be a completed successful push at the exact
-SHA, in the canonical repository and expected workflow. Its original date is
-valid for at most seven days; the artifact retention is also seven days.
-Consumers never become producers or refresh that date.
+For a tag or release, candidate resolution selects the newest eligible
+default-branch producer before examining its result. A newer failed or pending
+run prevents selecting an older green one. Both paths require a successful
+producer in the canonical repository and expected workflow. Evidence expires
+seven days after the original run was created. Artifact retention is also
+seven days. Consumers cannot reseal the packet, extend its lifetime or pass
+PR evidence on to a release.
 
 The source-only `tools/quality/qualification.py` helper coordinates the checks.
 
 - For tags and releases, `resolve` records a `candidate` run, attempt and
   artifact identity or selects `full` when no candidate qualifies.
-- `verify` compares the packet with both fresh environments and emits one
-  `reuse` or `full` decision with a reason.
+- `verify` resolves the selected PR run for branch pushes, compares the
+  candidate packet with both fresh environments on either path and emits
+  one `reuse` or `full` decision with a reason.
 - `seal` prepares a packet only after a full eligible producer qualification.
 
 The workflow limits candidate and environment transfers to jobs that need

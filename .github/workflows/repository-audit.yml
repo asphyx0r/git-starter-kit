@@ -36,12 +36,20 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     outputs:
       enabled: ${{ steps.resolve.outputs.enabled || steps.activation.outputs.enabled }}
       trusted_sha: ${{ steps.resolve.outputs.trusted_sha }}
-      producer: ${{ github.repository == 'asphyx0r/git-starter-kit' && github.event_name == 'push' &&
-        github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && !github.event.deleted }}
-      consumer: ${{ steps.candidate.outputs.decision == 'candidate' }}
+      producer: ${{ github.repository == 'asphyx0r/git-starter-kit' &&
+        ((github.event_name == 'push' && github.ref_type == 'branch' &&
+        github.ref_name == github.event.repository.default_branch && !github.event.deleted) ||
+        (github.event_name == 'pull_request' && github.event.pull_request.state == 'open' &&
+        github.event.pull_request.head.repo.id == github.event.repository.id &&
+        github.event.pull_request.base.repo.id == github.event.repository.id &&
+        github.base_ref == github.event.repository.default_branch && github.head_ref != github.event.repository.default_branch &&
+        !startsWith(github.head_ref, 'codex/release-preflight-') && github.event.pull_request.head.sha != '')) }}
+      consumer: ${{ steps.candidate.outputs.decision == 'candidate' || steps.matching_pr.outputs.number != '' }}
+      pull_number: ${{ steps.matching_pr.outputs.number }}
     steps:
       - id: resolve
         shell: bash
@@ -88,6 +96,39 @@ jobs:
             --automation releasePreflight --event "$EVENT_NAME" >> "$GITHUB_OUTPUT"
         if: steps.resolve.outputs.trusted_sha != ''
         name: Read activation before dependencies and credentials
+      - name: Find a matching internal pull request
+        id: matching_pr
+        if: github.repository == 'asphyx0r/git-starter-kit' && steps.resolve.outputs.enabled == 'true' &&
+          github.event_name == 'push' && github.ref_type == 'branch' &&
+          github.ref_name != github.event.repository.default_branch && !startsWith(github.ref_name, 'codex/release-preflight-')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AFTER: ${{ github.event.after }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          filter="$(cat <<'PY'
+          import json, os, sys
+          env = os.environ
+          requests = json.load(sys.stdin)
+          if isinstance(requests, list) and len(requests) == 1:
+              pr = requests[0]
+              head, base = pr["head"], pr["base"]
+              if (pr["state"] == "open" and head["repo"]["full_name"] == base["repo"]["full_name"] == env["GITHUB_REPOSITORY"]
+                      and base["ref"] == env["BASE"] and head["ref"] == env["GITHUB_REF_NAME"]
+                      and head["sha"] == env["AFTER"] == env["GITHUB_SHA"] and type(pr["number"]) is int):
+                  sys.stdout.write(str(pr["number"]))
+          PY
+          )"
+          if number="$(timeout 20s gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open \
+            -f "head=$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" -f "base=$BASE" -f per_page=2 |
+            python3 -I -S -c "$filter")" &&
+            [[ "$number" =~ ^[1-9][0-9]*$ ]]; then
+            printf 'number=%s\n' "$number" >> "$GITHUB_OUTPUT"
+          else
+            echo 'No unique internal pull request established. Running a full qualification.'
+          fi
       - name: Check out internal dependency update
         id: dependency_source
         if: github.repository == 'asphyx0r/git-starter-kit' && steps.resolve.outputs.enabled == 'true' &&
@@ -410,10 +451,11 @@ jobs:
   qualification:
     name: Choose common qualification
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     needs:
       - activation
       - quality-linux
@@ -424,8 +466,8 @@ jobs:
       attempt: ${{ github.run_attempt }}
     env:
       VERIFY_REUSE: ${{ github.repository == 'asphyx0r/git-starter-kit' && needs.quality-linux.outputs.scope == 'source'
-        && needs.activation.outputs.consumer == 'true' && (github.event_name == 'release' ||
-        (github.event_name == 'push' && github.ref_type == 'tag')) }}
+        && needs.activation.outputs.consumer == 'true' && (github.event_name == 'release' || (github.event_name
+        == 'push' && (github.ref_type == 'tag' || (github.ref_type == 'branch' && needs.activation.outputs.pull_number != '')))) }}
     steps:
       - name: Checkout repository
         if: env.VERIFY_REUSE == 'true'
@@ -464,7 +506,7 @@ jobs:
         with:
           name: qualification-candidate-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}
-        if: env.VERIFY_REUSE == 'true'
+        if: env.VERIFY_REUSE == 'true' && needs.activation.outputs.pull_number == ''
         continue-on-error: true
       - name: Download fresh linux
         # actions/download-artifact@v8.0.2
@@ -499,6 +541,7 @@ jobs:
           WINDOWS_SCOPE: ${{ needs.compatibility-windows.outputs.scope }}
           AUDIT_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           GH_TOKEN: ${{ github.token }}
+          QUALIFICATION_PR_NUMBER: ${{ needs.activation.outputs.pull_number }}
         id: decision
       - name: Retain verified original pair
         # actions/upload-artifact@v7.0.2

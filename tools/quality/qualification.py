@@ -30,6 +30,8 @@ WORKFLOW = ".github/workflows/repository-audit.yml"
 TTL = timedelta(days=7)
 ARCHIVE_LIMIT = 64 * 1024 * 1024
 API_TIMEOUT_SECONDS = 60
+PR_WAIT_SECONDS = 780
+PR_POLL_SECONDS = 30
 TRUSTED_FILES = (
     WORKFLOW,
     "tools/quality/qualification.py",
@@ -167,10 +169,15 @@ def source(root: Path, context: dict) -> bool:
 
 
 def is_producer(root: Path, context: dict, default_branch: str) -> bool:
+    if not source(root, context):
+        return False
+    if context["event"] == "pull_request":
+        return (
+            context["action"] in {"opened", "reopened", "synchronize"}
+            and context["ref"] == f"refs/pull/{context['pr_number']}/merge"
+        )
     return (
-        source(root, context)
-        and context["event"] == "push"
-        and context["ref"] == f"refs/heads/{default_branch}"
+        context["event"] == "push" and context["ref"] == f"refs/heads/{default_branch}"
     )
 
 
@@ -195,6 +202,183 @@ def items(pages: Any, key: str) -> list[dict]:
             raise ValueError("invalid API entries")
         result.extend(rows)
     return result
+
+
+def pull_binding(repository: dict, number: int, branch: str, api) -> dict:
+    """Bind the head and target repositories to a single internal PR."""
+    if (
+        repository["full_name"] != REPOSITORY
+        or type(repository["id"]) is not int
+        or repository["id"] <= 0
+        or type(number) is not int
+        or number <= 0
+        or not isinstance(branch, str)
+        or not branch
+        or branch == repository["default_branch"]
+        or branch.startswith("codex/release-preflight-")
+    ):
+        raise ValueError("invalid internal pull request identity")
+    return {
+        "number": number,
+        "repository_id": repository["id"],
+        "base": repository["default_branch"],
+        "base_sha": trusted_commit(repository["default_branch"], api),
+    }
+
+
+def check_pull(
+    pull: dict, binding: dict, branch: str, sha: str, *, run_link: bool = False
+) -> None:
+    """Match both the live PR and the abbreviated association on an Actions run."""
+    head, base = pull["head"], pull["base"]
+    if (
+        type(pull["number"]) is not int
+        or pull["number"] != binding["number"]
+        or head["ref"] != branch
+        or head["sha"] != sha
+        or base["ref"] != binding["base"]
+        or base["sha"] != binding["base_sha"]
+        or head["repo"]["id"] != binding["repository_id"]
+        or base["repo"]["id"] != binding["repository_id"]
+    ):
+        raise ValueError("pull request head, repository or base differs")
+    if not run_link and (
+        pull["state"] != "open"
+        or head["repo"]["full_name"] != REPOSITORY
+        or base["repo"]["full_name"] != REPOSITORY
+    ):
+        raise ValueError("expected an open internal pull request")
+
+
+def check_open_pull(api, binding: dict, branch: str, sha: str) -> None:
+    # Two rows are sufficient to reject any ambiguous head, even across bases.
+    query = urlencode(
+        {
+            "state": "open",
+            "head": f"{REPOSITORY.split('/')[0]}:{branch}",
+            "per_page": 2,
+        }
+    )
+    rows = api(f"repos/{REPOSITORY}/pulls?{query}")
+    if not isinstance(rows, list) or len(rows) != 1:
+        raise ValueError("expected one open pull request for this branch")
+    check_pull(rows[0], binding, branch, sha)
+
+
+def producer_identity(
+    run: dict, sha: str, branch: str, pull: dict | None = None
+) -> dict:
+    if (
+        run["event"] != ("pull_request" if pull else "push")
+        or run["head_sha"] != sha
+        or not re.fullmatch(r"[0-9a-f]{40}", sha)
+        or run["head_branch"] != branch
+        or run["path"] != WORKFLOW
+        or run["repository"]["full_name"] != REPOSITORY
+        or run["head_repository"]["full_name"] != REPOSITORY
+        or any(
+            type(run[k]) is not int or run[k] <= 0
+            for k in ("id", "run_attempt", "workflow_id")
+        )
+    ):
+        raise ValueError("producer run identity differs")
+    producer = {
+        "repository": REPOSITORY,
+        "commit": sha,
+        "run": str(run["id"]),
+        "attempt": str(run["run_attempt"]),
+        "created_at": run["created_at"],
+        "branch": branch,
+        "workflow_id": run["workflow_id"],
+        "workflow": WORKFLOW,
+    }
+    if pull:
+        links = run["pull_requests"]
+        if (
+            not isinstance(links, list)
+            or len(links) != 1
+            or run["repository"]["id"] != pull["repository_id"]
+            or run["head_repository"]["id"] != pull["repository_id"]
+        ):
+            raise ValueError("missing or ambiguous producer pull request")
+        check_pull(links[0], pull, branch, sha, run_link=True)
+        producer["pull_request"] = pull
+    return producer
+
+
+def artifact_candidate(producer: dict, api) -> dict:
+    commit, run, attempt = (producer[key] for key in ("commit", "run", "attempt"))
+    expected_name = f"qualification-{commit}-{run}-{attempt}"
+    artifacts = items(
+        api(f"repos/{REPOSITORY}/actions/runs/{run}/artifacts?per_page=100"),
+        "artifacts",
+    )
+    matching = [a for a in artifacts if a.get("name") == expected_name]
+    if len(matching) != 1:
+        raise ValueError("missing or ambiguous qualification artifact")
+    artifact = matching[0]
+    _check_artifact_size(artifact)
+    if not (
+        artifact["expired"] is False
+        and type(artifact["id"]) is int
+        and artifact["id"] > 0
+        and isinstance(artifact.get("digest"), str)
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", artifact["digest"])
+        and artifact["workflow_run"]["id"] == int(run)
+        and artifact["workflow_run"]["head_sha"] == commit
+    ):
+        raise ValueError("expired or unbound qualification artifact")
+    return {
+        "producer": producer,
+        "artifact": {k: artifact[k] for k in ("id", "name", "digest")},
+    }
+
+
+def wait_for_pull(root: Path, context: dict, api, now: datetime | None) -> dict:
+    """Wait only for one already-running PR qualification on this exact push."""
+    number = context["pr_number"]
+    if not source(root, context) or not re.fullmatch(r"[1-9][0-9]*", number):
+        raise ValueError("ineligible branch or pull request number")
+    prefix = f"repos/{REPOSITORY}"
+    repository = mapping(api(prefix), "repository")
+    branch = context["ref"].removeprefix("refs/heads/")
+    pull = pull_binding(repository, int(number), branch, api)
+    sha = context["sha"]
+    workflow_path = f"{prefix}/actions/workflows/repository-audit.yml"
+    workflow = mapping(api(workflow_path), "workflow")
+    query = urlencode({"per_page": 100, "event": "pull_request", "head_sha": sha})
+    deadline = time.monotonic() + PR_WAIT_SECONDS
+    original = None
+    while True:
+        check_open_pull(api, pull, branch, sha)
+        runs = items(api(f"{workflow_path}/runs?{query}"), "workflow_runs")
+        if len(runs) != 1:
+            raise ValueError("missing or ambiguous pull request producer")
+        run = runs[0]
+        producer = producer_identity(run, sha, branch, pull)
+        if workflow["path"] != WORKFLOW or run["workflow_id"] != workflow["id"]:
+            raise ValueError("unexpected pull request workflow")
+        if original is not None and producer != original:
+            raise ValueError("pull request producer changed while waiting")
+        age = (now or datetime.now(UTC)) - stamp(run["created_at"])
+        if not timedelta(0) <= age <= TTL:
+            raise ValueError("pull request producer is expired or in the future")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("pull request producer timed out")
+        if run["status"] == "completed" and run["conclusion"] == "success":
+            return artifact_candidate(producer, api)
+        if (
+            run["status"] not in {"queued", "in_progress", "pending", "waiting"}
+            or run["conclusion"] is not None
+        ):
+            raise ValueError("pull request producer did not succeed")
+        if original is None:
+            trusted_inputs(root, pull["base"], api, base_sha=pull["base_sha"])
+            original = producer
+        if deadline - time.monotonic() < PR_POLL_SECONDS:
+            raise ValueError("pull request producer timed out")
+        time.sleep(PR_POLL_SECONDS)
 
 
 def resolve(
@@ -237,57 +421,15 @@ def resolve(
         if len(latest) != 1:
             raise ValueError("ambiguous latest producer")
         run = latest[0]
-        if not (
-            run["head_sha"] == context["sha"]
-            and run["workflow_id"] == workflow["id"]
-            and run["path"] == WORKFLOW
-            and run["repository"]["full_name"] == REPOSITORY
-            and run["head_repository"]["full_name"] == REPOSITORY
-            and run["status"] == "completed"
-            and run["conclusion"] == "success"
-            and timedelta(0) <= now - newest <= TTL
-            and type(run["id"]) is int
-            and run["id"] > 0
-            and type(run["run_attempt"]) is int
-            and run["run_attempt"] > 0
+        if (
+            run["workflow_id"] != workflow["id"]
+            or run["status"] != "completed"
+            or run["conclusion"] != "success"
+            or not timedelta(0) <= now - newest <= TTL
         ):
             raise ValueError("latest producer is unsuccessful, expired or mismatched")
-        producer = {
-            "repository": REPOSITORY,
-            "commit": context["sha"],
-            "run": str(run["id"]),
-            "attempt": str(run["run_attempt"]),
-            "created_at": run["created_at"],
-            "branch": default,
-            "workflow_id": workflow["id"],
-            "workflow": WORKFLOW,
-        }
-        expected_name = (
-            f"qualification-{context['sha']}-{run['id']}-{run['run_attempt']}"
-        )
-        artifacts = items(
-            api(f"{prefix}/actions/runs/{run['id']}/artifacts?per_page=100"),
-            "artifacts",
-        )
-        matching = [a for a in artifacts if a.get("name") == expected_name]
-        if len(matching) != 1:
-            raise ValueError("missing or ambiguous qualification artifact")
-        artifact = matching[0]
-        _check_artifact_size(artifact)
-        if not (
-            artifact["expired"] is False
-            and type(artifact["id"]) is int
-            and artifact["id"] > 0
-            and isinstance(artifact.get("digest"), str)
-            and re.fullmatch(r"sha256:[0-9a-f]{64}", artifact["digest"])
-            and artifact["workflow_run"]["id"] == run["id"]
-            and artifact["workflow_run"]["head_sha"] == context["sha"]
-        ):
-            raise ValueError("expired or unbound qualification artifact")
-        return {
-            "producer": producer,
-            "artifact": {k: artifact[k] for k in ("id", "name", "digest")},
-        }
+        producer = producer_identity(run, context["sha"], default)
+        return artifact_candidate(producer, api)
     except (
         OSError,
         ValueError,
@@ -298,8 +440,8 @@ def resolve(
         return full(str(error))
 
 
-def trusted_inputs(root: Path, branch: str, api) -> dict[str, str]:
-    """Require workflow and validators to match an immutable default-branch tip."""
+def trusted_commit(branch: str, api) -> str:
+    """Resolve the default branch to one exact revision."""
     query = urlencode({"sha": branch})
     commits = api(f"repos/{REPOSITORY}/commits?{query}&per_page=1")
     if not isinstance(commits, list) or len(commits) != 1:
@@ -307,7 +449,17 @@ def trusted_inputs(root: Path, branch: str, api) -> dict[str, str]:
     commit = mapping(commits[0], "trusted commit")["sha"]
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("invalid trusted revision")
-    for path in TRUSTED_FILES:
+    return commit
+
+
+def trusted_inputs(
+    root: Path, branch: str, api, *, base_sha: str | None = None
+) -> dict[str, str]:
+    """Bind all PR inputs to the unchanged default branch and its exact commit."""
+    commit = trusted_commit(branch, api)
+    if base_sha is not None and commit != base_sha:
+        raise ValueError("pull request base changed")
+    for path in INPUTS if base_sha else TRUSTED_FILES:
         remote = mapping(
             api(f"repos/{REPOSITORY}/contents/{path}?ref={commit}"), "trusted content"
         )
@@ -440,34 +592,37 @@ def verify(
     from coverage.exceptions import CoverageException
 
     metadata = api or api_request
-    if candidate.get("decision") == "full":
-        return full(
-            str(candidate.get("reason", "candidate requires full qualification"))
-        )
     try:
-        current = resolve(root, context, api=metadata, now=now)
-        if current != candidate:
+        if (
+            context.get("pr_number")
+            and context["event"] == "push"
+            and context["ref"].startswith("refs/heads/")
+        ):
+            candidate = wait_for_pull(root, context, metadata, now)
+        elif candidate.get("decision") == "full":
+            return full(
+                str(candidate.get("reason", "candidate requires full qualification"))
+            )
+        elif resolve(root, context, api=metadata, now=now) != candidate:
             raise ValueError("candidate disappeared or changed after selection")
         producer = candidate["producer"]
+        pull = producer.get("pull_request")
         run = mapping(
             metadata(f"repos/{REPOSITORY}/actions/runs/{producer['run']}"), "producer"
         )
         if (
-            str(run["id"]) != producer["run"]
-            or str(run["run_attempt"]) != producer["attempt"]
-            or run["head_sha"] != producer["commit"]
-            or run["created_at"] != producer["created_at"]
-            or run["status"] != "completed"
+            run["status"] != "completed"
             or run["conclusion"] != "success"
-            or run["path"] != WORKFLOW
-            or run["workflow_id"] != producer["workflow_id"]
-            or run["event"] != "push"
-            or run["head_branch"] != producer["branch"]
-            or run["repository"]["full_name"] != REPOSITORY
-            or run["head_repository"]["full_name"] != REPOSITORY
+            or producer_identity(run, context["sha"], producer["branch"], pull)
+            != producer
         ):
             raise ValueError("producer changed after selection")
-        inputs = trusted_inputs(root, producer["branch"], metadata)
+        inputs = trusted_inputs(
+            root,
+            pull["base"] if pull else producer["branch"],
+            metadata,
+            base_sha=pull["base_sha"] if pull else None,
+        )
         artifact = mapping(
             metadata(
                 f"repos/{REPOSITORY}/actions/artifacts/{candidate['artifact']['id']}"
@@ -513,6 +668,14 @@ def verify(
             ):
                 raise ValueError("qualification packet provenance or files differ")
             validate_pair(root, unpacked, producer, fresh, context)
+            if pull:
+                repository = mapping(metadata(f"repos/{REPOSITORY}"), "repository")
+                target = pull_binding(
+                    repository, pull["number"], producer["branch"], metadata
+                )
+                if target != pull:
+                    raise ValueError("pull request target changed")
+                check_open_pull(metadata, pull, producer["branch"], context["sha"])
             shutil.copytree(unpacked, destination)
         return {
             "decision": "reuse",
@@ -581,33 +744,29 @@ def seal(
 
     api = api or api_request
     try:
-        default = mapping(api(f"repos/{REPOSITORY}"), "repository")["default_branch"]
+        repository = mapping(api(f"repos/{REPOSITORY}"), "repository")
+        default = repository["default_branch"]
         if not is_producer(root, context, default):
-            return {"sealed": False, "reason": "not a default-branch push producer"}
+            return {"sealed": False, "reason": "not a qualification producer"}
+        branch = default
+        pull = None
+        if context["event"] == "pull_request":
+            event_pull = context["pull_request"]
+            branch = event_pull["head"]["ref"]
+            pull = pull_binding(repository, context["pr_number"], branch, api)
+            check_pull(event_pull, pull, branch, context["sha"])
         run = mapping(
             api(f"repos/{REPOSITORY}/actions/runs/{context['run']}"), "producer"
         )
+        producer = producer_identity(run, context["sha"], branch, pull)
         if (
-            run["head_sha"] != context["sha"]
-            or run["event"] != "push"
-            or run["head_branch"] != default
-            or run["path"] != WORKFLOW
-            or str(run["run_attempt"]) != context["attempt"]
-            or run["head_repository"]["full_name"] != REPOSITORY
-            or run["repository"]["full_name"] != REPOSITORY
+            producer["run"] != context["run"]
+            or producer["attempt"] != context["attempt"]
         ):
             raise ValueError("current producer provenance differs")
-        producer = {
-            "repository": REPOSITORY,
-            "commit": context["sha"],
-            "run": context["run"],
-            "attempt": context["attempt"],
-            "created_at": run["created_at"],
-            "branch": default,
-            "workflow_id": run["workflow_id"],
-            "workflow": WORKFLOW,
-        }
-        inputs = trusted_inputs(root, default, api)
+        inputs = trusted_inputs(
+            root, default, api, base_sha=pull["base_sha"] if pull else None
+        )
         destination.parent.mkdir(parents=True, exist_ok=True)
         with _packet_directory(destination.parent) as staging:
             hashes, remaining = _stage_measurements(measurements, staging)
@@ -655,6 +814,12 @@ def context_from_environment() -> dict:
         "event": os.environ["GITHUB_EVENT_NAME"],
         "ref": os.environ["GITHUB_REF"],
         "action": event.get("action", ""),
+        "pull_request": event.get("pull_request"),
+        "pr_number": (
+            event.get("number")
+            if os.environ["GITHUB_EVENT_NAME"] == "pull_request"
+            else os.environ.get("QUALIFICATION_PR_NUMBER", "")
+        ),
     }
 
 

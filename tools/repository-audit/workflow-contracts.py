@@ -844,15 +844,26 @@ def repository_audit_contract(node_version: str) -> dict:
                 "name": "Read trusted automation configuration",
                 "runs-on": "ubuntu-24.04",
                 "timeout-minutes": 5,
-                "permissions": {"contents": "read", "actions": "read"},
+                "permissions": {
+                    "contents": "read",
+                    "actions": "read",
+                    "pull-requests": "read",
+                },
                 "outputs": {
                     "enabled": "${{ steps.resolve.outputs.enabled || "
                     "steps.activation.outputs.enabled }}",
                     "trusted_sha": "${{ steps.resolve.outputs.trusted_sha }}",
                     "producer": "${{ github.repository == 'asphyx0r/git-starter-kit' && "
-                    "github.event_name == 'push' && github.ref_type == 'branch' && "
-                    "github.ref_name == github.event.repository.default_branch && !github.event.deleted }}",
-                    "consumer": "${{ steps.candidate.outputs.decision == 'candidate' }}",
+                    "((github.event_name == 'push' && github.ref_type == 'branch' && "
+                    "github.ref_name == github.event.repository.default_branch && !github.event.deleted) || "
+                    "(github.event_name == 'pull_request' && github.event.pull_request.state == 'open' && "
+                    "github.event.pull_request.head.repo.id == github.event.repository.id && "
+                    "github.event.pull_request.base.repo.id == github.event.repository.id && "
+                    "github.base_ref == github.event.repository.default_branch && github.head_ref != github.event.repository.default_branch && "
+                    "!startsWith(github.head_ref, 'codex/release-preflight-') && github.event.pull_request.head.sha != '')) }}",
+                    "consumer": "${{ steps.candidate.outputs.decision == 'candidate' || "
+                    "steps.matching_pr.outputs.number != '' }}",
+                    "pull_number": "${{ steps.matching_pr.outputs.number }}",
                 },
                 "steps": [
                     {
@@ -883,6 +894,21 @@ def repository_audit_contract(node_version: str) -> dict:
                         "env": {"EVENT_NAME": "${{ github.event_name }}"},
                         "run": "sha256:bfde8d77e709627edd96a2a0452d069e083bc08d7fe3990bd3d441de6c862e94",
                         "if": "steps.resolve.outputs.trusted_sha != ''",
+                    },
+                    {
+                        "id": "matching_pr",
+                        "if": "github.repository == 'asphyx0r/git-starter-kit' && "
+                        "steps.resolve.outputs.enabled == 'true' && "
+                        "github.event_name == 'push' && github.ref_type == 'branch' && "
+                        "github.ref_name != github.event.repository.default_branch && "
+                        "!startsWith(github.ref_name, 'codex/release-preflight-')",
+                        "shell": "bash",
+                        "env": {
+                            "GH_TOKEN": "${{ github.token }}",
+                            "AFTER": "${{ github.event.after }}",
+                            "BASE": "${{ github.event.repository.default_branch }}",
+                        },
+                        "run": "sha256:de2189d3e329ba304a9359fedad9f06705c51392892881a5ed642dbf9794e844",
                     },
                     {
                         **checkout(
@@ -1197,8 +1223,12 @@ def repository_audit_contract(node_version: str) -> dict:
             "qualification": {
                 "name": "Choose common qualification",
                 "runs-on": "ubuntu-24.04",
-                "timeout-minutes": 10,
-                "permissions": {"contents": "read", "actions": "read"},
+                "timeout-minutes": 20,
+                "permissions": {
+                    "contents": "read",
+                    "actions": "read",
+                    "pull-requests": "read",
+                },
                 "needs": ["activation", "quality-linux", "compatibility-windows"],
                 "if": "needs.activation.outputs.enabled == 'true'",
                 "outputs": {
@@ -1206,11 +1236,9 @@ def repository_audit_contract(node_version: str) -> dict:
                     "attempt": "${{ github.run_attempt }}",
                 },
                 "env": {
-                    "VERIFY_REUSE": "${{ github.repository == 'asphyx0r/git-starter-kit' && "
-                    "needs.quality-linux.outputs.scope == 'source' && "
-                    "needs.activation.outputs.consumer == 'true' && "
-                    "(github.event_name == 'release' || "
-                    "(github.event_name == 'push' && github.ref_type == 'tag')) }}"
+                    "VERIFY_REUSE": "${{ github.repository == 'asphyx0r/git-starter-kit' && needs.quality-linux.outputs.scope == 'source' "
+                    "&& needs.activation.outputs.consumer == 'true' && (github.event_name == 'release' || (github.event_name "
+                    "== 'push' && (github.ref_type == 'tag' || (github.ref_type == 'branch' && needs.activation.outputs.pull_number != '')))) }}",
                 },
                 "steps": [
                     {
@@ -1254,7 +1282,8 @@ def repository_audit_contract(node_version: str) -> dict:
                             "}}-${{ github.run_attempt }}",
                             "path": "${{ runner.temp }}",
                         },
-                        "if": "env.VERIFY_REUSE == 'true'",
+                        "if": "env.VERIFY_REUSE == 'true' && "
+                        "needs.activation.outputs.pull_number == ''",
                         "continue-on-error": True,
                     },
                     {
@@ -1289,6 +1318,7 @@ def repository_audit_contract(node_version: str) -> dict:
                             "github.event.pull_request.head.sha "
                             "|| github.sha }}",
                             "GH_TOKEN": "${{ github.token }}",
+                            "QUALIFICATION_PR_NUMBER": "${{ needs.activation.outputs.pull_number }}",
                         },
                         "id": "decision",
                     },

@@ -98,6 +98,106 @@ class QualificationWorkflowTests(unittest.TestCase):
             self.assertIn("--no-deps", install["run"])
             self.assertIn("--only-binary=:all:", install["run"])
 
+    def test_internal_push_needs_one_exact_open_request_and_never_reverses_roles(self):
+        activation = self.workflow["jobs"]["activation"]
+        lookup = self.step("activation", "Find a matching internal pull request")
+        self.assertIn("github.event_name == 'push'", lookup["if"])
+        self.assertIn(
+            "!startsWith(github.ref_name, 'codex/release-preflight-')", lookup["if"]
+        )
+        self.assertIn(
+            "github.ref_name != github.event.repository.default_branch", lookup["if"]
+        )
+        self.assertIn(
+            "steps.matching_pr.outputs.number", activation["outputs"]["consumer"]
+        )
+        self.assertIn(
+            "github.event.pull_request.head.repo.id", activation["outputs"]["producer"]
+        )
+        for job in ("activation", "qualification"):
+            self.assertEqual(
+                self.workflow["jobs"][job]["permissions"]["pull-requests"], "read"
+            )
+        context = {
+            "GH_REPO": "asphyx0r/git-starter-kit",
+            "SCOPE": "source",
+            "CANDIDATE": "true",
+            "EVENT_NAME": "push",
+            "REF_TYPE": "branch",
+            "PULL_NUMBER": "17",
+        }
+        self.assertEqual(self.reuse_prefilter(context), "true")
+        for changed in (
+            {"EVENT_NAME": "pull_request"},
+            {"PULL_NUMBER": ""},
+            {"CANDIDATE": "false"},
+            {"GH_REPO": "other/repository"},
+        ):
+            self.assertEqual(self.reuse_prefilter({**context, **changed}), "false")
+        step = self.step("qualification", "Choose one qualification path")
+        self.assertEqual(
+            step["env"]["QUALIFICATION_PR_NUMBER"],
+            "${{ needs.activation.outputs.pull_number }}",
+        )
+        self.assertIn(
+            "needs.activation.outputs.pull_number == ''",
+            self.step("qualification", "Download selected candidate")["if"],
+        )
+
+    def test_pull_lookup_checks_api_result_before_emitting_any_number(self):
+        step = dict(self.step("activation", "Find a matching internal pull request"))
+        step["run"] = (
+            'timeout() { shift; "$@"; }\n'
+            'gh() { printf "%s" "$REPLY_JSON"; return "$GH_STATUS"; }\n'
+            + step["run"].replace(
+                "python3", '"' + sys.executable.replace("\\", "/") + '"'
+            )
+        )
+        identity = {"full_name": "asphyx0r/git-starter-kit"}
+        head = {"sha": "1" * 40, "ref": "fix/a+b&c", "repo": identity}
+        request = {
+            "number": 17,
+            "state": "open",
+            "base": {"ref": "main", "repo": identity},
+            "head": head,
+        }
+        for response, code, expected in (
+            ([request], 0, "number=17\n"),
+            ([request], 1, ""),
+            ([], 0, ""),
+            ([request, request], 0, ""),
+            ([{**request, "state": "closed"}], 0, ""),
+            ([{**request, "head": {**head, "sha": "2" * 40}}], 0, ""),
+            (
+                [{**request, "head": {**head, "repo": {"full_name": "fork/repo"}}}],
+                0,
+                "",
+            ),
+        ):
+            with (
+                self.subTest(data=response, code=code),
+                tempfile.TemporaryDirectory() as root,
+            ):
+                output = Path(root) / "outputs"
+                output.touch()
+                result = self.run_step(
+                    step,
+                    root,
+                    {
+                        "GITHUB_REPOSITORY": identity["full_name"],
+                        "GITHUB_REPOSITORY_OWNER": "asphyx0r",
+                        "GITHUB_REF_NAME": head["ref"],
+                        "GITHUB_SHA": head["sha"],
+                        "AFTER": head["sha"],
+                        "GITHUB_OUTPUT": str(output),
+                        "BASE": "main",
+                        "GH_STATUS": str(code),
+                        "REPLY_JSON": json.dumps(response),
+                    },
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output.read_text(), expected)
+
     def reuse_prefilter(self, environment):
         self.assertIn(
             "VERIFY_REUSE", self.workflow["jobs"]["qualification"].get("env", {})
@@ -108,6 +208,7 @@ class QualificationWorkflowTests(unittest.TestCase):
             ("github.repository", "GH_REPO"),
             ("needs.quality-linux.outputs.scope", "SCOPE"),
             ("needs.activation.outputs.consumer", "CANDIDATE"),
+            ("needs.activation.outputs.pull_number", "PULL_NUMBER"),
             ("github.event_name", "EVENT_NAME"),
             ("github.ref_type", "REF_TYPE"),
         ):
@@ -130,7 +231,6 @@ class QualificationWorkflowTests(unittest.TestCase):
             "Verify exact audit revision",
             "Set up Python",
             "Install locked coverage runtime",
-            "Download selected candidate",
             "Download fresh linux",
             "Download fresh windows",
         ):

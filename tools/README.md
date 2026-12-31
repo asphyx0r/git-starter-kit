@@ -1475,14 +1475,21 @@ Consumers do not receive this helper. Local exhaustive profiles and ordinary
 coverage combination retain their existing checks. Missing or unverifiable
 proof before the shared decision selects a full current qualification.
 
-In that decision job, source PRs, ordinary branch pushes (including the default
-branch), manual runs and consumers select `full` without preparing Python or
-downloading reuse inputs. Source tag pushes and release events still invoke the
-strict verifier. OS environment captures and aggregate producer sealing remain
-active, so a default-branch push can still produce verified evidence.
+In the canonical repository, an open internal PR targeting the default branch
+always runs a full qualification. Only a push to its exact head repository,
+branch and SHA can reuse that pair. The PR must be the unique matching producer.
+Default-branch pushes, release preflights (`codex/release-preflight-*`), forks
+and manual runs cannot consume PR evidence. SemVer tag pushes and published
+releases can reuse only a full default-branch push at the same SHA.
 
 Both OS preflights run for each event. The decision and aggregate jobs require
 matching Linux and Windows scopes. `resolve` selects a candidate or `full`.
+The push can wait for one matching PR run in progress. `verify` rechecks
+the producer identity, both environments and the packet before selecting
+`reuse` or `full`. Ambiguity, a changed PR or a timeout triggers both heavy
+jobs. Only a full eligible producer can `seal` evidence. After
+`reuse`, the aggregate rejects missing or altered evidence. Qualification
+does not grant write access or replace the separate push and PR checks.
 
 The workflow transfers candidate and environment artifacts only for verification,
 sealing or the manual experiment. Verification and aggregation use the locked
