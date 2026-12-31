@@ -353,13 +353,15 @@ SEALED_SCRIPTS = {
     "release-artifacts/release-artifacts/validate-release-identification": "sha256:346168d880b8a9e65447f17951b9d2de2c044aded137ca1dbd6545a9032b1cdf",
     "release-package/build/install-locked-quality-dependencies": "sha256:b654f075942844208705b7969bb22631317e7918ada8306c4c2591d48ec5b43d",
     "release-package/build/package": "sha256:e70350fd8b7e552956337d1f2b176ac9f757f3f1a4444b3e7ad7da28c3c27318",
-    "release-package/build/refs": "sha256:7984b6b057b3c2c9766ea6766d3e20c297481bfa7639737b28e0f9c533b6985d",
+    "release-package/build/refs": "sha256:3bdd1c6848f25c1f4e7f37da52de385c5178376b7b5c393f66e95fb3fc752ecc",
     "release-package/build/seal": "sha256:a85539b5646f749bf93e5b5626aae5181eb0e4eb71a5ecdb947d2858d52552a8",
     "release-package/build/toolkit": "sha256:d6136325baee4819d3a9aafbb5443aee5e99fb35a2e5ea683212141bfa63fe71",
     "release-package/build/validate-composed-package": "sha256:c3300c59f222ca456ad803f2dedbe8ec12bafab4e611d60cf2cf28c4f4476459",
-    "release-package/publish/publish": "sha256:9d312c3734fe0a587320b1e7838b9092a6a38432ba608130925a0cfff897cc43",
+    "release-package/build/verify-checked-out-release-tag": "sha256:822255f15caca8622afba4e534288fd5f86603562a5896162e2eb3f5b2097a9c",
+    "release-package/publish/prepare-trusted-publication-checks": "sha256:634717b45d5993b146fc3331cea3bf2472c6f0c9fb9046d2f5562ab5c8c027bd",
+    "release-package/publish/publish": "sha256:70d723203abc4636ac36f167cf6230654785ede1ec846c5993a268193c2ff1ad",
     "release-package/publish/verify": "sha256:324c33aed75e465d147b2b240a6ffd98419a7c2f9f0c6f75bebf52daa867985c",
-    "release-package/release-checks/require-successful-release-event-workflows": "sha256:2e71c61c3297b051a6e4de91a58cc0b0ba41fe66c2be05e21574e8de1b068175",
+    "release-package/release-checks/require-successful-release-event-workflows": "sha256:2799f64fe5b4437f7231e8fa20be8a7af59d851a92b139ac2bc3097b293b3be3",
 }
 
 
@@ -480,19 +482,6 @@ def release_package_contract(node_version: str) -> dict:
                     "toolkit_sha256": "${{ steps.seal.outputs.toolkit_sha256 }}",
                 },
                 "steps": [
-                    checkout(
-                        **{
-                            "ref": "${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}"
-                        }
-                    ),
-                    setup_python("3.11", "tools/quality/requirements.lock"),
-                    setup_node(node_version),
-                    {
-                        "shell": "bash",
-                        "run": SEALED_SCRIPTS[
-                            "release-package/build/install-locked-quality-dependencies"
-                        ],
-                    },
                     {
                         "id": "refs",
                         "shell": "bash",
@@ -501,8 +490,31 @@ def release_package_contract(node_version: str) -> dict:
                             "RELEASE_TAG": "${{ github.event.release.tag_name }}",
                             "INPUT_TAG": "${{ inputs.tag }}",
                             "INPUT_AGENT_RULES_REF": "${{ inputs.agent_rules_ref }}",
+                            "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
+                            "WORKFLOW_SHA": "${{ github.workflow_sha }}",
+                            "GH_TOKEN": "${{ github.token }}",
+                            "GH_REPO": "${{ github.repository }}",
                         },
                         "run": SEALED_SCRIPTS["release-package/build/refs"],
+                    },
+                    checkout(ref="${{ steps.refs.outputs.starter_sha }}"),
+                    {
+                        "shell": "bash",
+                        "env": {
+                            "RELEASE_TAG": "${{ steps.refs.outputs.starter_ref }}",
+                            "RELEASE_SHA": "${{ steps.refs.outputs.starter_sha }}",
+                        },
+                        "run": SEALED_SCRIPTS[
+                            "release-package/build/verify-checked-out-release-tag"
+                        ],
+                    },
+                    setup_python("3.11", "tools/quality/requirements.lock"),
+                    setup_node(node_version),
+                    {
+                        "shell": "bash",
+                        "run": SEALED_SCRIPTS[
+                            "release-package/build/install-locked-quality-dependencies"
+                        ],
                     },
                     {
                         "id": "package",
@@ -617,6 +629,12 @@ def release_package_contract(node_version: str) -> dict:
                             "EXPECTED_SUMS_PATH": "${{ runner.temp }}/release-package-publish-expected-sha256s",
                         },
                         "run": SEALED_SCRIPTS["release-package/publish/verify"],
+                    },
+                    {
+                        "shell": "bash",
+                        "run": SEALED_SCRIPTS[
+                            "release-package/publish/prepare-trusted-publication-checks"
+                        ],
                     },
                     {
                         "id": "publish",

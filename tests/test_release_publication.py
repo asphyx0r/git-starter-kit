@@ -223,15 +223,36 @@ class ReleasePublicationTests(unittest.TestCase):
             **changes,
         )
 
+    def publication_script(self):
+        fragments = []
+        for name in ("Prepare trusted publication checks", "Publish release assets"):
+            actual = step_script("release-package", "publish", name)
+            match = re.search(r"<<'PY'\n(.*?)\nPY(?:\n|$)", actual, re.DOTALL)
+            self.assertIsNotNone(match, f"Missing inline Python in {name}")
+            fragments.append(match[1] + "\n")
+        return "".join(fragments)
+
+    def test_only_workflow_code_reaches_isolated_publication_python(self):
+        prepare = step_script(
+            "release-package", "publish", "Prepare trusted publication checks"
+        )
+        publish = step_script("release-package", "publish", "Publish release assets")
+        stub = 'python() { [[ "$*" == "-I -" ]] || return 92; cat; }\n'
+        result = subprocess.run(
+            [BASH, "--noprofile", "--norc", "-c", stub + prepare + "\n" + publish],
+            env=dict(isolated_environment(self.root), RUNNER_TEMP=self.root.as_posix()),
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, self.publication_script())
+
     def invoke(self):
         self.state_path.write_text(json.dumps(self.state), encoding="utf-8")
         script = self.root / "publish.py"
-        actual = step_script("release-package", "publish", "Publish release assets")
-        match = re.search(r"python - <<'PY'\n(.*?)\nPY(?:\n|$)", actual, re.DOTALL)
-        self.assertIsNotNone(
-            match, "Publication must execute the actual confined inline Python"
-        )
-        script.write_text(match[1], encoding="utf-8")
+        script.write_text(self.publication_script(), encoding="utf-8")
         runner = self.root / "runner.py"
         runner.write_text(API_RUNNER, encoding="utf-8")
         environment = dict(
@@ -398,6 +419,114 @@ class ReleasePublicationTests(unittest.TestCase):
                 self.assertNotEqual(self.invoke().returncode, 0)
                 self.assertEqual(self.mutations(), [])
 
+    def test_release_inputs_require_trusted_context_before_checkout(self):
+        resolve = step_script("release-package", "build", "Resolve release inputs")
+        stubs = r"""
+git() { return 94; }
+timeout() {
+  echo "$4" >> calls
+  case "$4" in
+    repos/fixture/repo/git/ref/tags/v1.2.3)
+      printf '%s\t%s\t%s\n' "$REF_NAME" "$REF_TYPE" "$REF_SHA" ;;
+    repos/fixture/repo/git/tags/"$REF_SHA")
+      printf '%s\t%s\tcommit\t%s\n' "$REF_SHA" "$OBJECT_TAG" "$COMMIT" ;;
+    *) return 92 ;;
+  esac
+}
+"""
+        output = self.root / "output"
+        calls = self.root / "calls"
+        commit = "a" * 40
+        environment = dict(
+            isolated_environment(self.root),
+            EVENT_NAME="workflow_dispatch",
+            DEFAULT_BRANCH="main",
+            GITHUB_REF="refs/heads/main",
+            GITHUB_SHA="d" * 40,
+            WORKFLOW_SHA="d" * 40,
+            GH_REPO="fixture/repo",
+            GITHUB_OUTPUT=output.as_posix(),
+            INPUT_TAG="v1.2.3",
+            INPUT_AGENT_RULES_REF="latest",
+            RELEASE_TAG="v1.2.3",
+            REF_NAME="refs/tags/v1.2.3",
+            REF_TYPE="commit",
+            REF_SHA=commit,
+            OBJECT_TAG="v1.2.3",
+            COMMIT=commit,
+        )
+        release = {
+            "EVENT_NAME": "release",
+            "GITHUB_REF": "refs/tags/v1.2.3",
+            "GITHUB_SHA": commit,
+        }
+        annotated = {"REF_TYPE": "tag", "REF_SHA": "b" * 40}
+        for changes, success, requests in (
+            ({"INPUT_TAG": "v1.02.3"}, False, 0),
+            ({"INPUT_AGENT_RULES_REF": "refs/heads/main"}, False, 0),
+            ({"GITHUB_REF": "refs/heads/feature"}, False, 0),
+            ({"GITHUB_REF": "refs/tags/main"}, False, 0),
+            ({"WORKFLOW_SHA": "e" * 40}, False, 0),
+            ({"REF_NAME": "refs/heads/v1.2.3"}, False, 1),
+            ({"REF_SHA": "invalid"}, False, 1),
+            ({**annotated, "OBJECT_TAG": "v1.2.4"}, False, 2),
+            ({**release, "GITHUB_REF": "refs/tags/v1.2.4"}, False, 0),
+            ({}, True, 1),
+            (annotated, True, 2),
+            (release, True, 0),
+        ):
+            with self.subTest(changes=changes):
+                output.write_text("", encoding="utf-8")
+                calls.write_text("", encoding="utf-8")
+                result = subprocess.run(
+                    [BASH, "--noprofile", "--norc", "-c", stubs + resolve],
+                    env={**environment, **changes},
+                    cwd=self.root,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(result.returncode, 0 if success else 1, result.stderr)
+                self.assertEqual(len(calls.read_text().splitlines()), requests)
+                expected = f"starter_ref=v1.2.3\nstarter_sha={commit}\nagent_rules_ref=latest\n"
+                self.assertEqual(output.read_text(), expected if success else "")
+
+    def test_release_checkout_must_match_the_resolved_commit_and_tag(self):
+        verify = step_script(
+            "release-package", "build", "Verify checked out release tag"
+        )
+        stubs = r"""
+git() {
+  case "$*" in
+    "rev-parse --verify HEAD") echo "$HEAD_SHA" ;;
+    "rev-parse --verify refs/tags/v1.2.3^{commit}") echo "$TAG_SHA" ;;
+    *) return 92 ;;
+  esac
+}
+"""
+        expected = "a" * 40
+        for head, tag in ((expected, expected), ("b" * 40, expected), (expected, "")):
+            with self.subTest(head=head, tag=tag):
+                result = subprocess.run(
+                    [BASH, "--noprofile", "--norc", "-c", stubs + verify],
+                    env=dict(
+                        isolated_environment(self.root),
+                        RELEASE_TAG="v1.2.3",
+                        RELEASE_SHA=expected,
+                        HEAD_SHA=head,
+                        TAG_SHA=tag,
+                    ),
+                    cwd=self.root,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(
+                    result.returncode,
+                    0 if head == tag == expected else 1,
+                    result.stderr,
+                )
+
     def test_release_checks_pin_identity_for_publication(self):
         check = step_script(
             "release-package",
@@ -408,21 +537,28 @@ class ReleasePublicationTests(unittest.TestCase):
 timeout() {
   case "$4" in
     repos/fixture/repo/releases/tags/v1.2.3) printf '42\t2026-10-16T00:00:00Z\n' ;;
-    repos/fixture/repo/actions/workflows/*.yml) echo 123 ;;
+    repos/fixture/repo/actions/workflows/repository-audit.yml) echo 123 ;;
+    repos/fixture/repo/actions/workflows/agent-rules-update.yml) echo 456 ;;
     *) return 92 ;;
   esac
 }
 python() {
-  [[ "$*" == *"--sha $RELEASE_SHA --ref $RELEASE_TAG --created-after 2026-10-16T00:00:00Z"* ]]
+  echo verifier
+  [[ "$*" == *"--workflow-id 123 --workflow-id 456 --event release"* ]] || return 93
+  [[ "$*" == *"--sha $RELEASE_SHA --ref $RELEASE_TAG --created-after 2026-10-16T00:00:00Z"* ]] || return 94
+  return "$VERIFY_STATUS"
 }
 """
-        for event, event_id, sha, success in (
-            ("release", "42", "a" * 40, True),
-            ("release", "43", "a" * 40, False),
-            ("release", "42", "c" * 40, False),
-            ("workflow_dispatch", "", "c" * 40, True),
+        for event, event_id, sha, verifier_status in (
+            ("release", "42", "a" * 40, 0),
+            ("release", "42", "a" * 40, 57),
+            ("release", "43", "a" * 40, None),
+            ("release", "42", "c" * 40, None),
+            ("workflow_dispatch", "", "c" * 40, 0),
         ):
-            with self.subTest(event=event, event_id=event_id, sha=sha):
+            with self.subTest(
+                event=event, event_id=event_id, sha=sha, status=verifier_status
+            ):
                 output = self.root / "output"
                 output.write_text("", encoding="utf-8")
                 result = subprocess.run(
@@ -436,15 +572,21 @@ python() {
                         RELEASE_TAG="v1.2.3",
                         RELEASE_SHA="a" * 40,
                         GH_REPO="fixture/repo",
+                        VERIFY_STATUS=str(verifier_status),
                     ),
                     cwd=self.root,
                     capture_output=True,
                     text=True,
                     timeout=15,
                 )
-                self.assertEqual(result.returncode == 0, success, result.stderr)
+                called = verifier_status is not None
                 self.assertEqual(
-                    output.read_text(), "release_id=42\n" if success else ""
+                    result.returncode, verifier_status if called else 1, result.stderr
+                )
+                self.assertEqual(result.stdout, "verifier\n" if called else "")
+                self.assertEqual(
+                    output.read_text(),
+                    "release_id=42\n" if verifier_status == 0 else "",
                 )
 
     def test_recreated_release_is_rejected_before_publication(self):

@@ -1286,7 +1286,7 @@ permissions remain unchanged.
   without mutation.
 - Selects runs by workflow ID, `push` or `release` event, exact SHA, expected ref, and
   inclusive creation timestamp.
-- Requires exactly one completed successful run for every repeated `--ref`.
+- Requires one completed successful run for every workflow and ref pair.
 - Rejects missing, ambiguous, failed, cancelled, skipped, or neutral runs.
 - Ignores manual, scheduled, stale, unrelated-workflow, and unrelated-ref runs.
 
@@ -1295,7 +1295,8 @@ permissions remain unchanged.
 ```text
 usage: verify-repository-audit-runs.py [-h] [--version] [--dry-run] [-v]
                                        --repository OWNER/REPO
-                                       --workflow-id ID --sha SHA --ref REF
+                                       --workflow-id ID [--workflow-id ID ...]
+                                       --sha SHA --ref REF
                                        [--event {push,release}]
                                        --created-after UTC
                                        [--timeout-seconds SECONDS]
@@ -1312,14 +1313,15 @@ immediately before the corresponding push, and supplies every expected branch
 or tag with a separate `--ref` argument. Every `gh api` subprocess receives at
 most 30 seconds and never more than the remaining global timeout.
 
-The release-package workflow also calls this verifier with `--event release`
-for each required workflow, using the original release publication timestamp.
-The default remains `push` for existing preflight and final-push callers.
+The release-package workflow calls this verifier once with `--event release`
+and one `--workflow-id` per required workflow. All IDs share the original
+release publication timestamp, the exact SHA and the same deadline. The default
+event remains `push` for preflight and final-push callers.
 
-Use one verifier instance for each exact repository/workflow/event/SHA/ref set
-and creation-time bound. Keep its process handle and default 5-second polling;
-parallel outer `gh run list` or `gh run view` loops add no gate evidence. Read
-additional logs when diagnosing a failure.
+Each poll reads one paginated result set for the repository, event and SHA.
+All required workflows must succeed for every requested ref in that set.
+Keep the verifier's process handle and default 5-second polling interval.
+Use additional logs only when diagnosing a failure.
 
 ### Usage/Examples
 
@@ -1355,7 +1357,8 @@ python tools/verify-repository-audit-runs.py \
   GitHub.
 - `-v`, `--verbose`: prints timestamped polling details.
 - `--repository OWNER/REPO`: selects the GitHub repository.
-- `--workflow-id ID`: selects the resolved numeric workflow ID.
+- `--workflow-id ID` selects a positive numeric workflow ID. Repeat this option
+  for each distinct required workflow.
 - `--event {push,release}`: selects the required event, default `push`.
 - `--sha SHA`: selects the exact 40-character target commit SHA.
 - `--ref REF`: declares one expected branch or tag; repeat as needed.

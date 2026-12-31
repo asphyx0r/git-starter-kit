@@ -62,10 +62,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--workflow-id",
+        action="append",
+        dest="workflow_ids",
         required=True,
         type=int,
         metavar="ID",
-        help="resolved numeric workflow identifier",
+        help="resolved numeric workflow identifier, repeat for each required workflow",
     )
     parser.add_argument(
         "--event",
@@ -134,8 +136,10 @@ def _validate_ref(ref_name: str) -> None:
 def _validate_args(args: argparse.Namespace) -> datetime:
     if not REPOSITORY_PATTERN.fullmatch(args.repository):
         raise VerificationError("--repository must use the OWNER/REPO format.")
-    if args.workflow_id <= 0:
+    if any(identifier <= 0 for identifier in args.workflow_ids):
         raise VerificationError("--workflow-id must be positive.")
+    if len(args.workflow_ids) != len(set(args.workflow_ids)):
+        raise VerificationError("Each --workflow-id value must be unique.")
     if not SHA_PATTERN.fullmatch(args.sha):
         raise VerificationError("--sha must contain exactly 40 hexadecimal characters.")
     if args.timeout_seconds < 0:
@@ -234,26 +238,28 @@ def _parse_run_time(run: dict[str, Any]) -> datetime:
 
 def _select_applicable_runs(
     workflow_runs: Sequence[dict[str, Any]],
-    workflow_id: int,
+    workflow_ids: Sequence[int],
     sha: str,
     expected_refs: Sequence[str],
     created_after: datetime,
     event: str = "push",
-) -> dict[str, list[dict[str, Any]]]:
-    selected: dict[str, list[dict[str, Any]]] = {
-        ref_name: [] for ref_name in expected_refs
+) -> dict[int, dict[str, list[dict[str, Any]]]]:
+    selected: dict[int, dict[str, list[dict[str, Any]]]] = {
+        identifier: {ref_name: [] for ref_name in expected_refs}
+        for identifier in workflow_ids
     }
     for run in workflow_runs:
-        ref_name = run.get("head_branch")
-        if ref_name not in selected:
+        workflow_id = run.get("workflow_id")
+        if type(workflow_id) is not int or workflow_id not in selected:
             continue
-        if run.get("workflow_id") != workflow_id:
+        ref_name = run.get("head_branch")
+        if not isinstance(ref_name, str) or ref_name not in selected[workflow_id]:
             continue
         if run.get("event") != event or run.get("head_sha") != sha:
             continue
         if _parse_run_time(run) < created_after:
             continue
-        selected[ref_name].append(run)
+        selected[workflow_id][ref_name].append(run)
     return selected
 
 
@@ -290,9 +296,19 @@ def _evaluate_runs(
     return not pending, pending
 
 
+def _workflow_label(
+    workflow_ids: Sequence[int], event: str, identifier: int | None = None
+) -> str:
+    if event == "push" and len(workflow_ids) == 1:
+        return "Repository audit"
+    if identifier is None and len(workflow_ids) > 1:
+        return "required workflow"
+    return f"Workflow {identifier if identifier is not None else workflow_ids[0]}"
+
+
 def _wait_for_runs(
     repository: str,
-    workflow_id: int,
+    workflow_ids: Sequence[int],
     sha: str,
     expected_refs: Sequence[str],
     created_after: datetime,
@@ -301,8 +317,9 @@ def _wait_for_runs(
     verbose: bool,
     query_runs: Callable[[str, str], list[dict[str, Any]]] | None = None,
     event: str = "push",
-) -> dict[str, dict[str, Any]]:
-    label = "Repository audit" if event == "push" else f"Workflow {workflow_id}"
+) -> dict[int, dict[str, dict[str, Any]]]:
+    label = _workflow_label(workflow_ids, event)
+    pending = list(expected_refs)
     deadline = time.monotonic() + timeout_seconds
     while True:
         if timeout_seconds == 0:
@@ -311,7 +328,7 @@ def _wait_for_runs(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise VerificationError(
-                    f"Timed out waiting for {label} runs: {', '.join(expected_refs)}"
+                    f"Timed out waiting for {label} runs: {', '.join(pending)}"
                 )
             query_timeout = min(MAX_QUERY_TIMEOUT_SECONDS, remaining)
 
@@ -321,15 +338,26 @@ def _wait_for_runs(
             workflow_runs = query_runs(repository, sha)
         selected = _select_applicable_runs(
             workflow_runs,
-            workflow_id,
+            workflow_ids,
             sha,
             expected_refs,
             created_after,
             event,
         )
-        complete, pending = _evaluate_runs(selected, label)
-        if complete:
-            return {ref_name: runs[0] for ref_name, runs in selected.items()}
+        # Recheck prior successes in the same snapshot as the remaining runs.
+        pending = []
+        verified = {}
+        for identifier, by_ref in selected.items():
+            workflow_label = _workflow_label(workflow_ids, event, identifier)
+            complete, waiting = _evaluate_runs(by_ref, workflow_label)
+            if complete:
+                verified[identifier] = {ref: runs[0] for ref, runs in by_ref.items()}
+            elif len(workflow_ids) == 1:
+                pending.extend(waiting)
+            else:
+                pending.append(f"{workflow_label} ({', '.join(waiting)})")
+        if not pending:
+            return verified
 
         if time.monotonic() >= deadline:
             missing = ", ".join(pending)
@@ -344,15 +372,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = parser.parse_args(argv)
         created_after = _validate_args(args)
-        label = (
-            "Repository audit"
-            if args.event == "push"
-            else f"Workflow {args.workflow_id}"
-        )
+        label = _workflow_label(args.workflow_ids, args.event)
         if args.dry_run:
             print(
                 f"Would verify {label} {args.event} runs: "
-                f"repository={args.repository} workflow_id={args.workflow_id} "
+                f"repository={args.repository} workflow_id={','.join(map(str, args.workflow_ids))} "
                 f"sha={args.sha} refs={','.join(args.refs)} "
                 f"created_after={args.created_after}"
             )
@@ -360,7 +384,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         verified = _wait_for_runs(
             repository=args.repository,
-            workflow_id=args.workflow_id,
+            workflow_ids=args.workflow_ids,
             sha=args.sha.lower(),
             expected_refs=args.refs,
             created_after=created_after,
@@ -373,8 +397,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Error: {error}", file=sys.stderr)
         return 1
 
-    for ref_name in args.refs:
-        print(f"{label} succeeded for {ref_name}: {_run_summary(verified[ref_name])}")
+    for identifier, by_ref in verified.items():
+        workflow_label = _workflow_label(args.workflow_ids, args.event, identifier)
+        for ref_name, run in by_ref.items():
+            print(f"{workflow_label} succeeded for {ref_name}: {_run_summary(run)}")
     return 0
 
 

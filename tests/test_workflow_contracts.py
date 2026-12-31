@@ -986,14 +986,14 @@ class WorkflowContractTests(unittest.TestCase):
         for prefix, suffix in ((" ", " "), ("\t", ""), ("", "\n")):
             with self.subTest(prefix=prefix, suffix=suffix):
                 workflow = self.read_workflow("release-package")
-                publish = workflow["jobs"]["publish"]["steps"][2]
+                publish = workflow["jobs"]["publish"]["steps"][-1]
                 publish["env"]["GH_REPO"] = prefix + publish["env"]["GH_REPO"] + suffix
                 with self.assertRaises(self.validator.ContractError):
                     self.validate("release-package", workflow)
 
     def test_expression_internal_whitespace_remains_accepted(self):
         workflow = self.read_workflow("release-package")
-        publish = workflow["jobs"]["publish"]["steps"][2]
+        publish = workflow["jobs"]["publish"]["steps"][-1]
         publish["env"]["GH_REPO"] = "${{    github.repository\n }}"
         self.validate("release-package", workflow)
 
@@ -1347,6 +1347,41 @@ class WorkflowContractTests(unittest.TestCase):
                     with self.assertRaises(self.validator.ContractError):
                         self.validate(name, workflow)
 
+    def test_release_package_verifies_the_selected_commit_before_installing_tools(self):
+        name = "release-package"
+        workflow = self.read_workflow(name)
+        steps = workflow["jobs"]["build"]["steps"]
+        refs, checkout, verify, setup = steps[:4]
+        self.assertEqual(refs.get("id"), "refs")
+        self.assertEqual(
+            checkout["with"]["ref"], "${{ steps.refs.outputs.starter_sha }}"
+        )
+        self.assertEqual(verify["env"]["RELEASE_SHA"], checkout["with"]["ref"])
+        self.assertIn("git rev-parse", verify["run"])
+        self.assertEqual(setup["uses"], self.validator.ACTION_REFS["setup-python"])
+        self.validate(name, workflow)
+        steps[2], steps[3] = setup, verify
+        with self.assertRaises(self.validator.ContractError):
+            self.validate(name, workflow)
+        steps[2], steps[3] = verify, setup
+        checkout["with"]["ref"] = "${{ inputs.tag }}"
+        with self.assertRaises(self.validator.ContractError):
+            self.validate(name, workflow)
+
+    def test_trusted_publication_checks_preserve_both_python_fragments(self):
+        name = "release-package"
+        workflow = self.read_workflow(name)
+        prepare, publish = workflow["jobs"]["publish"]["steps"][-2:]
+        self.assertNotIn("env", prepare)
+        self.assertEqual(publish["id"], "publish")
+        for step in (prepare, publish):
+            normalized = self.validator.normalize_script(step["run"], "bash")
+            self.assertEqual(normalized.count("PYTHON_AST_"), 1)
+        self.validate(name, workflow)
+        publish["run"] = publish["run"].replace("python -I -", "python -")
+        with self.assertRaises(self.validator.ContractError):
+            self.validate(name, workflow)
+
     def test_publication_guards_cannot_be_removed_or_inverted(self):
         mutations = (
             ('current.get("id") != release_id', "False"),
@@ -1370,7 +1405,11 @@ class WorkflowContractTests(unittest.TestCase):
         for old, new in mutations:
             with self.subTest(guard=old):
                 workflow = self.read_workflow("release-package")
-                publish = workflow["jobs"]["publish"]["steps"][-1]
+                publish = next(
+                    step
+                    for step in workflow["jobs"]["publish"]["steps"][-2:]
+                    if old in step.get("run", "")
+                )
                 self.assertIn(old, publish["run"])
                 publish["run"] = publish["run"].replace(old, new)
                 with self.assertRaises(self.validator.ContractError):
@@ -1431,6 +1470,12 @@ class WorkflowContractTests(unittest.TestCase):
                 "release-package.yml",
             ),
             ("release-package", "release-checks", '--sha "$RELEASE_SHA"', "--sha HEAD"),
+            (
+                "release-package",
+                "release-checks",
+                '--workflow-id "${workflow_ids[1]}"',
+                '--workflow-id "${workflow_ids[0]}"',
+            ),
             ("release-package", "release-checks", "SECONDS + 1800", "SECONDS + 3600"),
             ("release-package", "release-checks", "timeout 30s gh", "gh"),
             ("agent-rules-update", "prepare", "env -i", "env"),
