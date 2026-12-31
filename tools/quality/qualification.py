@@ -339,7 +339,7 @@ def validate_pair(
         coverage=artifacts.coverage.__version__,
         policy=digest(root / "tools/quality/pyproject.toml"),
     )
-    for platform, suites in (("linux", 6), ("windows", 2)):
+    for platform in ("linux", "windows"):
         folder = directory / platform
         before = load(folder / "environment-before.json")
         after = load(folder / "environment-after.json")
@@ -385,10 +385,10 @@ def validate_pair(
         ):
             raise ValueError("Python tests were not successful")
         shell = load(folder / "shell.json")
-        expected_suites = artifacts.shell_suites(platform)
+        expected_suites = artifacts.shell_suites(platform, root)
         if (
             shell.get("platform") != platform
-            or len(shell["suites"]) != suites
+            or not expected_suites
             or [s["command"] for s in shell["suites"]] != expected_suites
             or any(
                 s["returncode"] != 0

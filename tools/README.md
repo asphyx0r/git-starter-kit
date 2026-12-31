@@ -1852,18 +1852,22 @@ success, failure and timeout decisions.
 `LOCAL_REF LOCAL_OBJECT_ID REMOTE_REF REMOTE_OBJECT_ID` quadruplets from
 standard input, runs affected test families from the exact pushed objects with
 a 900-second timeout per selected family, and validates new SemVer release tags.
-Both hooks use one affected-path mapping. A standalone Python tool selects its
-test module; isolated test changes select that test. The public initializer
+The push uses the test mapping for each affected path. A standalone Python
+tool selects its test module. Isolated test changes select that test. The public initializer
 wrappers select `test_git_init.py`; their Python helper also selects
 `test_initialize_repository.py`. Each selected module runs once. Upgrade changes
-select the upgrade suite, and workflow changes select Actionlint and semantic
+select the upgrade suite. Workflow changes select Actionlint and semantic
 workflow contracts.
+Changes to the audit and package publication workflows also select their
+specialized qualification and publication tests, respectively.
 Each hook wrapper selects the common hook suite and its own focused suite.
 Shared runtime, configuration and unknown paths select the complete Python suite
 and all six shell suites: common hooks, commit messages, pre-commit, pre-push,
 repository audit and agent rules transfer.
-Selections are combined for repeated pushed objects and executed once per suite;
-missing suites or an empty mandatory selection fail. The exhaustive shell behavior
+Selections are combined for repeated pushed objects and executed once per suite.
+The hook can skip a documentation-only checkout when the pushed object proves
+that no source or application checks apply. Missing suites or an empty
+mandatory selection fail. The exhaustive shell behavior
 and audit suites remain mandatory in Linux CI.
 
 Workflow contracts retain explicit events, check names, dependencies, permissions,

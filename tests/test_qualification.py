@@ -422,6 +422,21 @@ class QualificationPacketTests(unittest.TestCase):
         self.fresh = self.root / "fresh"
         self.fresh.mkdir()
         self.packet = self.root / "packet"
+        suites = [
+            "test_repository_audit.sh",
+            "test_agent_rules_transfer.sh",
+            "test_quality_hooks.sh",
+            "test_quality_pre_commit.sh",
+            "test_commit_message_validation.sh",
+            "test_quality_pre_push.sh",
+            "test_additional.sh",
+        ]
+        (self.root / "tests").mkdir()
+        for suite in suites:
+            (self.root / "tests" / suite).touch()
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True, timeout=15)
+        subprocess.run(["git", "add", "tests"], cwd=self.root, check=True, timeout=15)
+        (self.root / "tests/test_untracked.sh").touch()
         self.context = {
             "repository": "asphyx0r/git-starter-kit",
             "sha": SHA,
@@ -528,7 +543,18 @@ class QualificationPacketTests(unittest.TestCase):
                     "platform": platform,
                     "suites": [
                         {"command": command, "returncode": 0, "seconds": 1.0}
-                        for command in artifacts.shell_suites(platform)
+                        for command in (
+                            [["bash", f"tests/{suite}"] for suite in suites]
+                            if platform == "linux"
+                            else [
+                                [
+                                    "bash",
+                                    "tests/test_quality_pre_commit.sh",
+                                    "--windows",
+                                ],
+                                ["bash", "tests/test_quality_pre_push.sh", "--windows"],
+                            ]
+                        )
                     ],
                 },
             )
@@ -838,6 +864,10 @@ class QualificationPacketTests(unittest.TestCase):
                 self.archive(rehash=True)
                 self.assertEqual(self.verify()["decision"], "full")
                 path.write_bytes(content)
+
+    def test_rejects_missing_mandatory_shell_suite_in_checkout(self):
+        (self.root / "tests/test_quality_hooks.sh").unlink()
+        self.assertEqual(self.verify()["decision"], "full")
 
     def test_rejects_timeout_even_when_shell_exit_code_is_zero(self):
         path = self.packet / "linux/shell.json"

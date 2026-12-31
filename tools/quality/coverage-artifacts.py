@@ -204,23 +204,35 @@ def run_tests(output: Path, *, suite: unittest.TestSuite | None = None) -> int:
     return 0 if result.wasSuccessful() else 1
 
 
-def shell_suites(platform: str) -> list[list[str]]:
+def shell_suites(platform: str, root: Path = Path(".")) -> list[list[str]]:
+    """Use the hook's tracked suite inventory for the checkout being qualified."""
     if platform == "windows":
         return [
             ["bash", f"tests/test_quality_{family}.sh", "--windows"]
             for family in ("pre_commit", "pre_push")
         ]
-    return [
-        ["bash", f"tests/{name}.sh"]
-        for name in (
-            "test_repository_audit",
-            "test_agent_rules_transfer",
-            "test_quality_hooks",
-            "test_quality_pre_commit",
-            "test_commit_message_validation",
-            "test_quality_pre_push",
+    profiles = Path(__file__).resolve().parents[1] / "repository-audit/profiles.sh"
+    try:
+        inventory = shell_runner().run(
+            [
+                bash_executable(),
+                "--noprofile",
+                "--norc",
+                "-c",
+                'source "$1" && list_shell_suites "$2"',
+                "shell-inventory",
+                profiles.as_posix(),
+                root.resolve().as_posix(),
+            ],
+            timeout=30,
+            text=True,
         )
-    ]
+    except subprocess.TimeoutExpired as error:
+        raise ValueError("shell suite discovery timed out") from error
+    names = inventory.stdout.split()
+    if inventory.returncode or not names:
+        raise ValueError(f"cannot list shell suites: {inventory.stderr.strip()}")
+    return [["bash", f"tests/{name}"] for name in names]
 
 
 def bash_executable() -> str:

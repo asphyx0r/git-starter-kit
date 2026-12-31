@@ -436,14 +436,13 @@ the builder replaces or excludes.
 - Notes: Delegates its input and arguments to the shared `hook-pre-push`
   profile. The profile checks out each affected pushed object in a validated
   disposable local clone, assigns that clone the pushed remote URL, runs the
-  selected Python test modules or the focused hook and commit-message shell suites,
-  and validates each pushed `refs/tags/v*` tree with the tracked release
-  artifact tool. The exhaustive repository-audit shell suite remains a CI
-  responsibility. Shared and unknown paths select all Python tests and the
-  existing focused shell suites; selected test families have a 900-second limit.
-  Workflow changes also run
-  Actionlint and semantic contracts. Historical and non-release refs are not
-  reclassified.
+  selected Python and shell suites, and validates each pushed `refs/tags/v*`
+  tree with the tracked release artifact tool. A documentation-only source
+  change can skip the clone when no checks apply to that revision. Shared and
+  unknown paths select all Python tests and the full shell suite inventory.
+  Selected test families have a 900-second limit. Workflow changes also run
+  Actionlint and semantic contracts. Historical and non-release
+  refs retain their classification.
 
 ### `.gitignore`
 
@@ -1435,7 +1434,8 @@ the builder replaces or excludes.
   and separates prompts and traces from command results. Commitlint and
   the repository hooks validate the first commit message from a temporary
   UTF-8 file. The initializer verifies the recorded message, tags the commit
-  and pushes only when `--remote` is supplied.
+  and pushes only when `--remote` is supplied. This requires a new `origin`
+  and an atomic push of `main` and the selected tag only.
 
 ### `tools/git-init.sh`
 
@@ -1453,7 +1453,8 @@ the builder replaces or excludes.
   sensitive paths and runtime storage. Verbose traces go to standard error.
   Commitlint and the repository hooks validate the first commit message from
   a temporary file. The initializer verifies the recorded message, tags the
-  commit and pushes only when `--remote` is supplied.
+  commit and pushes only when `--remote` is supplied. This requires a new
+  `origin` and an atomic push of `main` and the selected tag only.
 
 ### `tests/`
 

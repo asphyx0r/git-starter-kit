@@ -176,10 +176,10 @@ fi
 if [[ "${1:-}" == --selection ]]; then
   assert_selection() {
     local run_python=false run_shell=false run_workflows=false
-    local full_snapshot=false python_modules='' shell_modules=''
+    local python_modules='' shell_modules=''
     classify_hook_path "$1"
     [[ "${python_modules}" == "$2" ]] || fail "wrong modules for $1: ${python_modules}"
-    [[ "${full_snapshot}" == "$3" ]] || fail "wrong export policy for $1"
+    [[ "${run_python}" == "$3" ]] || fail "wrong Python test selection for $1"
     [[ "${run_workflows}" == "$4" ]] || fail "wrong workflow policy for $1"
     if (($# == 5)); then
       [[ "${shell_modules}" == "$5" ]] || fail "wrong shell modules for $1: ${shell_modules}"
@@ -189,7 +189,11 @@ if [[ "${1:-}" == --selection ]]; then
   assert_selection tools/starter_kit_upgrade/planning.py test_starter_kit_upgrade.py true false
   assert_selection tools/git_objects.py '*' true false
   assert_selection tools/process_runner.py '*' true false
-  assert_selection .github/workflows/repository-audit.yml test_workflow_contracts.py true true
+  assert_selection .github/workflows/repository-audit.yml \
+    'test_qualification_workflow.py test_workflow_contracts.py' true true
+  assert_selection .github/workflows/release-package.yml \
+    'test_release_publication.py test_workflow_contracts.py' true true
+  assert_selection .github/workflows/release-artifacts.yml test_workflow_contracts.py true true
   assert_selection tools/historical-release-repair.py test_historical_release_repair.py true false
   assert_selection .github/workflows/historical-release-repair.yml \
     'test_historical_release_publication.py test_workflow_contracts.py' true true
@@ -211,13 +215,40 @@ if [[ "${1:-}" == --selection ]]; then
   assert_selection tools/repository-audit/hooks.sh '*' true false '*'
   assert_selection 'tests/test_with spaces.py' '*' true false '*'
   (
-    run_python=false run_shell=false run_workflows=false full_snapshot=false
+    run_python=false run_shell=false run_workflows=false
     python_modules='' shell_modules=''
     classify_hook_path tests/test_git_init.py
     classify_hook_path tools/initialize-repository.py
     classify_hook_path tools/initialize-repository.py
     [[ "${python_modules}" == 'test_git_init.py test_initialize_repository.py' ]] ||
       fail 'initializer suites were not selected exactly once'
+  )
+  (
+    repository_root="${test_temp}/workflow selection"
+    initialize_fixture "${repository_root}"
+    cd "${repository_root}"
+    mkdir -p .github/workflows
+    printf 'audit\n' >.github/workflows/repository-audit.yml
+    printf 'release\n' >.github/workflows/release-package.yml
+    git add .github
+    git commit -q -m 'test: add workflows'
+    before="$(git rev-parse HEAD)"
+    git mv .github/workflows/repository-audit.yml .github/workflows/renamed.yml
+    git rm -q .github/workflows/release-package.yml
+    git commit -q -m 'test: rename and delete workflows'
+    after="$(git rev-parse HEAD)"
+    run_hook_affected_tests() {
+      [[ "$2" == true && "$3" == false && "$5" == true ]] || fail 'wrong workflow checks'
+      local -a selected_modules
+      read -r -a selected_modules <<<"$4"
+      printf '%s\n' "${selected_modules[@]}" | LC_ALL=C sort >>"${test_temp}/workflows.trace"
+    }
+    printf 'refs/heads/main %s refs/heads/main %s\n' "${after}" "${before}" |
+      run_hook_pre_push origin example
+    printf '%s\n' test_qualification_workflow.py test_release_publication.py test_workflow_contracts.py \
+      >"${test_temp}/workflows.expected"
+    cmp -s "${test_temp}/workflows.expected" "${test_temp}/workflows.trace" ||
+      fail 'workflow deletion and rename must select all affected suites exactly once'
   )
   selected_root="${test_temp}/selected tests"
   mkdir -p "${selected_root}/tests"
@@ -260,15 +291,19 @@ class Remaining(unittest.TestCase):
         with open(os.environ["QUALITY_REMAINING_TRACE"], "a", newline="\n") as trace:
             trace.write("python\n")
 PYTHON
-    cat >tests/test_quality_hooks.sh <<'SHELL_TEST'
+    for suite in test_repository_audit test_agent_rules_transfer test_quality_hooks \
+      test_quality_pre_commit test_commit_message_validation test_quality_pre_push; do
+      printf ':\n' >"tests/${suite}.sh"
+    done
+    cat >tests/test_original.sh <<'SHELL_TEST'
 printf '%s\n' "$0" >>"$QUALITY_REMAINING_TRACE"
 SHELL_TEST
-    cp tests/test_quality_hooks.sh tests/test_remaining.sh
+    cp tests/test_original.sh tests/test_remaining.sh
     git add tests
     git commit -q -m 'test: add original modules'
     before="$(git rev-parse HEAD)"
     git rm -q tests/test_git_init.py
-    git mv tests/test_quality_hooks.sh tests/test_renamed.sh
+    git mv tests/test_original.sh tests/test_renamed.sh
     git commit -q -m 'test: remove and rename modules'
     after="$(git rev-parse HEAD)"
     printf 'refs/heads/main %s refs/heads/main %s\n' "${after}" "${before}" |
@@ -458,6 +493,7 @@ fi
 
 affected_root="${test_temp}/affected-root"
 affected_bin="${test_temp}/affected-bin"
+initialize_fixture "${affected_root}"
 mkdir -p "${affected_root}/tests" "${affected_bin}"
 cat >"${affected_bin}/python" <<'PYTHON'
 #!/usr/bin/env bash
@@ -486,6 +522,7 @@ fi
 SHELL_TEST
   chmod +x "${affected_root}/tests/${shell_test}"
 done
+git -C "${affected_root}" add tests
 
 family_timeout_trace="${test_temp}/family-timeout.trace"
 export QUALITY_PY_TRACE="${test_temp}/family-python.trace"
@@ -512,12 +549,12 @@ if ! cmp -s \
   fail "affected Python and shell families did not receive separate 900-second timeouts"
 fi
 cat >"${test_temp}/family-shell.expected" <<'EOF'
-test_quality_hooks.sh
-test_commit_message_validation.sh
-test_quality_pre_commit.sh
-test_quality_pre_push.sh
 test_repository_audit.sh
 test_agent_rules_transfer.sh
+test_quality_hooks.sh
+test_quality_pre_commit.sh
+test_commit_message_validation.sh
+test_quality_pre_push.sh
 EOF
 if ! cmp -s "${test_temp}/family-shell.expected" "${QUALITY_SHELL_TRACE}"; then
   fail 'wildcard selection did not run all six shell suites exactly once'
@@ -600,16 +637,7 @@ for failed_shell_position in 1 2 3 4 5 6; do
   shell_call_trace="${test_temp}/shell-${failed_shell_position}.trace"
   : >"${shell_call_trace}"
   shell_failure_status=$((46 + failed_shell_position))
-  failed_shell_test="$(
-    sed -n "${failed_shell_position}p" <<'EOF'
-test_quality_hooks.sh
-test_commit_message_validation.sh
-test_quality_pre_commit.sh
-test_quality_pre_push.sh
-test_repository_audit.sh
-test_agent_rules_transfer.sh
-EOF
-  )"
+  failed_shell_test="$(sed -n "${failed_shell_position}p" "${test_temp}/family-shell.expected")"
   affected_shell_status=0
   (
     timeout() {
@@ -671,7 +699,7 @@ assert_hook_path_flags() {
   local expected_shell="$3"
   local run_python=false
   local run_shell=false
-  local run_workflows=false full_snapshot=false python_modules=''
+  local run_workflows=false python_modules=''
 
   classify_hook_path "${path}"
   if [[ "${run_python}" != "${expected_python}" ||

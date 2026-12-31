@@ -72,6 +72,14 @@ classify_hook_path() {
     module='test_historical_release_publication.py test_workflow_contracts.py'
     run_workflows=true
     ;;
+  .github/workflows/repository-audit.yml)
+    module='test_qualification_workflow.py test_workflow_contracts.py'
+    run_workflows=true
+    ;;
+  .github/workflows/release-package.yml)
+    module='test_release_publication.py test_workflow_contracts.py'
+    run_workflows=true
+    ;;
   .github/workflows/* | tools/repository-audit/workflow-contracts.py | tests/test_workflow_contracts.py)
     module=test_workflow_contracts.py
     run_workflows=true
@@ -804,29 +812,56 @@ run_hook_commit_msg() (
 list_hook_push_changes() {
   local local_object_id="$1"
   local remote_object_id="$2"
-  git diff --no-renames --name-status -z \
+  git --no-replace-objects diff --no-renames --name-status -z \
     "${remote_object_id}..${local_object_id}" --
 }
 
-remaining_hook_tests() {
-  local root="$1" extension="$2" inventory="$3"
-  local path modules=''
-  git -C "${root}" ls-files -z -- ":(glob)tests/test_*.${extension}" >"${inventory}" || return
+# Inspect the pushed tree, never the active checkout. A consumer or a declared
+# application check still needs the complete isolated checkout.
+hook_documentation_snapshot() {
+  local oid="$1" metadata="$2" entry path scope checks python_cmd
+  mkdir "${metadata}" || return
+  git --no-replace-objects ls-tree --full-tree -z "${oid}^{commit}" >"${metadata}/tree" || return
+  while IFS= read -r -d '' entry; do
+    path="${entry#*$'\t'}"
+    case "${path,,}" in
+    _starter-kit-files.json)
+      printf 'clone\n'
+      return
+      ;;
+    .starter-kit-project.json)
+      if [[ "${path}" != .starter-kit-project.json || ! "${entry}" =~ ^100(644|755)\ blob\  ]]; then
+        printf 'clone\n'
+        return
+      fi
+      git --no-replace-objects cat-file blob "${oid}:${path}" >"${metadata}/${path}" || return
+      ;;
+    esac
+  done <"${metadata}/tree"
+  scope="$(resolve_validation_scope "${metadata}")" || return
+  python_cmd="$(resolve_hook_python)" || return
+  checks="$("${python_cmd}" -B "${audit_script_dir}/project_config.py" \
+    --repository-root "${metadata}" --get checks)" || return
+  if [[ "${scope}" == source && "${checks}" == '[]' ]]; then
+    printf 'metadata\n'
+  else
+    printf 'clone\n'
+  fi
+}
+
+require_remaining_python_tests() {
+  local root="$1" inventory="$2" path
+  git -C "${root}" ls-files -z -- ':(glob)tests/test_*.py' >"${inventory}" || return
+  if [[ ! -s "${inventory}" ]]; then
+    printf '%s\n' 'pre-push: no remaining py tests.' >&2
+    return 1
+  fi
   while IFS= read -r -d '' path; do
-    if [[ ! "${path}" =~ ^tests/test_[A-Za-z0-9_]+\.(py|sh)$ || ! -f "${root}/${path}" ]]; then
+    if [[ ! "${path}" =~ ^tests/test_[A-Za-z0-9_]+\.py$ || ! -f "${root}/${path}" ]]; then
       printf 'pre-push: invalid remaining test: %s\n' "${path}" >&2
       return 1
     fi
-    modules="${modules:+${modules} }${path#tests/}"
   done <"${inventory}"
-  if [[ -z "${modules}" ]]; then
-    printf 'pre-push: no remaining %s tests.\n' "${extension}" >&2
-    return 1
-  fi
-  if [[ "${extension}" == py ]]; then
-    modules='*'
-  fi
-  printf '%s\n' "${modules}"
 }
 
 merge_hook_test_update() {
@@ -962,6 +997,9 @@ run_hook_affected_tests() {
     ' hook-python-family "${pushed_root}" "${python_cmd}" "${modules}" || return
   fi
   if [[ "${run_shell}" == true ]]; then
+    if [[ "${shell_modules}" == '*' ]]; then
+      shell_modules="$(list_shell_suites "${pushed_root}")" || return
+    fi
     if [[ -z "${shell_modules}" ]]; then
       printf '%s\n' 'pre-push: mandatory shell selection is empty.' >&2
       return 1
@@ -972,15 +1010,13 @@ run_hook_affected_tests() {
     run_hook_test_family Shell bash -c '
       cd -- "$1" || exit
       modules="$2"
-      if [[ "$modules" == "*" ]]; then
-        modules="test_quality_hooks.sh test_commit_message_validation.sh test_quality_pre_commit.sh test_quality_pre_push.sh test_repository_audit.sh test_agent_rules_transfer.sh"
-      fi
       read -r -a selected_modules <<<"${modules}"
       seen_modules=" "
       for shell_test in "${selected_modules[@]}"; do
         [[ "${seen_modules}" != *" ${shell_test} "* ]] || continue
         seen_modules+="${shell_test} "
-        [[ -f "tests/${shell_test}" ]] || { printf "Missing affected test: %s\n" "$shell_test" >&2; exit 1; }
+        [[ "${shell_test}" =~ ^test_[A-Za-z0-9_]+\.sh$ && ! -L tests && ! -L "tests/${shell_test}" && -f "tests/${shell_test}" ]] ||
+          { printf "Invalid or missing affected test: %s\n" "$shell_test" >&2; exit 1; }
         bash "tests/${shell_test}" || exit $?
       done
     ' hook-shell-family "${pushed_root}" "${shell_modules}" || return $?
@@ -1090,6 +1126,7 @@ run_hook_pre_push() (
   local -a test_python_modules=()
   local -a test_workflow_flags=()
   local deleted_test_families=''
+  local required_snapshots=' '
   local -a release_updates=()
   local hook_selection_scope=source
 
@@ -1101,13 +1138,15 @@ run_hook_pre_push() (
     if [[ "${remote_ref}" == refs/tags/v* ]]; then
       release_updates+=("${local_object_id}" "${remote_ref}")
       local tagged_commit_id
-      tagged_commit_id="$(git rev-parse --verify "${local_object_id}^{commit}")" || return
+      tagged_commit_id="$(git --no-replace-objects rev-parse --verify "${local_object_id}^{commit}")" || return
+      required_snapshots+="${tagged_commit_id} "
       merge_hook_test_update "${tagged_commit_id}" false false '' false
       continue
     fi
     local run_python=false
     local run_shell=false
-    local run_workflows=false full_snapshot=false python_modules='' shell_modules=''
+    local documentation_only=true
+    local run_workflows=false python_modules='' shell_modules=''
     if is_hook_zero_object_id "${remote_object_id}"; then
       run_python=true
       run_shell=true
@@ -1125,11 +1164,15 @@ run_hook_pre_push() (
       fi
       while IFS= read -r -d '' change_status; do
         IFS= read -r -d '' changed_path || return 1
+        [[ "${changed_path}" == *.md ]] || documentation_only=false
         classify_hook_path "${changed_path}"
         if [[ "${change_status}" == D && "${changed_path}" =~ ^tests/test_[^/]*\.(py|sh)$ ]]; then
           deleted_test_families+=" ${local_object_id}.${BASH_REMATCH[1]}"
         fi
       done <"${changes_path}"
+    fi
+    if [[ "${documentation_only}" != true || "${remote_ref}" != refs/heads/* ]]; then
+      required_snapshots+="${local_object_id} "
     fi
     merge_hook_test_update \
       "${local_object_id}" "${run_python}" "${run_shell}" \
@@ -1144,6 +1187,19 @@ run_hook_pre_push() (
     fi
     export PATH="${source_node_bin}:${PATH}"
     for ((update_index = 0; update_index < ${#test_object_ids[@]}; update_index += 1)); do
+      local pushed_oid="${test_object_ids[update_index]}"
+      if [[ "${test_python_flags[update_index]}" == false &&
+        "${test_shell_flags[update_index]}" == false &&
+        "${test_workflow_flags[update_index]}" == false &&
+        "${required_snapshots}" != *" ${pushed_oid} "* ]]; then
+        local metadata="${hook_temp}/metadata.${update_index}" snapshot
+        snapshot="$(hook_documentation_snapshot "${pushed_oid}" "${metadata}")" || return
+        if [[ "${snapshot}" == metadata ]]; then
+          printf 'Core validation scope: source (pushed revision %s)\n' "${pushed_oid}"
+          run_project_checks "${metadata}" || return
+          continue
+        fi
+      fi
       local pushed_root="${hook_temp}/repository.${update_index}"
       if env GIT_ALLOW_PROTOCOL=file git clone \
         --quiet --local --no-hardlinks --no-checkout -- \
@@ -1181,13 +1237,12 @@ run_hook_pre_push() (
         "${pushed_scope}" "${test_object_ids[update_index]}"
       if [[ "${pushed_scope}" == source ]]; then
         # A rename is a deletion and an addition. Rebuild only the affected family.
-        local pushed_oid="${test_object_ids[update_index]}"
-        local inventory="${hook_temp}/remaining"
         if [[ "${deleted_test_families} " == *" ${pushed_oid}.py "* ]]; then
-          test_python_modules[update_index]="$(remaining_hook_tests "${validated_hook_root}" py "${inventory}")" || return
+          require_remaining_python_tests "${validated_hook_root}" "${hook_temp}/remaining" || return
+          test_python_modules[update_index]='*'
         fi
         if [[ "${deleted_test_families} " == *" ${pushed_oid}.sh "* ]]; then
-          test_shell_modules[update_index]="$(remaining_hook_tests "${validated_hook_root}" sh "${inventory}")" || return
+          test_shell_modules[update_index]='*'
         fi
         run_hook_affected_tests \
           "${validated_hook_root}" \
