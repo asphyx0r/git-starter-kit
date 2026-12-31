@@ -50,6 +50,20 @@ TOOLKIT_MODULE_NAMES = (
     "planning.py",
 )
 
+_RESERVED_STRATEGIES = {
+    "AGENTS.md": "agent-rules",
+    "BRANCH_RULES.md": "agent-rules",
+    "CODING_RULES.md": "agent-rules",
+    "COMMIT_RULES.md": "agent-rules",
+    "DOCUMENTATION_RULES.md": "agent-rules",
+    "LANGUAGE_RULES.md": "agent-rules",
+    "RELEASE_RULES.md": "agent-rules",
+    PROVENANCE_PATH: "agent-rules",
+    STARTER_MANIFEST_PATH: "starter-kit-state",
+    FILES_MANIFEST_PATH: "replace",
+}
+_RESERVED_PATHS = {path.casefold(): path for path in _RESERVED_STRATEGIES}
+
 
 def read_archive(path: Path) -> dict[str, bytes]:
     if not path.is_file():
@@ -115,18 +129,26 @@ def _validate_provenance(provenance: Any, label: str) -> None:
             raise UpgradeError(f"{label} has no {field} commit provenance.")
 
 
-def _validate_entry_policy(entry: dict[str, Any], path: str, schema: int) -> None:
+def _validate_entry_policy(entry: dict[str, Any], path: str, schema: int) -> str:
     strategy = entry.get("strategy")
     allowed = {"agent-rules", "initialize-only", "merge", "replace"}
     if schema in {3, 4}:
         allowed.add("starter-kit-state")
     if not isinstance(strategy, str) or strategy not in allowed:
         raise UpgradeError(f"Invalid upgrade strategy for {path}: {strategy}")
-    if strategy == "starter-kit-state" and path != STARTER_MANIFEST_PATH:
-        raise UpgradeError(f"Invalid starter-kit state path: {path}")
+    if path != _RESERVED_PATHS.get(path.casefold(), path):
+        raise UpgradeError(f"Invalid case for reserved path: {path}")
+    required = _RESERVED_STRATEGIES.get(path)
+    if schema == 1 and required == "agent-rules" and strategy == "replace":
+        # Schema 1 predates delegated rule ownership. Never replace local rules.
+        strategy = "agent-rules"
+    if required is not None or strategy in {"agent-rules", "starter-kit-state"}:
+        if strategy != required:
+            raise UpgradeError(f"Invalid upgrade strategy for {path}: {strategy}")
     mode = entry.get("mode", "100644")
     if not isinstance(mode, str) or mode not in {"100644", "100755"}:
         raise UpgradeError(f"Unsupported Git mode for {path}: {mode}")
+    return strategy
 
 
 def _validate_digest(value: Any, label: str, *, nullable: bool = False) -> None:
@@ -179,8 +201,7 @@ def validate_new_package(
         digest = raw_entry.get("sha256")
         if digest != sha256_bytes(files[path]):
             raise UpgradeError(f"Managed-file digest mismatch: {path}")
-        _validate_entry_policy(raw_entry, path, schema_version)
-        strategy = raw_entry["strategy"]
+        strategy = _validate_entry_policy(raw_entry, path, schema_version)
         mode = raw_entry.get("mode", "100644")
         content_kind, canonical_digest = content_metadata(files[path])
         if schema_version >= 2:
@@ -605,6 +626,48 @@ system temporary directory.
     return 0
 
 
+def _normalize_legacy_rules(
+    entries: dict[str, dict[str, Any]], files: dict[str, bytes]
+) -> None:
+    # Older builders copied schema 1 strategies even into later upgrade formats.
+    replacements = [
+        path
+        for path, entry in entries.items()
+        if _RESERVED_STRATEGIES.get(path) == "agent-rules"
+        and entry.get("strategy") == "replace"
+    ]
+    if not replacements:
+        return
+    diagnostic = f"Invalid upgrade strategy for {replacements[0]}: replace"
+    payload = files.get(PAYLOAD_PREFIX + FILES_MANIFEST_PATH)
+    if payload is None or FILES_MANIFEST_PATH not in entries:
+        raise UpgradeError(diagnostic)
+    inventory = load_json_bytes(payload, FILES_MANIFEST_PATH)
+    version = inventory.get("schemaVersion")
+    records = inventory.get("files")
+    if type(version) is not int or version != 1 or not isinstance(records, list):
+        raise UpgradeError(diagnostic)
+    remaining = set(entries) - {FILES_MANIFEST_PATH}
+    for record in records:
+        if not isinstance(record, dict):
+            raise UpgradeError(diagnostic)
+        path = validate_relative_path(record.get("path"))
+        if path not in remaining:
+            raise UpgradeError(diagnostic)
+        remaining.remove(path)
+        entry = entries[path]
+        if (
+            record.get("sha256") != entry.get("newSha256")
+            or record.get("mode", "100644") != entry.get("mode")
+            or record.get("strategy") != entry.get("strategy")
+        ):
+            raise UpgradeError(diagnostic)
+    if remaining:
+        raise UpgradeError(diagnostic)
+    for path in replacements:
+        entries[path]["strategy"] = "agent-rules"
+
+
 def load_upgrade(path: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
     files = read_archive(path)
     if UPGRADE_MANIFEST_PATH not in files:
@@ -634,6 +697,7 @@ def load_upgrade(path: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
     if len(set(obsolete_keys)) != len(obsolete_keys):
         raise UpgradeError("Duplicate obsolete path.")
     seen: set[str] = set()
+    entries: dict[str, dict[str, Any]] = {}
     for entry in manifest["entries"]:
         if not isinstance(entry, dict):
             raise UpgradeError("Upgrade entries must be JSON objects.")
@@ -642,6 +706,9 @@ def load_upgrade(path: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
         if key in seen or key == ADOPTION_PATH.casefold():
             raise UpgradeError(f"Duplicate or reserved upgrade target: {entry_path}")
         seen.add(key)
+        entries[entry_path] = entry
+    _normalize_legacy_rules(entries, files)
+    for entry_path, entry in entries.items():
         _validate_upgrade_entry(entry, entry_path, schema_version, files)
         if entry["strategy"] == "starter-kit-state":
             starter_release_from_provenance(manifest["base"]["provenance"])
@@ -677,7 +744,7 @@ def _validate_upgrade_entry(
         required.add("baseContentKind")
     if not required.issubset(entry):
         raise UpgradeError(f"Missing upgrade entry fields: {path}")
-    _validate_entry_policy(entry, path, schema)
+    entry["strategy"] = _validate_entry_policy(entry, path, schema)
     _validate_digest(entry["baseSha256"], f"{path}.baseSha256", nullable=True)
     _validate_digest(entry["newSha256"], f"{path}.newSha256")
     payload = validate_relative_path(entry["payload"])

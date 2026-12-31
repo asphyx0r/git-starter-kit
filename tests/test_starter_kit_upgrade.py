@@ -1982,6 +1982,150 @@ print(upgrade.VERSION)
         with self.assertRaises(UPGRADE.UpgradeError):
             UPGRADE.read_archive(conflict)
 
+    def test_reserved_strategies_are_enforced_in_packages_and_upgrades(self):
+        original, files = UPGRADE.load_upgrade(self.upgrade_package)
+        inventory = json.loads(self.new_files[UPGRADE.FILES_MANIFEST_PATH])
+        cases = [
+            (entry["path"], "replace")
+            for entry in inventory["files"]
+            if entry["strategy"] in {"agent-rules", "starter-kit-state"}
+        ]
+        cases.extend([("a.txt", "agent-rules"), (UPGRADE.PROVENANCE_PATH, "merge")])
+        for path, strategy in cases:
+            diagnostic = re.escape(f"Invalid upgrade strategy for {path}")
+            with self.subTest(path=path, strategy=strategy, source="package"):
+                managed = copy.deepcopy(inventory)
+                item = next(e for e in managed["files"] if e["path"] == path)
+                item["strategy"] = strategy
+                package = dict(self.new_files)
+                package[UPGRADE.FILES_MANIFEST_PATH] = json_bytes(managed)
+                with self.assertRaisesRegex(UPGRADE.UpgradeError, diagnostic):
+                    UPGRADE.validate_new_package(package)
+            with self.subTest(path=path, strategy=strategy, source="upgrade"):
+                manifest = copy.deepcopy(original)
+                item = next(e for e in manifest["entries"] if e["path"] == path)
+                item["strategy"] = strategy
+                files[UPGRADE.UPGRADE_MANIFEST_PATH] = json_bytes(manifest)
+                invalid = self.root / "invalid-strategy.zip"
+                self.write_zip(invalid, files)
+                with self.assertRaisesRegex(UPGRADE.UpgradeError, diagnostic):
+                    UPGRADE.load_upgrade(invalid)
+
+    def test_reserved_strategies_reject_case_aliases_and_legacy_state(self):
+        for path, alias, version in (
+            ("AGENTS.md", "Agents.md", 3),
+            (UPGRADE.STARTER_MANIFEST_PATH, UPGRADE.STARTER_MANIFEST_PATH, 2),
+            (UPGRADE.PROVENANCE_PATH, UPGRADE.PROVENANCE_PATH, 2),
+        ):
+            with self.subTest(path=path):
+                package = dict(self.new_files)
+                inventory = json.loads(package[UPGRADE.FILES_MANIFEST_PATH])
+                item = next(e for e in inventory["files"] if e["path"] == path)
+                package[alias] = package.pop(path)
+                item.update(path=alias, strategy="replace")
+                inventory.update(files=[item], schemaVersion=version)
+                package[UPGRADE.FILES_MANIFEST_PATH] = json_bytes(inventory)
+                with self.assertRaisesRegex(UPGRADE.UpgradeError, re.escape(alias)):
+                    UPGRADE.validate_new_package(package)
+
+    def legacy_rule_replacements(self):
+        inventory = json.loads(self.new_files[UPGRADE.FILES_MANIFEST_PATH])
+        manifest, files = UPGRADE.load_upgrade(self.upgrade_package)
+        for document, key in ((inventory, "files"), (manifest, "entries")):
+            document[key] = [
+                e for e in document[key] if e["strategy"] != "starter-kit-state"
+            ]
+            for entry in document[key]:
+                if entry["strategy"] == "agent-rules":
+                    entry["strategy"] = "replace"
+        inventory["schemaVersion"] = 1
+        for item in inventory["files"]:
+            item.pop("canonicalSha256")
+            item.pop("contentKind")
+        return inventory, manifest, files
+
+    def write_legacy_rule_upgrade(self, inventory, manifest, files):
+        content = json_bytes(inventory)
+        item = next(
+            e for e in manifest["entries"] if e["path"] == UPGRADE.FILES_MANIFEST_PATH
+        )
+        files[item["payload"]] = content
+        item["newSha256"] = UPGRADE.sha256_bytes(content)
+        item["newCanonicalSha256"] = UPGRADE.content_metadata(content)[1]
+        files[UPGRADE.UPGRADE_MANIFEST_PATH] = json_bytes(manifest)
+        legacy = self.root / "legacy-rules.zip"
+        self.write_zip(legacy, files)
+        return legacy
+
+    def test_reserved_strategies_for_legacy_rule_replacements(self):
+        inventory, manifest, files = self.legacy_rule_replacements()
+        package = dict(self.new_files)
+        package[UPGRADE.FILES_MANIFEST_PATH] = json_bytes(inventory)
+        _, managed = UPGRADE.validate_new_package(package)
+        for version in (1, 2, 3, 4):
+            with self.subTest(version=version):
+                manifest["schemaVersion"] = version
+                legacy = self.write_legacy_rule_upgrade(inventory, manifest, files)
+                loaded, payloads = UPGRADE.load_upgrade(legacy)
+                self.assertEqual(payloads, files)
+                self.assertEqual(
+                    {e["path"]: e["strategy"] for e in loaded["entries"]},
+                    {
+                        **{e["path"]: e["strategy"] for e in managed},
+                        UPGRADE.FILES_MANIFEST_PATH: "replace",
+                    },
+                )
+        strategies = {e["path"]: e["strategy"] for e in managed}
+        self.assertEqual(strategies["AGENTS.md"], "agent-rules")
+        self.assertEqual(strategies[UPGRADE.PROVENANCE_PATH], "agent-rules")
+        self.assertEqual(strategies["a.txt"], "replace")
+        self.assertEqual(strategies["README.md"], "initialize-only")
+
+    def test_reserved_strategies_reject_inconsistent_legacy_inventory(self):
+        for field, value in (
+            ("sha256", "0" * 64),
+            ("strategy", "agent-rules"),
+            ("mode", "100755"),
+            ("path", "other.md"),
+            ("schemaVersion", True),
+            ("schemaVersion", 2),
+        ):
+            with self.subTest(field=field, value=value):
+                inventory, manifest, files = self.legacy_rule_replacements()
+                item = next(e for e in inventory["files"] if e["path"] == "AGENTS.md")
+                if field == "schemaVersion":
+                    inventory[field] = value
+                else:
+                    item[field] = value
+                legacy = self.write_legacy_rule_upgrade(inventory, manifest, files)
+                with self.assertRaises(UPGRADE.UpgradeError):
+                    UPGRADE.load_upgrade(legacy)
+
+    def test_reserved_strategies_require_complete_legacy_inventory(self):
+        for defect in ("missing", "duplicate", "invalid", "absent", "undeclared"):
+            with self.subTest(defect=defect):
+                inventory, manifest, files = self.legacy_rule_replacements()
+                records = inventory["files"]
+                if defect == "missing":
+                    records.pop()
+                elif defect == "duplicate":
+                    records.append(records[0])
+                elif defect == "invalid":
+                    records[0] = None
+                legacy = self.write_legacy_rule_upgrade(inventory, manifest, files)
+                if defect == "absent":
+                    files.pop(UPGRADE.PAYLOAD_PREFIX + UPGRADE.FILES_MANIFEST_PATH)
+                elif defect == "undeclared":
+                    manifest["entries"] = [
+                        e
+                        for e in manifest["entries"]
+                        if e["path"] != UPGRADE.FILES_MANIFEST_PATH
+                    ]
+                    files[UPGRADE.UPGRADE_MANIFEST_PATH] = json_bytes(manifest)
+                self.write_zip(legacy, files)
+                with self.assertRaises(UPGRADE.UpgradeError):
+                    UPGRADE.load_upgrade(legacy)
+
     def test_upgrade_manifest_rejects_invalid_consumed_fields(self):
         original, files = UPGRADE.load_upgrade(self.upgrade_package)
         invalid_entries = (
