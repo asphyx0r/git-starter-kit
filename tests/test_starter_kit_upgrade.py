@@ -1012,6 +1012,129 @@ print(upgrade.VERSION)
             outputs.append(output.read_bytes())
         self.assertEqual(outputs[0], outputs[1])
 
+    def create_rollback(self, directory=None):
+        target = self.root / "target"
+        target.mkdir(exist_ok=True)
+        (target / "a.txt").write_bytes(self.base_files["a.txt"])
+        (target / "merge.txt").write_bytes(self.base_files["merge.txt"])
+        return UPGRADE.create_rollback_archive(
+            target,
+            directory or self.backup_directory,
+            [
+                {"path": "a.txt", "action": "update"},
+                {"path": "merge.txt", "action": "merge"},
+                {"path": "new.txt", "action": "add"},
+            ],
+        )
+
+    def test_rollback_archive_cleans_up_on_second_member_failure(self):
+        write = zipfile.ZipFile.write
+
+        def fail_second(archive, path, name):
+            if name == "files/merge.txt":
+                raise OSError("second member")
+            write(archive, path, name)
+
+        with (
+            mock.patch.object(zipfile.ZipFile, "write", fail_second),
+            self.assertRaisesRegex(OSError, "second member"),
+        ):
+            self.create_rollback()
+        self.assertEqual(list(self.backup_directory.iterdir()), [])
+
+    def test_rollback_archive_cleans_up_on_close_failure(self):
+        close = zipfile.ZipFile.close
+
+        def fail_close(archive):
+            writing = archive.fp is not None and archive.mode != "r"
+            close(archive)
+            if writing:
+                raise OSError("close failed")
+
+        with (
+            mock.patch.object(zipfile.ZipFile, "close", fail_close),
+            self.assertRaisesRegex(OSError, "close failed"),
+        ):
+            self.create_rollback()
+        self.assertEqual(list(self.backup_directory.iterdir()), [])
+
+    def test_rollback_archive_preserves_concurrent_publication(self):
+        output = self.backup_directory / f"target-starter-upgrade-{os.getpid()}.zip"
+        close = zipfile.ZipFile.close
+
+        def publish_on_close(archive):
+            writing = archive.fp is not None and archive.mode != "r"
+            close(archive)
+            if writing:
+                output.write_bytes(b"winner")
+
+        with (
+            mock.patch.object(zipfile.ZipFile, "close", publish_on_close),
+            self.assertRaisesRegex(UPGRADE.UpgradeError, "already exists"),
+        ):
+            self.create_rollback()
+        self.assertEqual(list(self.backup_directory.iterdir()), [output])
+        self.assertEqual(output.read_bytes(), b"winner")
+
+    def test_rollback_archive_requires_complete_manifest(self):
+        write = zipfile.ZipFile.writestr
+        for index, manifest in enumerate((None, b'{"schemaVersion": 2}')):
+            with self.subTest(manifest=manifest):
+                directory = self.backup_directory / str(index)
+                directory.mkdir()
+
+                def damage_manifest(archive, name, data):
+                    if manifest is not None:
+                        write(archive, name, manifest)
+
+                with (
+                    mock.patch.object(zipfile.ZipFile, "writestr", damage_manifest),
+                    self.assertRaisesRegex(UPGRADE.UpgradeError, "Invalid rollback"),
+                ):
+                    self.create_rollback(directory)
+                self.assertEqual(list(directory.iterdir()), [])
+
+    def test_rollback_archive_requires_all_saved_members(self):
+        with (
+            mock.patch.object(zipfile.ZipFile, "write"),
+            self.assertRaisesRegex(UPGRADE.UpgradeError, "Invalid rollback"),
+        ):
+            self.create_rollback()
+        self.assertEqual(list(self.backup_directory.iterdir()), [])
+
+    def test_rollback_archive_rejects_lost_source(self):
+        target = self.root / "target"
+        target.mkdir()
+        with self.assertRaisesRegex(UPGRADE.UpgradeError, "changed after planning"):
+            UPGRADE.create_rollback_archive(
+                target, self.backup_directory, [{"path": "a.txt", "action": "update"}]
+            )
+        self.assertEqual(list(self.backup_directory.iterdir()), [])
+
+    def test_rollback_archive_rejects_damaged_content(self):
+        for error in (zipfile.BadZipFile("corrupt ZIP"), "files/a.txt"):
+            with (
+                self.subTest(error=error),
+                mock.patch.object(zipfile.ZipFile, "testzip", side_effect=[error]),
+                self.assertRaisesRegex(UPGRADE.UpgradeError, "Invalid rollback"),
+            ):
+                self.create_rollback()
+            self.assertEqual(list(self.backup_directory.iterdir()), [])
+
+    def test_rollback_archive_records_saved_and_created_paths(self):
+        output = self.create_rollback()
+        with zipfile.ZipFile(output) as archive:
+            self.assertEqual(
+                json.loads(archive.read("rollback-manifest.json")),
+                {
+                    "schemaVersion": 2,
+                    "savedPaths": ["a.txt", "merge.txt"],
+                    "createdPaths": ["new.txt"],
+                },
+            )
+            for name in ("a.txt", "merge.txt"):
+                self.assertEqual(archive.read("files/" + name), self.base_files[name])
+
     def test_archive_builders_preserve_raced_output_and_clean_temporary_files(self):
         close_zip = zipfile.ZipFile.close
         winner = b"concurrent archive winner\x00\xff"
@@ -2423,6 +2546,45 @@ print(upgrade.VERSION)
                 self.assertEqual(len(list(backup_directory.glob("*.zip"))), 1)
                 self.assertIn(UPGRADE.ADOPTION_PATH, "\n".join(error.__notes__))
 
+    def test_restored_files_are_not_reported_as_failures_when_logging_fails(self):
+        application = importlib.import_module("starter_kit_upgrade.application")
+        for action in ("ROLLBACK_DELETE", "ROLLBACK_RESTORE"):
+            with self.subTest(action=action):
+                target = self.create_target(action)
+                manifest, files, plan = self.load_plan(target)
+                error = OSError("write failed")
+
+                class FailingJournal(UPGRADE.RunJournal):
+                    def write(self, level, phase, message):
+                        if f"action={action} result=RESTORED" in message:
+                            raise OSError("disk full")
+                        super().write(level, phase, message)
+
+                def failing_writer(path, content, mode):
+                    if path.name == "starter-kit-manifest.json":
+                        raise error
+                    UPGRADE.write_payload(path, content, mode)
+
+                stderr = io.StringIO()
+                with redirect_stderr(stderr), self.assertRaises(OSError) as raised:
+                    application.apply_upgrade(
+                        manifest,
+                        files,
+                        target,
+                        plan,
+                        self.backup_directory,
+                        FailingJournal("apply", []),
+                        payload_writer=failing_writer,
+                    )
+                self.assertIs(raised.exception, error)
+                self.assertFalse((target / "new.txt").exists())
+                for relative, content in self.base_files.items():
+                    self.assertEqual((target / relative).read_bytes(), content)
+                for diagnostic in (stderr.getvalue(), "\n".join(error.__notes__)):
+                    self.assertIn("Rollback journal unavailable", diagnostic)
+                    self.assertIn("disk full", diagnostic)
+                    self.assertNotIn("Rollback incomplete", diagnostic)
+
     def test_rollback_diagnostic_failures_preserve_primary_error_and_other_files(self):
         application = importlib.import_module("starter_kit_upgrade.application")
         target = self.create_target()
@@ -2475,6 +2637,11 @@ print(upgrade.VERSION)
         )
         self.assertEqual(len(list(self.backup_directory.glob("*.zip"))), 1)
         notes = "\n".join(error.__notes__)
+        incomplete = next(
+            note for note in error.__notes__ if note.startswith("Rollback incomplete")
+        )
+        self.assertIn("restoration denied", incomplete)
+        self.assertNotIn("journal unavailable", incomplete)
         for diagnostic in (
             "a.txt",
             "restoration denied",
@@ -2519,6 +2686,8 @@ print(upgrade.VERSION)
         self.assertFalse((target / UPGRADE.FILES_MANIFEST_PATH).exists())
         self.assertIn("a.txt", stderr.getvalue())
         self.assertIn("restoration denied", stderr.getvalue())
+        self.assertIn("Rollback incomplete", stderr.getvalue())
+        self.assertNotIn("journal unavailable", stderr.getvalue())
         self.assertEqual(len(list(self.backup_directory.glob("*.zip"))), 1)
 
     @unittest.skipUnless(os.name == "nt", "Windows junction regression")
@@ -2765,6 +2934,7 @@ print(upgrade.VERSION)
         ):
             UPGRADE.apply_upgrade(manifest, files, target, plan, self.backup_directory)
 
+        self.assertEqual(list(self.backup_directory.iterdir()), [])
         self.assertEqual((target / "new.txt").read_bytes(), concurrent)
         self.assertEqual((target / "a.txt").read_bytes(), self.base_files["a.txt"])
         self.assertEqual(

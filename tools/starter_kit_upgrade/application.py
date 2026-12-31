@@ -10,7 +10,7 @@ import tempfile
 from typing import Any, Callable, NamedTuple
 import zipfile
 
-from .archive import updated_agent_rules_provenance
+from .archive import _publish_archive, updated_agent_rules_provenance
 from .common import (
     ADOPTION_PATH,
     PROVENANCE_PATH,
@@ -39,6 +39,20 @@ class _RollbackState(NamedTuple):
     expected: FileSnapshot
 
 
+def _verify_rollback_archive(path: Path, saved: list[str], manifest: bytes) -> None:
+    expected = ["files/" + relative for relative in saved] + ["rollback-manifest.json"]
+    try:
+        with zipfile.ZipFile(path) as archive:
+            if (
+                archive.namelist() != expected
+                or archive.read("rollback-manifest.json") != manifest
+                or archive.testzip() is not None
+            ):
+                raise UpgradeError("Invalid rollback archive contents.")
+    except zipfile.BadZipFile as error:
+        raise UpgradeError("Invalid rollback archive.") from error
+
+
 def create_rollback_archive(
     root: Path,
     backup_directory: Path,
@@ -62,45 +76,45 @@ def create_rollback_archive(
     backup_path = backup_root / name
     if backup_path.exists():
         raise UpgradeError(f"Backup already exists: {backup_path}")
-    with zipfile.ZipFile(backup_path, "x", compression=zipfile.ZIP_DEFLATED) as archive:
-        saved: list[str] = []
-        created: list[str] = []
-        for action in actions:
-            relative = action["path"]
-            existing = target_path(root, relative)
-            if action["action"] in {"merge", "update"} and existing.is_file():
-                archive.write(existing, "files/" + relative)
-                saved.append(relative)
+    saved: list[str] = []
+    created: list[str] = []
+    with tempfile.TemporaryDirectory(dir=backup_root) as staging:
+        temporary = Path(staging) / "rollback.tmp"
+        with zipfile.ZipFile(
+            temporary, "x", compression=zipfile.ZIP_DEFLATED
+        ) as archive:
+            for action in actions:
+                relative = action["path"]
+                existing = target_path(root, relative)
+                if action["action"] in {"merge", "update"}:
+                    if not existing.is_file():
+                        raise UpgradeError(f"Target changed after planning: {relative}")
+                    archive.write(existing, "files/" + relative)
+                    saved.append(relative)
+                    operation = "SAVE_ROLLBACK_COPY"
+                elif action["action"] == "add":
+                    if existing.exists():
+                        raise UpgradeError(f"Target changed after planning: {relative}")
+                    created.append(relative)
+                    operation = "RECORD_ROLLBACK_DELETE"
+                else:
+                    continue
                 if journal is not None:
                     journal.write(
                         "INFO",
                         "file",
-                        (
-                            f"path={relative} action=SAVE_ROLLBACK_COPY "
-                            f"rollback={backup_path}"
-                        ),
+                        f"path={relative} action={operation} rollback={backup_path}",
                     )
-            elif action["action"] == "add":
-                created.append(relative)
-                if journal is not None:
-                    journal.write(
-                        "INFO",
-                        "file",
-                        (
-                            f"path={relative} action=RECORD_ROLLBACK_DELETE "
-                            f"rollback={backup_path}"
-                        ),
-                    )
-        archive.writestr(
-            "rollback-manifest.json",
-            write_json(
+            manifest = write_json(
                 {
                     "schemaVersion": 2,
                     "savedPaths": saved,
                     "createdPaths": created,
                 }
-            ),
-        )
+            )
+            archive.writestr("rollback-manifest.json", manifest)
+        _verify_rollback_archive(temporary, saved, manifest)
+        _publish_archive(temporary, backup_path)
     if journal is not None:
         journal.write(
             "INFO",
@@ -369,26 +383,34 @@ def apply_upgrade(
                     "WRITE_FAILURE detected; restoring in-memory originals",
                 )
             except BaseException as journal_error:
-                error.add_note(f"Rollback journal unavailable: {journal_error}")
+                _report_rollback_issue(
+                    error, f"Rollback journal unavailable: {journal_error}"
+                )
                 journal = None
-        failures = _restore_originals(root, states, writer, journal)
+        failures = _restore_originals(root, states, writer, journal, error)
         if failures:
             diagnostic = (
                 f"Rollback incomplete; retained archive: {backup_path}\n"
                 + "\n".join(failures)
             )
-            error.add_note(diagnostic)
-            try:
-                print(diagnostic, file=sys.stderr)
-            except BaseException as diagnostic_error:
-                error.add_note(f"Rollback diagnostics unavailable: {diagnostic_error}")
+            _report_rollback_issue(error, diagnostic)
             if journal is not None:
                 try:
                     journal.write("ERROR", "rollback", diagnostic)
                 except BaseException as journal_error:
-                    error.add_note(f"Rollback journal unavailable: {journal_error}")
+                    _report_rollback_issue(
+                        error, f"Rollback journal unavailable: {journal_error}"
+                    )
         raise
     return backup_path
+
+
+def _report_rollback_issue(error: BaseException, diagnostic: str) -> None:
+    error.add_note(diagnostic)
+    try:
+        print(diagnostic, file=sys.stderr)
+    except BaseException as diagnostic_error:
+        error.add_note(f"Rollback diagnostics unavailable: {diagnostic_error}")
 
 
 def _same_file_state(
@@ -406,6 +428,7 @@ def _restore_originals(
     states: dict[str, _RollbackState],
     writer: Callable[[Path, bytes, str], None],
     journal: RunJournal | None,
+    primary_error: BaseException,
 ) -> list[str]:
     failures = []
     for relative, state in reversed(list(states.items())):
@@ -421,30 +444,33 @@ def _restore_originals(
             snapshot = state.original
             if snapshot is None:
                 destination.unlink()
-                if journal is not None:
-                    journal.write(
-                        "WARNING",
-                        "file",
-                        f"path={relative} action=ROLLBACK_DELETE result=RESTORED",
-                    )
             else:
                 restore_snapshot(
                     destination,
                     snapshot,
                     payload_writer=writer,
                 )
-                if journal is not None:
-                    journal.write(
-                        "WARNING",
-                        "file",
-                        (
-                            f"path={relative} action=ROLLBACK_RESTORE "
-                            f"result=RESTORED mode={snapshot.mode:04o} "
-                            f"sha256={sha256_bytes(snapshot.content)}"
-                        ),
-                    )
         except BaseException as error:
             failures.append(f"{root / relative}: {type(error).__name__}: {error}")
+            continue
+
+        if journal is not None:
+            try:
+                message = (
+                    f"path={relative} action=ROLLBACK_DELETE result=RESTORED"
+                    if snapshot is None
+                    else (
+                        f"path={relative} action=ROLLBACK_RESTORE "
+                        f"result=RESTORED mode={snapshot.mode:04o} "
+                        f"sha256={sha256_bytes(snapshot.content)}"
+                    )
+                )
+                journal.write("WARNING", "file", message)
+            except BaseException as journal_error:
+                _report_rollback_issue(
+                    primary_error, f"Rollback journal unavailable: {journal_error}"
+                )
+                journal = None
     return failures
 
 
