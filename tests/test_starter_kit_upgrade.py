@@ -389,6 +389,22 @@ class StarterKitUpgradeTests(unittest.TestCase):
         self.assertEqual(state["source"]["ref"], "v1.0.0")
         self.assertEqual(state["current"]["ref"], "v2.0.0")
 
+    def test_starter_manifest_requires_integer_schema(self):
+        manifest = starter_manifest("v1.0.0")
+        self.assertEqual(
+            UPGRADE.parse_starter_manifest(json_bytes(manifest), "legacy"), manifest
+        )
+        for schema in (True, False, 1.0, 1.5, "1", None, [], {}):
+            with (
+                self.subTest(schema=schema),
+                self.assertRaisesRegex(
+                    UPGRADE.UpgradeError, "Unsupported starter-kit manifest schema"
+                ),
+            ):
+                UPGRADE.parse_starter_manifest(
+                    json_bytes({**manifest, "schemaVersion": schema}), "legacy"
+                )
+
     def test_invalid_adoption_schema_types_return_no_evidence_without_git(self):
         manifest, _ = UPGRADE.load_upgrade(self.upgrade_package)
         adoption_path = self.root / UPGRADE.ADOPTION_PATH

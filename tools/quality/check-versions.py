@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import importlib.util
 import importlib.metadata
 import json
@@ -14,7 +15,6 @@ import sys
 import tomllib
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
-from urllib.parse import urlparse
 
 
 _PROCESS_SPEC = importlib.util.spec_from_file_location(
@@ -226,6 +226,20 @@ def validate_registry(quality_root: Path, registry: dict[str, Any]) -> list[str]
     return []
 
 
+def valid_npm_integrity(value: object) -> bool:
+    """Require one canonical Base64-encoded SHA-512 digest."""
+    if not isinstance(value, str) or not value.startswith("sha512-"):
+        return False
+    encoded = value.removeprefix("sha512-")
+    if len(encoded) != 88:
+        return False
+    try:
+        digest = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return False
+    return len(digest) == 64 and base64.b64encode(digest).decode("ascii") == encoded
+
+
 def check_declarations(quality_root: Path) -> list[str]:
     """Check every declaration owned by the quality toolchain."""
     registry = load_json(quality_root / "versions.json")
@@ -290,7 +304,15 @@ def check_declarations(quality_root: Path) -> list[str]:
             "package.json: devDependencies differ from versions.json",
         )
     )
-    lock_packages = package_lock.get("packages", {})
+    lock_packages = package_lock.get("packages")
+    if not isinstance(lock_packages, dict):
+        return [*errors, "package-lock.json: packages must be an object"]
+    for package_path, record in lock_packages.items():
+        if not isinstance(record, dict):
+            return [
+                *errors,
+                f"package-lock.json: {package_path or 'root'} must be an object",
+            ]
     lock_root = lock_packages.get("", {})
     if lock_root.get("engines") != expected_engine:
         errors.append(
@@ -329,25 +351,26 @@ def check_declarations(quality_root: Path) -> list[str]:
                 f"package-lock.json: {name} expected {expected_version}, "
                 f"found {actual_version} at node_modules/{name} (versions.json)"
             )
-        if "integrity" not in locked:
-            errors.append(f"package-lock.json: {name} has no integrity digest")
     for package_path, locked in lock_packages.items():
         if not package_path:
             continue
         package_name = package_path.removeprefix("node_modules/")
         if not locked.get("version"):
             errors.append(f"package-lock.json: {package_name} has no version")
-        if not locked.get("integrity"):
-            errors.append(f"package-lock.json: {package_name} has no integrity digest")
+        if "integrity" not in locked:
+            errors.append(f"package-lock.json: {package_path} has no integrity digest")
+        elif not valid_npm_integrity(locked["integrity"]):
+            errors.append(
+                f"package-lock.json: {package_path} has invalid SHA-512 integrity digest"
+            )
         resolved = locked.get("resolved")
-        parsed = urlparse(resolved) if isinstance(resolved, str) else None
-        if (
-            parsed is None
-            or parsed.scheme != "https"
-            or parsed.netloc != "registry.npmjs.org"
+        if not isinstance(resolved, str) or not re.fullmatch(
+            r"https://registry\.npmjs\.org/(?:@[\w.-]+/)?[\w.-]+/-/[\w.+-]+\.tgz",
+            resolved,
+            re.ASCII,
         ):
             errors.append(
-                f"package-lock.json: {package_name} has non-registry resolved URL"
+                f"package-lock.json: {package_path} has non-registry resolved URL"
             )
         if policies.get("npmIgnoreScripts") is True and "hasInstallScript" in locked:
             errors.append(f"package-lock.json: {package_name} hasInstallScript")

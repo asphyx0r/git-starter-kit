@@ -629,6 +629,15 @@ class StarterKitManifestTests(unittest.TestCase):
             (self.root / "starter-kit-manifest.json").read_text(encoding="utf-8")
         )
 
+        for schema in (True, False, 1.0, 1.5, "1", None, [], {}):
+            with (
+                self.subTest(schema=schema),
+                self.assertRaisesRegex(
+                    MANIFEST.ManifestError, "Unsupported starter-kit manifest schema"
+                ),
+            ):
+                MANIFEST.validate_manifest({**baseline, "schemaVersion": schema})
+
         cases = (
             (
                 "top-level field",
@@ -673,6 +682,16 @@ class StarterKitManifestTests(unittest.TestCase):
                 "entry fields",
                 lambda value: value["files"][0].pop("mode"),
                 "exact file fields",
+            ),
+            (
+                "numeric mode",
+                lambda value: value["files"][0].__setitem__("mode", 100644),
+                "file fields must be strings",
+            ),
+            (
+                "numeric digest",
+                lambda value: value["files"][0].__setitem__("sha256", 10**63),
+                "file fields must be strings",
             ),
             (
                 "duplicate path",

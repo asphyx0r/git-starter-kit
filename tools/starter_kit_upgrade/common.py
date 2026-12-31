@@ -278,7 +278,8 @@ def load_json_bytes(content: bytes, label: str) -> dict[str, Any]:
 
 def parse_starter_manifest(content: bytes, label: str) -> dict[str, Any]:
     value = load_json_bytes(content, label)
-    if value.get("schemaVersion") != 1:
+    schema_version = value.get("schemaVersion")
+    if type(schema_version) is not int or schema_version != 1:
         raise UpgradeError(f"Unsupported starter-kit manifest schema in {label}.")
     if set(value) != {"schemaVersion", "source", "current", "files"}:
         raise UpgradeError(f"Invalid starter-kit manifest fields in {label}.")

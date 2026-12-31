@@ -572,7 +572,7 @@ class QualityToolchainTests(unittest.TestCase):
             lock = json.loads(lock_path.read_text(encoding="utf-8"))
             lock["packages"]["node_modules/nested/node_modules/smol-toml"] = {
                 "version": "1.8.0",
-                "integrity": "sha512-owned-test-fixture",
+                "integrity": "sha512-" + "A" * 86 + "==",
                 "resolved": "https://registry.npmjs.org/smol-toml/-/smol-toml-1.8.0.tgz",
             }
             lock_path.write_text(json.dumps(lock), encoding="utf-8")
@@ -582,6 +582,87 @@ class QualityToolchainTests(unittest.TestCase):
             "package-lock.json: smol-toml override expected 1.9.1, "
             "found 1.8.0 at node_modules/nested/node_modules/smol-toml",
         )
+
+    def test_npm_integrity_requires_canonical_sha512_for_every_package(self) -> None:
+        checker = load_script_module(
+            QUALITY_ROOT / "check-versions.py", "npm_integrity_checker"
+        )
+        valid = "sha512-" + "A" * 86 + "=="
+        invalid = (
+            "sha256-" + valid[7:],
+            "sha512-!" + valid[8:],
+            valid[:-3] + "B==",  # Nonzero padding bits decode to the same bytes.
+            "sha512-" + "A" * 84,  # 63 bytes.
+            "sha512-" + "A" * 87 + "=",  # 65 bytes.
+            valid + "\n",
+            None,
+            True,
+            [valid],
+            {"digest": valid},
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory) / "quality"
+            copy_quality_configuration(root)
+            path = root / "package-lock.json"
+            lock = checker.load_json(path)
+            direct = "node_modules/markdownlint-cli2"
+            nested = "node_modules/example/node_modules/ansi-regex"
+            packages = lock["packages"]
+            packages[nested] = packages["node_modules/ansi-regex"].copy()
+            packages[direct]["integrity"] = valid
+            path.write_text(json.dumps(lock), encoding="utf-8")
+            self.assertEqual(checker.check_declarations(root), [])
+            for value in invalid:
+                with self.subTest(value=value):
+                    for name in (direct, nested):
+                        packages[name]["integrity"] = value
+                    path.write_text(json.dumps(lock), encoding="utf-8")
+                    self.assertCountEqual(
+                        checker.check_declarations(root),
+                        [
+                            f"package-lock.json: {name} has invalid SHA-512 integrity digest"
+                            for name in (direct, nested)
+                        ],
+                    )
+
+    def test_npm_integrity_rejects_malformed_package_records_and_urls(self) -> None:
+        checker = load_script_module(
+            QUALITY_ROOT / "check-versions.py", "npm_integrity_record_checker"
+        )
+        name = "node_modules/markdownlint-cli2"
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory) / "quality"
+            copy_quality_configuration(root)
+            path = root / "package-lock.json"
+            lock = checker.load_json(path)
+            packages = lock["packages"]
+            for value in (
+                True,
+                ["https://registry.npmjs.org/example.tgz"],
+                "https://registry.npmjs.org/",
+                "https://registry.npmjs.org/example/-/example-1.0.0.tgz?debug=true",
+                "https://registry.npmjs.org.evil.invalid/example/-/example-1.0.0.tgz",
+                "https://[invalid",
+            ):
+                with self.subTest(resolved=value):
+                    packages[name]["resolved"] = value
+                    path.write_text(json.dumps(lock), encoding="utf-8")
+                    self.assertEqual(
+                        checker.check_declarations(root),
+                        [f"package-lock.json: {name} has non-registry resolved URL"],
+                    )
+            for value, location in (
+                ([], "packages"),
+                ({"": None}, "root"),
+                ({name: 1}, name),
+            ):
+                with self.subTest(location=location):
+                    lock["packages"] = value
+                    path.write_text(json.dumps(lock), encoding="utf-8")
+                    self.assertEqual(
+                        checker.check_declarations(root),
+                        [f"package-lock.json: {location} must be an object"],
+                    )
 
     def test_declaration_checker_rejects_lock_and_policy_mutations(self) -> None:
         def mutate_lock(field: str, value: object) -> callable:

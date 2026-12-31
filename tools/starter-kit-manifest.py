@@ -400,7 +400,8 @@ def validate_release(value: Any, label: str) -> dict[str, str]:
 def validate_manifest(value: dict[str, Any]) -> dict[str, Any]:
     if set(value) != {"schemaVersion", "source", "current", "files"}:
         raise ManifestError("Manifest contains unsupported top-level fields.")
-    if value.get("schemaVersion") != 1:
+    schema_version = value.get("schemaVersion")
+    if type(schema_version) is not int or schema_version != 1:
         raise ManifestError("Unsupported starter-kit manifest schema.")
     source = validate_release(value.get("source"), "source")
     current = validate_release(value.get("current"), "current")
@@ -412,7 +413,9 @@ def validate_manifest(value: dict[str, Any]) -> dict[str, Any]:
     for raw_entry in raw_files:
         if not isinstance(raw_entry, dict) or set(raw_entry) != ENTRY_KEYS:
             raise ManifestError("Core entries must contain the exact file fields.")
-        entry = {key: str(raw_entry[key]) for key in ENTRY_KEYS}
+        if not all(isinstance(field, str) for field in raw_entry.values()):
+            raise ManifestError("Core file fields must be strings.")
+        entry = raw_entry.copy()
         path = validate_relative_path(entry["path"])
         if path in seen or not is_core_path(path):
             raise ManifestError(f"Invalid or duplicate core path: {path}")
