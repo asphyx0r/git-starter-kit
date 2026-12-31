@@ -400,6 +400,22 @@ not authorize a push, release, protection change or bypass of a release gate.
 Hosted savings require measurement of a complete release sequence, including
 fallback overhead; local simulations alone do not establish that gain.
 
+### External tool archive experiment
+
+Only manual runs with `qualification_experiment=true` use the optional
+`install-external-tools.py --archive-cache`. Heavy jobs share verified
+archives with the experiment on the same platform, in the same run and
+attempt. The artifact name includes the hash of `tools/quality/versions.json`.
+Ordinary runs do not transfer these archives.
+
+Keep the archive directory under `RUNNER_TEMP` and separate from the
+installation directory. The cache key includes the tool, target platform,
+version and pinned SHA-256. The installer verifies a private copy before
+extraction and still probes the installed tool. A missing, corrupted or
+inaccessible entry triggers a fresh download with the same digest check.
+Before considering wider use, record hits, misses and elapsed time
+separately from the existing pip and npm caches.
+
 ### Accepted F14 experiment
 
 On 2026-10-16, the user accepted an experimental closure criterion for F14 in

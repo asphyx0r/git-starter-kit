@@ -154,11 +154,128 @@ class LocalInstallerTests(unittest.TestCase):
             parent = Path(temporary)
             opener, runner = mock.Mock(), mock.Mock()
             self.install(
-                parent / "chosen", dry_run=True, open_url=opener, run_command=runner
+                parent / "chosen",
+                dry_run=True,
+                open_url=opener,
+                run_command=runner,
+                archive_cache=parent / "cache",
             )
             self.assertEqual(list(parent.iterdir()), [])
             opener.assert_not_called()
             runner.assert_not_called()
+
+    def test_archive_cache_reuses_only_verified_private_copies(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cache = root / "cache"
+            options = {"archive_cache": cache, "local": False, "runner_temp": root}
+            self.install(root / "cold", **options)
+            (entry,) = cache.iterdir()
+            payload = (root / "cold/bin/shfmt").read_bytes()
+            self.assertEqual(entry.read_bytes(), payload)
+            opener = mock.Mock(side_effect=AssertionError("unexpected download"))
+            probe = mock.Mock(
+                return_value=subprocess.CompletedProcess([], 0, "v3.14.0\n", "")
+            )
+            with mock.patch.object(
+                self.installer, "_sha256", wraps=self.installer._sha256
+            ) as digest:
+                self.install(
+                    root / "warm", open_url=opener, run_command=probe, **options
+                )
+            opener.assert_not_called()
+            probe.assert_called_once()
+            digest.assert_called_once()
+            self.assertFalse(digest.call_args.args[0].is_relative_to(cache))
+            self.assertEqual((root / "warm/bin/shfmt").read_bytes(), payload)
+            self.assertEqual(entry.read_bytes(), payload)
+
+    def test_archive_cache_invalid_entries_are_never_replaced(self) -> None:
+        for defect in ("altered", "directory", "hardlink", "oversize", "reparse"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                cache = root / "cache"
+                self.install(root / "cold", archive_cache=cache)
+                (entry,) = cache.iterdir()
+                payload = entry.read_bytes()
+                if defect == "altered":
+                    entry.write_bytes(b"!" + payload[1:])
+                elif defect == "directory":
+                    entry.unlink()
+                    entry.mkdir()
+                elif defect == "hardlink":
+                    (root / "other").hardlink_to(entry)
+                elif defect == "oversize":
+                    entry.write_bytes(payload + b"x")
+                original = entry.lstat()
+                opener = mock.Mock(
+                    side_effect=lambda request, **_: FakeResponse(
+                        payload, request.full_url
+                    )
+                )
+                with (
+                    mock.patch.object(
+                        self.installer, "MAX_DOWNLOAD_BYTES", len(payload)
+                    ),
+                    mock.patch.object(
+                        self.installer,
+                        "_is_link",
+                        side_effect=lambda path: defect == "reparse" and path == entry,
+                    ),
+                ):
+                    self.install(root / "retry", archive_cache=cache, open_url=opener)
+                opener.assert_called_once()
+                self.assertEqual((root / "retry/bin/shfmt").read_bytes(), payload)
+                self.assertTrue(os.path.samestat(original, entry.lstat()))
+                if defect == "altered":
+                    self.assertEqual(entry.read_bytes(), b"!" + payload[1:])
+
+    def test_archive_cache_separates_platform_version_and_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cache = root / "cache"
+            record = self.registry["external"]["shfmt"]
+            options = {"archive_cache": cache, "local": False, "runner_temp": root}
+            self.install(root / "first", **options)
+            (entry,) = cache.iterdir()
+            payload = entry.read_bytes()
+            record["variants"]["windows-x64"]["sha256"] = record["sha256"]
+            opener = mock.Mock(
+                side_effect=lambda request, **_: FakeResponse(payload, request.full_url)
+            )
+            self.install(
+                root / "windows",
+                platform_name="windows-x64",
+                open_url=opener,
+                **options,
+            )
+            record["version"] = "3.15.0"
+            self.install(root / "updated", open_url=opener, **options)
+            self.assertEqual(opener.call_count, 2)
+            self.assertEqual(len(list(cache.iterdir())), 3)
+            self.assertTrue(
+                all(record["sha256"] in path.name for path in cache.iterdir())
+            )
+
+    def test_archive_cache_unavailable_or_outside_runner_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runner = root / "runner"
+            runner.mkdir()
+            blocked = runner / "file"
+            blocked.write_bytes(b"preserve")
+            for index, cache in enumerate(
+                (blocked, runner, root / "outside", runner / ".." / "outside")
+            ):
+                with self.subTest(cache=cache):
+                    target = runner / f"installed-{index}"
+                    self.install(
+                        target, local=False, runner_temp=runner, archive_cache=cache
+                    )
+                    self.assertTrue((target / "bin/shfmt").is_file())
+            self.assertEqual(blocked.read_bytes(), b"preserve")
+            self.assertFalse((root / "outside").exists())
+            self.assertEqual([p for p in runner.iterdir() if p.is_file()], [blocked])
 
     def test_local_roots_require_absent_target_and_existing_safe_parent(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -221,6 +338,7 @@ class LocalInstallerTests(unittest.TestCase):
                 self.installer.InstallerError, "symlink or junction"
             ):
                 self.install(link / "chosen", dry_run=True)
+            self.install(parent / "chosen", archive_cache=link)
             self.assertEqual(list(real.iterdir()), [])
 
     def test_ci_default_still_requires_runner_and_rejects_outside_roots_without_writes(
@@ -1078,6 +1196,8 @@ module._safe_urlopen = lambda *args, **kwargs: BlockedResponse()
                     platform,
                     "--install-root",
                     str(root),
+                    "--archive-cache",
+                    str(root.parent / "cache"),
                     "--tool",
                     "shfmt",
                 ],
@@ -1089,6 +1209,7 @@ module._safe_urlopen = lambda *args, **kwargs: BlockedResponse()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("dry-run", result.stdout)
             self.assertFalse(root.exists())
+            self.assertFalse((root.parent / "cache").exists())
             for flag in ("--help", "--version"):
                 result = subprocess.run(
                     arguments + [flag],

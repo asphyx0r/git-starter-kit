@@ -1679,7 +1679,7 @@ strictly below it. Explicit local mode uses a chosen root without `RUNNER_TEMP`.
 ```text
 usage: python tools/quality/install-external-tools.py \
   --platform {linux-x64,windows-x64} \
-  --install-root PATH \
+  --install-root PATH [--archive-cache PATH] \
   [--local] [--dry-run] [-v|--verbose] \
   [--tool {actionlint,shfmt,PSScriptAnalyzer,shellcheck,gitleaks}]
 ```
@@ -1694,6 +1694,15 @@ Subprocess deadlines contain child trees. Network downloads run in contained
 Python children with a 60-second deadline covering headers and body reads,
 a socket timeout and a 128 MiB size limit.
 Archives allow at most 10,000 entries and 512 MiB of expanded file data.
+
+For a manual experiment, `--archive-cache PATH` enables an optional archive
+directory separate from the installation root. In CI, place it strictly under
+`RUNNER_TEMP`. Use an existing parent directory. The cache key includes the
+tool, platform, version and pinned SHA-256. The installer copies a regular
+file into private staging, verifies its digest before extraction and still
+runs the version probe. Missing, unsafe, altered or unavailable entries fall
+back to the pinned download. The installer stores verified downloads without
+overwriting existing entries. Omit the option for the default uncached path.
 
 Selecting PSScriptAnalyzer, including through the default compatible-tool
 selection on either platform, requires `pwsh` with PowerShell 7.4.6 or newer.

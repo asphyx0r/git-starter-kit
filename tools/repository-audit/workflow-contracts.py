@@ -1363,7 +1363,21 @@ def repository_audit_contract(node_version: str) -> dict:
                     },
                     {
                         "shell": "bash",
-                        "run": "sha256:734ab6d73d005c92cd408a1a5bb6b7bac54d7c872060b00d2fb8c932abc01f0f",
+                        "run": "sha256:a39256518ff39638a4506e389b10c8116772db73703a12bbf4059d94bcfddc4f",
+                    },
+                    {
+                        "if": "env.QUALIFICATION_EXPERIMENT == 'true'",
+                        "continue-on-error": True,
+                        "uses": ACTION_REFS["upload-artifact"],
+                        "with": {
+                            "name": "quality-archives-linux-"
+                            "${{ hashFiles('tools/quality/versions.json') }}-"
+                            "${{ github.run_id }}-${{ github.run_attempt }}",
+                            "path": "${{ runner.temp }}/quality-archives",
+                            "compression-level": 0,
+                            "retention-days": 1,
+                            "if-no-files-found": "warn",
+                        },
                     },
                     {
                         "shell": "bash",
@@ -1478,7 +1492,21 @@ def repository_audit_contract(node_version: str) -> dict:
                     },
                     {
                         "shell": "pwsh",
-                        "run": "sha256:dd0f5ee141930a13f99b52ef6f6984e66aaf9b7ccc7cb170258f55395c1d1fdd",
+                        "run": "sha256:23b0fdd640e3c46b0c12dd36c5db3e7a1598f2d115c14fe9e2c09c4eca12131e",
+                    },
+                    {
+                        "if": "env.QUALIFICATION_EXPERIMENT == 'true'",
+                        "continue-on-error": True,
+                        "uses": ACTION_REFS["upload-artifact"],
+                        "with": {
+                            "name": "quality-archives-windows-"
+                            "${{ hashFiles('tools/quality/versions.json') }}-"
+                            "${{ github.run_id }}-${{ github.run_attempt }}",
+                            "path": "${{ runner.temp }}/quality-archives",
+                            "compression-level": 0,
+                            "retention-days": 1,
+                            "if-no-files-found": "warn",
+                        },
                     },
                     {
                         "shell": "bash",
@@ -1799,14 +1827,24 @@ def repository_audit_contract(node_version: str) -> dict:
                         "run": "sha256:f6ad64b84fa532d9c21ac2e01fcb1e436f9b96db90d57e60b523816c54d9d62a",
                     },
                     {
+                        "continue-on-error": True,
+                        "uses": ACTION_REFS["download-artifact"],
+                        "with": {
+                            "name": "quality-archives-${{ matrix.platform }}-"
+                            "${{ hashFiles('tools/quality/versions.json') }}-"
+                            "${{ github.run_id }}-${{ github.run_attempt }}",
+                            "path": "${{ runner.temp }}/quality-archives",
+                        },
+                    },
+                    {
                         "if": "matrix.platform == 'linux'",
                         "shell": "bash",
-                        "run": "sha256:a9940942eb7b522cb37ef4b2dea65698892e9871239c63ce6e5d53e908858606",
+                        "run": "sha256:8112c004fd10aa09dd46c7499f62a8070fd9ca107d2801b8ccfb132bd9a05ddf",
                     },
                     {
                         "if": "matrix.platform == 'windows'",
                         "shell": "pwsh",
-                        "run": "sha256:fa1715d8e6ba490f5e860ac8c3be55c981514777ef63346c251ad75ed2d826d7",
+                        "run": "sha256:a5ed8f2a29e3b605d916c64c7c4bc12a413ff0139db43a37d5677c7e89f691d5",
                     },
                     {
                         "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",

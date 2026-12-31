@@ -13,9 +13,140 @@ import unittest
 from unittest import mock
 
 import test_qualification as packets
+import yaml
 
 
 SCRIPT = Path(__file__).with_name("qualification_experiment.py")
+
+
+class ExperimentWorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = SCRIPT.parents[1] / ".github/workflows/repository-audit.yml"
+        cls.workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        cls.jobs = cls.workflow["jobs"]
+
+    def test_manual_experiment_receives_both_fresh_environments(self):
+        downloads = [
+            step["with"]["name"]
+            for step in self.jobs["qualification-experiment"]["steps"]
+            if step.get("uses", "").startswith("actions/download-artifact@")
+        ]
+        for job, platform in (
+            ("quality-linux", "linux"),
+            ("compatibility-windows", "windows"),
+        ):
+            with self.subTest(job=job):
+                (upload,) = [
+                    step
+                    for step in self.jobs[job]["steps"]
+                    if step.get("name") == "Upload fresh environment"
+                ]
+                self.assertTrue(upload["uses"].startswith("actions/upload-artifact@"))
+                self.assertEqual(
+                    upload["if"],
+                    "steps.scope.outputs.scope == 'source' && "
+                    "(needs.activation.outputs.producer == 'true' || "
+                    "needs.activation.outputs.consumer == 'true' || "
+                    "env.QUALIFICATION_EXPERIMENT == 'true')",
+                )
+                self.assertEqual(
+                    upload["with"]["path"],
+                    "${{ runner.temp }}/fresh/" + platform + ".json",
+                )
+                self.assertEqual(downloads.count(upload["with"]["name"]), 1)
+        self.assertEqual(
+            self.workflow["env"].get("QUALIFICATION_EXPERIMENT"),
+            "${{ github.repository == 'asphyx0r/git-starter-kit' && "
+            "github.event_name == 'workflow_dispatch' && inputs.qualification_experiment }}",
+        )
+
+    def test_verified_archives_are_optional_and_scoped_to_one_experiment(self):
+        platforms = {
+            "quality-linux-heavy": "linux",
+            "compatibility-windows-heavy": "windows",
+            "qualification-experiment": "${{ matrix.platform }}",
+        }
+        transfers = [
+            (job, index, step)
+            for job, definition in self.jobs.items()
+            for index, step in enumerate(definition["steps"])
+            if "quality-archives" in str(step.get("with", {}))
+        ]
+        self.assertCountEqual([job for job, _, _ in transfers], platforms)
+        for job, index, step in transfers:
+            with self.subTest(job=job):
+                settings = step["with"]
+                self.assertIs(step["continue-on-error"], True)
+                self.assertEqual(
+                    settings["path"], "${{ runner.temp }}/quality-archives"
+                )
+                self.assertEqual(
+                    settings["name"],
+                    f"quality-archives-{platforms[job]}-"
+                    "${{ hashFiles('tools/quality/versions.json') }}-"
+                    "${{ github.run_id }}-${{ github.run_attempt }}",
+                )
+                installs = [
+                    i
+                    for i, candidate in enumerate(self.jobs[job]["steps"])
+                    if "--archive-cache" in candidate.get("run", "")
+                ]
+                if job == "qualification-experiment":
+                    self.assertTrue(
+                        step["uses"].startswith("actions/download-artifact@")
+                    )
+                    self.assertEqual(set(settings), {"name", "path"})
+                    self.assertLess(index, min(installs))
+                else:
+                    self.assertTrue(step["uses"].startswith("actions/upload-artifact@"))
+                    self.assertEqual(
+                        step["if"], "env.QUALIFICATION_EXPERIMENT == 'true'"
+                    )
+                    self.assertEqual(settings["compression-level"], 0)
+                    self.assertEqual(settings["retention-days"], 1)
+                    self.assertGreater(index, max(installs))
+
+    def test_archive_cache_is_confined_to_measured_and_experimental_installers(self):
+        installations = []
+        for job, definition in self.jobs.items():
+            for step in definition["steps"]:
+                command = step.get("run", "")
+                if "--archive-cache" not in command:
+                    continue
+                self.assertEqual(command.count("--archive-cache"), 1)
+                self.assertIn("tools/quality/install-external-tools.py", command)
+                shell = step["shell"]
+                installations.append((job, shell))
+                temp = "$env:RUNNER_TEMP" if shell == "pwsh" else "$RUNNER_TEMP"
+                path = f'"{temp}/quality-archives"'
+                if job == "qualification-experiment":
+                    platform = "windows" if shell == "pwsh" else "linux"
+                    self.assertEqual(step["if"], f"matrix.platform == '{platform}'")
+                    self.assertIn(f"--archive-cache {path}", command)
+                elif shell == "pwsh":
+                    self.assertIn("$archiveArgs = @()", command)
+                    self.assertIn(
+                        "if ($env:QUALIFICATION_EXPERIMENT -eq 'true')", command
+                    )
+                    self.assertIn(f"@('--archive-cache', {path})", command)
+                    self.assertIn("@archiveArgs", command)
+                else:
+                    self.assertIn("archive_args=()", command)
+                    self.assertIn(
+                        'if [[ "${QUALIFICATION_EXPERIMENT:-}" == true ]]', command
+                    )
+                    self.assertIn(f"archive_args=(--archive-cache {path})", command)
+                    self.assertIn('"${archive_args[@]}"', command)
+        self.assertCountEqual(
+            installations,
+            [
+                ("quality-linux-heavy", "bash"),
+                ("compatibility-windows-heavy", "pwsh"),
+                ("qualification-experiment", "bash"),
+                ("qualification-experiment", "pwsh"),
+            ],
+        )
 
 
 class ExperimentTests(unittest.TestCase):
