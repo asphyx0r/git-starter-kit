@@ -798,12 +798,12 @@ done
 
 unknown_output="${test_temp}/unknown.out"
 unknown_error="${test_temp}/unknown.err"
-if (
-  cd "${outside_root}"
+unknown_status=0
+(
+  cd "${outside_root}" || exit
   bash "${dispatcher}" unknown >"${unknown_output}" 2>"${unknown_error}"
-); then
-  fail "unknown mode returned success"
-fi
+) || unknown_status=$?
+((unknown_status == 1)) || fail "unknown mode returned ${unknown_status}, expected 1"
 if [[ -s "${unknown_output}" ]]; then
   sed 's/^/  /' "${unknown_output}" >&2
   fail "unknown mode wrote usage to standard output"
@@ -2066,27 +2066,38 @@ hook_output="${test_temp}/hook.out"
 (
   # shellcheck disable=SC1090
   source "${dispatcher}"
+  resolve_validation_scope() { fail "hook dispatch resolved the validation scope"; }
   run_hook_pre_commit() {
     printf 'pre-commit|%s|%s|%s\n' "$#" "${1:-}" "${2:-}"
   }
   run_hook_commit_msg() {
     printf 'commit-msg|%s|%s|%s\n' "$#" "${1:-}" "${2:-}"
+    return 17
   }
   run_hook_pre_push() {
     printf 'pre-push|%s|%s|%s\n' "$#" "${1:-}" "${2:-}"
+    cat
+    return 23
   }
-  main hook-pre-commit "value with spaces" second
-  main hook-commit-msg "value with spaces" second
-  main hook-pre-push "value with spaces" second
+  for hook in pre-commit commit-msg pre-push; do
+    hook_status=0
+    main "hook-${hook}" "value with spaces" second <<<$'first ref\nsecond ref' || hook_status=$?
+    printf 'status|%s\n' "${hook_status}"
+  done
 ) >"${hook_output}"
 cat >"${test_temp}/hook.expected" <<'HOOKS'
 pre-commit|2|value with spaces|second
+status|0
 commit-msg|2|value with spaces|second
+status|17
 pre-push|2|value with spaces|second
+first ref
+second ref
+status|23
 HOOKS
 if ! cmp -s "${test_temp}/hook.expected" "${hook_output}"; then
   diff -u "${test_temp}/hook.expected" "${hook_output}" >&2 || true
-  fail "hook profile arguments were not forwarded exactly"
+  fail "hook dispatch changed arguments, standard input or exit status"
 fi
 
 missing_fixture="${test_temp}/module-missing/tools"

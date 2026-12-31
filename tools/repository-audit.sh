@@ -141,19 +141,22 @@ main() {
 
   initialize_repository_root || return
 
-  local validation_scope
-  if [[ "${mode}" == hook-pre-push ]]; then
-    run_hook_pre_push "$@"
-    return
-  fi
-  if [[ "${mode}" == hook-pre-commit ]]; then
+  case "${mode}" in
+  hook-pre-commit)
     run_hook_pre_commit "$@"
     return
-  fi
-  if [[ "${mode}" == hook-commit-msg ]]; then
+    ;;
+  hook-commit-msg)
     run_hook_commit_msg "$@"
     return
-  fi
+    ;;
+  hook-pre-push)
+    run_hook_pre_push "$@"
+    return
+    ;;
+  esac
+
+  local validation_scope
   validation_scope="$(resolve_validation_scope)" || return
   printf 'Core validation scope: %s\n' "${validation_scope}"
 
@@ -188,15 +191,6 @@ main() {
     ;;
   powershell-static)
     run_powershell_static || return
-    ;;
-  hook-pre-commit)
-    run_hook_pre_commit "$@"
-    ;;
-  hook-commit-msg)
-    run_hook_commit_msg "$@"
-    ;;
-  hook-pre-push)
-    run_hook_pre_push "$@"
     ;;
   esac
   case "${mode}" in
