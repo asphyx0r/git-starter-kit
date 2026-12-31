@@ -367,6 +367,19 @@ RUFF_VERSION
   printf '%s\n' 'PASS: actual selected runtime fails before lint without index mutation'
 
   git reset -q --hard HEAD
+  printf 'isolated release pin\n' >tools/release-artifacts-requirements.txt
+  git add tools/release-artifacts-requirements.txt
+  printf 'unstaged pin\n' >tools/release-artifacts-requirements.txt
+  (
+    run_hook_quality_declarations() {
+      cat "$1/tools/release-artifacts-requirements.txt" >"${test_temp}/release-pin"
+    }
+    run_hook_pre_commit
+    grep -Fxq 'isolated release pin' "${test_temp}/release-pin" ||
+      fail 'secondary lock did not select its indexed declarations'
+  )
+
+  git reset -q --hard HEAD
   printf '\n# staged-quality-marker\n' >>tools/quality/requirements.in
   git add tools/quality/requirements.in
   printf 'invalid unstaged pin\n' >>tools/quality/requirements.in

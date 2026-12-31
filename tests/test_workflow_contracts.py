@@ -102,6 +102,76 @@ class WorkflowContractTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def run_pin_preflight(self, root):
+        return subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-B",
+                str(VALIDATOR),
+                "--action-pins-only",
+                "--repository-root",
+                str(root),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    def test_action_pins_only_accepts_current_presentations_without_dependencies(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workflows = root / ".github/workflows"
+            shutil.copytree(ROOT / ".github/workflows", workflows)
+            path = workflows / "release-artifacts.yml"
+            expected = self.validator.ACTION_REFS["checkout"]
+            content = path.read_text(encoding="utf-8")
+            path.write_text(
+                "# uses: actions/checkout@ignored\n"
+                + content.replace(
+                    f"uses: {expected}", f"'uses': \"{expected}\" # pinned"
+                ),
+                encoding="utf-8",
+            )
+            result = self.run_pin_preflight(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.validate("release-artifacts", self.validator.load_workflow(path))
+
+    def test_action_pins_only_reports_reviewed_and_changed_refs_for_all_workflows(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workflows = root / ".github/workflows"
+            shutil.copytree(ROOT / ".github/workflows", workflows)
+            changed = "a" * 40
+            expected_refs = {}
+            for name in (*WORKFLOWS, "historical-release-repair"):
+                path = workflows / f"{name}.yml"
+                action = "setup-python" if name == "agent-rules-update" else "checkout"
+                expected = self.validator.ACTION_REFS[action]
+                content = path.read_text(encoding="utf-8")
+                self.assertIn(expected, content)
+                expected_refs[path.name] = expected
+                path.write_text(
+                    content.replace(expected, f"actions/{action}@{changed}", 1),
+                    encoding="utf-8",
+                )
+            result = self.run_pin_preflight(root)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            for filename, expected in expected_refs.items():
+                with self.subTest(filename=filename):
+                    self.assertIn(filename, result.stderr)
+                    self.assertIn(expected, result.stderr)
+            self.assertIn(changed, result.stderr)
+            self.assertIn("ACTION_REFS", result.stderr)
+            self.assertIn("synchroniz", result.stderr.lower())
+            with self.assertRaises(self.validator.ContractError):
+                self.validate(
+                    "release-artifacts",
+                    self.validator.load_workflow(workflows / "release-artifacts.yml"),
+                )
+
     def setUp(self):
         if self._testMethodName == "test_cli_accepts_current_workflows":
             return
@@ -714,6 +784,7 @@ class WorkflowContractTests(unittest.TestCase):
             **dict.fromkeys(step["env"], "success"),
             "DECISION": "full",
             "SCOPE": "source",
+            "WINDOWS_SCOPE": "source",
         }
         for selected in step["env"]:
             for failure in ("failure", "cancelled", "skipped", ""):

@@ -74,7 +74,7 @@ def copy_quality_configuration(destination: Path) -> None:
         QUALITY_ROOT,
         destination,
         ignore=shutil.ignore_patterns(
-            ".mypy_cache", ".ruff_cache", "__pycache__", "node_modules"
+            ".mypy_cache", ".ruff_cache", "__pycache__", "external", "node_modules"
         ),
     )
 
@@ -213,6 +213,70 @@ class QualityToolchainTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("quality versions: declarations match", result.stdout)
+
+    def test_python_locks_require_release_declarations_only_in_source(self) -> None:
+        checker = load_script_module(
+            QUALITY_ROOT / "check-versions.py", "source_lock_checker"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            quality = Path(directory) / "quality"
+            copy_quality_configuration(quality)
+            self.assertEqual(checker.check_declarations(quality), [])
+            for marker in ("build-release-package.ps1", "starter-kit-manifest.py"):
+                with self.subTest(marker=marker):
+                    source_file = quality.parent / marker
+                    source_file.touch()
+                    self.assertIn(
+                        "release-artifacts-requirements.txt: required for source releases",
+                        checker.check_declarations(quality),
+                    )
+                    source_file.unlink()
+
+    def test_python_locks_reject_independent_pin_and_hash_drift(self) -> None:
+        checker = load_script_module(
+            QUALITY_ROOT / "check-versions.py", "shared_lock_checker"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            quality = Path(directory) / "quality"
+            copy_quality_configuration(quality)
+            release = quality.parent / "release-artifacts-requirements.txt"
+            shutil.copyfile(QUALITY_ROOT.parent / release.name, release)
+            self.assertEqual(checker.check_declarations(quality), [])
+            direct = quality / "requirements.in"
+            registry = quality / "versions.json"
+            lock = quality / "requirements.lock"
+            release_text = release.read_text(encoding="utf-8")
+            digest = re.findall(r"--hash=sha256:([a-f0-9]{64})", release_text)[0]
+            arrow = re.findall(r"arrow==[\d.]+", release_text)[0]
+            ruff = DECLARED_PYTHON_REQUIREMENTS["ruff"]
+            drift = "requirements.in: expected direct requirement ruff"
+            for path, original, changed, diagnostic in (
+                (registry, f'"ruff": "{ruff}"', '"ruff": "0.0.0"', drift),
+                (direct, f"ruff=={ruff}", "ruff==0.0.0", drift),
+                (lock, f"ruff=={ruff}", "ruff==0.0.0", "ruff expected"),
+                (
+                    release,
+                    "jsonschema[format]==",
+                    "jsonschema==",
+                    "expected jsonschema[format]",
+                ),
+                (release, "arrow==", "unknown==", "unknown missing"),
+                (release, arrow, "arrow==0.0.0", "arrow version differs"),
+                (lock, arrow, "arrow==0.0.0", "arrow version differs"),
+                (release, digest, "0" * 64, "arrow hashes differ"),
+                (lock, digest, "0" * 64, "arrow hashes differ"),
+            ):
+                with self.subTest(path=path.name, diagnostic=diagnostic):
+                    content = path.read_text(encoding="utf-8")
+                    self.assertIn(original, content)
+                    path.write_text(
+                        content.replace(original, changed, 1), encoding="utf-8"
+                    )
+                    try:
+                        errors = checker.check_declarations(quality)
+                        self.assertIn(diagnostic, "\n".join(errors))
+                    finally:
+                        path.write_text(content, encoding="utf-8")
 
     def test_requirement_parsers_reject_unsupported_and_duplicate_lines(self) -> None:
         checker = load_script_module(
@@ -412,7 +476,8 @@ class QualityToolchainTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 1)
         self.assertIn("markdownlint-cli2", result.stderr)
-        self.assertIn("expected 0.23.3", result.stderr)
+        expected = DECLARED_NODE_REQUIREMENTS["markdownlint-cli2"]
+        self.assertIn(f"expected {expected}, found 0.22.0", result.stderr)
 
     def test_declaration_checker_rejects_node_runtime_drift(self) -> None:
         def mutate_engine(quality_root: Path) -> None:
@@ -427,6 +492,60 @@ class QualityToolchainTests(unittest.TestCase):
             mutate_engine,
             "package.json: node engine expected >=22.12.0",
         )
+
+    def test_declaration_checker_tracks_npm_updates(self) -> None:
+        checker = load_script_module(
+            QUALITY_ROOT / "check-versions.py", "quality_versions_npm_updates"
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            quality_copy = Path(temporary_directory) / "quality"
+            copy_quality_configuration(quality_copy)
+            package_path = quality_copy / "package.json"
+            package = json.loads(package_path.read_text(encoding="utf-8"))
+            lock_path = quality_copy / "package-lock.json"
+            lock = json.loads(lock_path.read_text(encoding="utf-8"))
+            packages = lock["packages"]
+            package["devDependencies"]["markdownlint-cli2"] = "0.99.0"
+            packages[""]["devDependencies"]["markdownlint-cli2"] = "0.99.0"
+            package["overrides"]["smol-toml"] = "1.99.0"
+            package_path.write_text(json.dumps(package), encoding="utf-8")
+            for name, version in (
+                ("markdownlint-cli2", "0.99.0"),
+                ("smol-toml", "1.99.0"),
+                ("ansi-regex", "6.99.0"),
+            ):
+                record = packages[f"node_modules/{name}"]
+                record["version"] = version
+                record["resolved"] = (
+                    f"https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"
+                )
+            lock_path.write_text(json.dumps(lock), encoding="utf-8")
+
+            errors = checker.check_declarations(quality_copy)
+            direct = DECLARED_NODE_REQUIREMENTS["markdownlint-cli2"]
+            override = DECLARED_NODE_OVERRIDES["smol-toml"]
+            self.assertCountEqual(
+                errors,
+                [
+                    "package.json: devDependencies differ from versions.json: "
+                    f"markdownlint-cli2 expected {direct}, found 0.99.0",
+                    "package-lock.json: root dependencies differ from versions.json: "
+                    f"markdownlint-cli2 expected {direct}, found 0.99.0",
+                    f"package-lock.json: markdownlint-cli2 expected {direct}, "
+                    "found 0.99.0 at node_modules/markdownlint-cli2 (versions.json)",
+                    "package.json: overrides differ from versions.json: "
+                    f"smol-toml expected {override}, found 1.99.0",
+                    f"package-lock.json: smol-toml override expected {override}, "
+                    "found 1.99.0 at node_modules/smol-toml (versions.json)",
+                ],
+            )
+
+            registry_path = quality_copy / "versions.json"
+            registry = json.loads(registry_path.read_text(encoding="utf-8"))
+            registry["node"] = package["devDependencies"]
+            registry["nodeOverrides"] = package["overrides"]
+            registry_path.write_text(json.dumps(registry), encoding="utf-8")
+            self.assertEqual(checker.check_declarations(quality_copy), [])
 
     def test_declaration_checker_rejects_undeclared_npm_overrides(self) -> None:
         def mutate_override(quality_root: Path) -> None:
@@ -459,7 +578,9 @@ class QualityToolchainTests(unittest.TestCase):
             lock_path.write_text(json.dumps(lock), encoding="utf-8")
 
         self.check_mutated_quality(
-            mutate_override, "package-lock.json: smol-toml override expected 1.9.1"
+            mutate_override,
+            "package-lock.json: smol-toml override expected 1.9.1, "
+            "found 1.8.0 at node_modules/nested/node_modules/smol-toml",
         )
 
     def test_declaration_checker_rejects_lock_and_policy_mutations(self) -> None:
@@ -806,8 +927,12 @@ class QualityToolchainTests(unittest.TestCase):
                 f"requirements.in: ruff expected {ruff_version}, found None",
                 "requirements.in: unexpected expected None, found 9.9.9",
                 "package-lock.json: node engine expected >=22.12.0",
-                "package-lock.json: root dependencies differ from versions.json",
-                ("package-lock.json: markdownlint-cli2 expected 0.23.3, found 0.0.0"),
+                "package-lock.json: root dependencies differ from versions.json: "
+                "markdownlint-cli2 expected "
+                f"{DECLARED_NODE_REQUIREMENTS['markdownlint-cli2']}, found 0.0.0",
+                "package-lock.json: markdownlint-cli2 expected "
+                f"{DECLARED_NODE_REQUIREMENTS['markdownlint-cli2']}, found 0.0.0 "
+                "at node_modules/markdownlint-cli2 (versions.json)",
                 "pyproject.toml: coverage threshold expected 85, found 84",
             ],
         )

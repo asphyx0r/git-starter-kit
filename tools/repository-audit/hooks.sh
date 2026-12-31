@@ -627,7 +627,7 @@ run_hook_pre_commit() (
     tools/*.py | tools/quality/* | tools/repository-audit.sh | tools/repository-audit/* | \
       .githooks/* | .gitleaks.toml | .gitleaksignore | .betterleaks.toml | \
       .codespellrc | commitlint.config.cjs | .markdownlint* | */.markdownlint* | \
-      .starter-kit-project.json | _starter-kit-files.json)
+      .starter-kit-project.json | _starter-kit-files.json | tools/release-artifacts-requirements.txt)
       full_snapshot=true
       ;;
     esac
@@ -636,7 +636,7 @@ run_hook_pre_commit() (
       required_configuration_paths+=("${staged_file}")
       run_quality_declarations=true
       ;;
-    tools/quality/*)
+    tools/quality/* | tools/release-artifacts-requirements.txt)
       run_quality_declarations=true
       ;;
     .codespellrc)
@@ -695,6 +695,8 @@ run_hook_pre_commit() (
     local -a export_configs=(.gitleaks.toml .gitleaksignore tools/quality/versions.json
       tools/quality/check-versions.py tools/quality/install-external-tools.py
       tools/process_runner.py tools/quality/requirements.in tools/quality/requirements.lock
+      tools/release-artifacts-requirements.txt tools/starter-kit-manifest.py
+      tools/build-release-package.ps1
       tools/quality/package.json tools/quality/package-lock.json tools/quality/pyproject.toml)
     if ((${#markdown_paths[@]} > 0)); then
       export_configs+=(.gitignore '**/.gitignore' '.markdownlint*' '**/.markdownlint*')

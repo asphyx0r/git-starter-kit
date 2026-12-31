@@ -15,54 +15,62 @@ import importlib
 import json
 import re
 import sys
+from functools import cache
 from pathlib import Path
 from typing import Any
-
-yaml = importlib.import_module("yaml")
 
 
 class ContractError(ValueError):
     """A workflow violates its security or functional contract."""
 
 
-SafeLoader: Any = yaml.SafeLoader
+@cache
+def workflow_yaml() -> tuple[Any, Any]:
+    """Load PyYAML only for full workflow validation."""
+    try:
+        yaml = importlib.import_module("yaml")
+    except ModuleNotFoundError as error:
+        raise ContractError("full workflow validation requires PyYAML") from error
+    SafeLoader: Any = yaml.SafeLoader
 
+    class UniqueKeyLoader(SafeLoader):
+        """Safe YAML loader that rejects ambiguous duplicate mapping keys."""
 
-class UniqueKeyLoader(SafeLoader):
-    """Safe YAML loader that rejects ambiguous duplicate mapping keys."""
+        def construct_mapping(self, node: Any, deep: bool = False) -> dict:
+            result = {}
+            for key_node, value_node in node.value:
+                key = self.construct_object(key_node, deep=deep)
+                if not isinstance(key, (str, int, float, bool, type(None))):
+                    raise ContractError("mapping keys must be scalar")
+                if key in result:
+                    raise ContractError(
+                        f"duplicate mapping key {key!r} at line {key_node.start_mark.line + 1}"
+                    )
+                result[key] = self.construct_object(value_node, deep=deep)
+            return result
 
-    def construct_mapping(self, node: Any, deep: bool = False) -> dict:
-        result = {}
-        for key_node, value_node in node.value:
-            key = self.construct_object(key_node, deep=deep)
-            if not isinstance(key, (str, int, float, bool, type(None))):
-                raise ContractError("mapping keys must be scalar")
-            if key in result:
-                raise ContractError(
-                    f"duplicate mapping key {key!r} at line {key_node.start_mark.line + 1}"
-                )
-            result[key] = self.construct_object(value_node, deep=deep)
-        return result
-
-
-# GitHub Actions uses YAML 1.2 booleans: an unquoted `on` remains an event key.
-UniqueKeyLoader.yaml_implicit_resolvers = {
-    key: [
-        (tag, pattern) for tag, pattern in resolvers if tag != "tag:yaml.org,2002:bool"
-    ]
-    for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
-}
-UniqueKeyLoader.add_implicit_resolver(
-    "tag:yaml.org,2002:bool",
-    re.compile(r"^(?:true|false|True|False|TRUE|FALSE)$"),
-    list("tTfF"),
-)
+    # GitHub Actions uses YAML 1.2 booleans: an unquoted `on` remains an event key.
+    UniqueKeyLoader.yaml_implicit_resolvers = {
+        key: [
+            (tag, pattern)
+            for tag, pattern in resolvers
+            if tag != "tag:yaml.org,2002:bool"
+        ]
+        for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+    UniqueKeyLoader.add_implicit_resolver(
+        "tag:yaml.org,2002:bool",
+        re.compile(r"^(?:true|false|True|False|TRUE|FALSE)$"),
+        list("tTfF"),
+    )
+    return yaml, UniqueKeyLoader
 
 
 def load_workflow(path: Path) -> dict[str, Any]:
     """Read a workflow once, without YAML object construction or duplicate keys."""
+    yaml, loader = workflow_yaml()
     try:
-        value = yaml.load(path.read_text(encoding="utf-8-sig"), Loader=UniqueKeyLoader)
+        value = yaml.load(path.read_text(encoding="utf-8-sig"), Loader=loader)
     except (OSError, UnicodeError, yaml.YAMLError, ValueError) as error:
         raise ContractError(f"{path}: {error}") from error
     if not isinstance(value, dict):
@@ -298,6 +306,35 @@ CACHE_ACTIONS = {
     ACTION_REFS["setup-python"]: "pip",
     ACTION_REFS["setup-node"]: "npm",
 }
+
+ACTION_PIN = re.compile(
+    r"""^[ \t]*(?:-[ \t]+)?(?:uses|"uses"|'uses')[ \t]*:[ \t]*"""
+    r"""(?:[>|][+-]?[ \t]*(?:#[^\n]*)?\n[ \t]+)?"""
+    r"""(?P<quote>["']?)(?P<action>[\w.-]+/[\w./-]+)(?P<ref>@[\w./-]*)?"""
+    r"""(?P=quote)[ \t]*(?:#[^\n]*)?$""",
+    re.MULTILINE,
+)
+
+
+def validate_action_pins(paths: list[Path]) -> None:
+    """Diagnose literal uses lines early. Full YAML validation remains mandatory."""
+    pins = {value.partition("@")[0]: value for value in ACTION_REFS.values()}
+    errors = []
+    for path in paths:
+        text = path.read_text(encoding="utf-8-sig")
+        for match in ACTION_PIN.finditer(text):
+            action_name = match["action"]
+            actual = action_name + (match["ref"] or "")
+            expected = pins.get(action_name, "an action declared in ACTION_REFS")
+            if actual != expected:
+                line = text.count("\n", 0, match.start("action")) + 1
+                errors.append(f"{path}:{line}: found {actual}, expected {expected}")
+    if errors:
+        errors.append(
+            "Review the action revision and synchronize the workflow references "
+            "with ACTION_REFS in tools/repository-audit/workflow-contracts.py."
+        )
+        raise ContractError("\n".join(errors))
 
 
 # Seal normalized execution, retaining the workflow/job/step role for review.
@@ -819,6 +856,30 @@ def repository_audit_contract(node_version: str) -> dict:
                         "env": {"EVENT_NAME": "${{ github.event_name }}"},
                         "run": "sha256:bfde8d77e709627edd96a2a0452d069e083bc08d7fe3990bd3d441de6c862e94",
                         "if": "steps.resolve.outputs.trusted_sha != ''",
+                    },
+                    {
+                        **checkout(
+                            **{
+                                "fetch-depth": 1,
+                                "ref": "${{ github.event.pull_request.head.sha || github.sha }}",
+                            }
+                        ),
+                        "id": "dependency_source",
+                        "if": "github.repository == 'asphyx0r/git-starter-kit' && "
+                        "steps.resolve.outputs.enabled == 'true' && "
+                        "((github.event_name == 'push' && github.ref_type == 'branch' && "
+                        "startsWith(github.ref_name, 'dependabot/')) || "
+                        "(github.event_name == 'pull_request' && "
+                        "github.event.pull_request.head.repo.full_name == github.repository && "
+                        "startsWith(github.head_ref, 'dependabot/')))",
+                    },
+                    {
+                        "if": "steps.dependency_source.outcome == 'success'",
+                        "shell": "bash",
+                        "env": {
+                            "AUDIT_COMMIT_SHA": "${{ github.event.pull_request.head.sha || github.sha }}"
+                        },
+                        "run": "sha256:2b5c64b228fc873f30cc7f01760282ce6502b09202a43c3b057fcbb539c121cf",
                     },
                     {
                         "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
@@ -2034,7 +2095,13 @@ def applicable_workflows(repository_root: Path) -> tuple[str, ...]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workflow", choices=tuple(CONTRACTS))
+    historical = "historical-release-repair"
+    parser.add_argument("--workflow", choices=(*CONTRACTS, historical))
+    parser.add_argument(
+        "--action-pins-only",
+        action="store_true",
+        help="Diagnose literal action pins before installing YAML dependencies.",
+    )
     parser.add_argument("--path", type=Path, help="Path of the selected workflow")
     parser.add_argument(
         "--repository-root", type=Path, default=Path(__file__).resolve().parents[2]
@@ -2043,19 +2110,29 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.path and not args.workflow:
         parser.error("--path requires --workflow")
+    if args.workflow == historical and not args.action_pins_only:
+        parser.error("historical-release-repair requires --action-pins-only")
     try:
-        registry = json.loads(
-            (
-                args.versions or args.repository_root / "tools/quality/versions.json"
-            ).read_text(encoding="utf-8")
-        )
         selected = (
             (args.workflow,)
             if args.workflow
             else applicable_workflows(args.repository_root)
         )
+        directory = args.repository_root / ".github/workflows"
+        if args.action_pins_only:
+            if not args.workflow and (directory / f"{historical}.yml").exists():
+                selected += (historical,)
+            validate_action_pins(
+                [args.path or directory / f"{name}.yml" for name in selected]
+            )
+            return 0
+        registry = json.loads(
+            (
+                args.versions or args.repository_root / "tools/quality/versions.json"
+            ).read_text(encoding="utf-8")
+        )
         for name in selected:
-            path = args.path or args.repository_root / f".github/workflows/{name}.yml"
+            path = args.path or directory / f"{name}.yml"
             validate_workflow(name, load_workflow(path), registry)
     except (ContractError, OSError, UnicodeError, json.JSONDecodeError) as error:
         print(f"workflow contracts: {error}", file=sys.stderr)

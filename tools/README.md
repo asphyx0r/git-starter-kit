@@ -1533,49 +1533,72 @@ python -B tools/quality/check-versions.py --runtime --tool ruff --tool mypy
 
 ### Updating dependency pins
 
-Treat a Dependabot proposal as incomplete until the registry, direct
-declarations and related locks agree. Complete those files together and retain
-the drift check; do not relax it to accept an isolated version bump. A passing
-declaration check is followed by clean installations, runtime checks, dependency
-audits and the existing full CI qualification.
+Review each Dependabot proposal in a clean checkout of the canonical
+repository. Confirm the upstream source, target version and expected changes.
+Complete the matching steps below in the same pull request, then run the
+shared checks. Run commands from the repository root.
 
-Prepare Dependabot proposals as complete changes before merging: update each
-direct requirement and its entry in `quality/versions.json` together, then
-regenerate the affected lock. The version checker deliberately rejects an
-incomplete proposal; keep that blocking check enabled.
+**GitHub Actions.** Verify the full 40-character commit SHA against the
+upstream release. Update every affected `uses` in `.github/workflows/` and
+the corresponding `ACTION_REFS` entry in
+`tools/repository-audit/workflow-contracts.py` together. Keep the existing
+permissions, guards and contract checks.
 
-For Python, activate a disposable Python 3.11 virtual environment outside the
-checkout and install the pinned lock generator shown below. Keep the existing
-lock file to retain other pinned versions, then run its recorded command. The
-generator environment is separate from the locked quality runtime. Keep Click
-pinned with the generator so its recorded command does not add an unused
-`--no-index` option:
+**Python.** Match direct pins in `tools/quality/requirements.in` to `python`
+in `tools/quality/versions.json`, including extras. Keep the current lock to
+preserve unrelated pins. In a disposable Python 3.11 virtual environment
+outside the checkout, use the pinned generator and Click version below.
+For a transitive update, add `--upgrade-package 'NAME==VERSION'` to
+`pip-compile` with the reviewed package and version. Avoid a general upgrade.
 
 ```bash
 python -m pip install "pip-tools==7.6.1" "click==8.2.1"
 pip-compile --allow-unsafe --generate-hashes \
   --output-file=tools/quality/requirements.lock --strip-extras \
   tools/quality/requirements.in
-python tools/quality/check-versions.py
 ```
 
-For npm, update the selected exact version in `quality/package.json` and the
-registry, regenerate `quality/package-lock.json` without a general dependency
-upgrade, then verify a clean installation and its advisories:
+Keep the hashed pip pin required by pip-api. If the `jsonschema[format]`
+dependency tree changes, update the minimal set in
+`tools/release-artifacts-requirements.txt`. Copy each shared version and its
+complete set of SHA-256 hashes from `tools/quality/requirements.lock`.
+Verify a clean installation of the release lock in a separate empty
+environment.
 
 ```bash
-npm ci --ignore-scripts --prefix tools/quality
-python tools/quality/npm-security.py audit
-python tools/quality/check-versions.py
+python -m pip install --require-hashes -r tools/release-artifacts-requirements.txt
 ```
 
-Use exact `nodeOverrides` entries in the registry for transitive npm pins;
-`package.json` overrides and every matching lock entry must agree. The Python
-lock generator's `--allow-unsafe` includes a hashed pip pin required by pip-api;
-installation continues to require hashes for every dependency.
+**npm.** Match exact `devDependencies` and `overrides` in
+`tools/quality/package.json` to `node` and `nodeOverrides` respectively in
+`tools/quality/versions.json`. For a transitive pin, check every occurrence,
+including nested packages. Regenerate `tools/quality/package-lock.json` from
+the existing lock and reject unrelated changes, missing integrity digests or
+resolved URLs outside `https://registry.npmjs.org/`.
 
-The Linux CI job requires the npm audit and audits of both Python locks to
-succeed. All high or critical npm findings and audit errors block integration.
+```bash
+npm install --package-lock-only --ignore-scripts --prefix tools/quality \
+  --registry=https://registry.npmjs.org/
+```
+
+**Shared checks.** Review the diff, then use a fresh quality environment
+with the required external tools available. Keep it separate from the lock
+generator and release environments.
+
+```bash
+python -B tools/quality/check-versions.py
+python -m pip install --require-hashes -r tools/quality/requirements.lock
+npm ci --ignore-scripts --prefix tools/quality
+python -B tools/quality/check-versions.py --runtime
+python -B tools/repository-audit/workflow-contracts.py
+python -B -m unittest discover -s tests -p test_release_artifacts.py \
+  -k ReleaseDependencyTests
+python tools/quality/npm-security.py audit
+```
+
+Run both [Python lock audits](#qualitynpm-securitypy) using a disposable
+cache. Stop on any failed check, Python vulnerability, high or critical npm
+finding, or audit error. Require the full CI qualification before merging.
 
 ## quality/npm-security.py
 

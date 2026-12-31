@@ -83,6 +83,28 @@ jobs:
             --automation releasePreflight --event "$EVENT_NAME" >> "$GITHUB_OUTPUT"
         if: steps.resolve.outputs.trusted_sha != ''
         name: Read activation before dependencies and credentials
+      - name: Check out internal dependency update
+        id: dependency_source
+        if: github.repository == 'asphyx0r/git-starter-kit' && steps.resolve.outputs.enabled == 'true' &&
+          ((github.event_name == 'push' && github.ref_type == 'branch' && startsWith(github.ref_name, 'dependabot/')) ||
+          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+          startsWith(github.head_ref, 'dependabot/')))
+        # actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check dependency update consistency
+        if: steps.dependency_source.outcome == 'success'
+        shell: bash
+        env:
+          AUDIT_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$AUDIT_COMMIT_SHA"
+          python3 -B -S tools/quality/check-versions.py
+          python3 -B -S tools/repository-audit/workflow-contracts.py --repository-root . --action-pins-only
       - name: Check out candidate source without changing activation
         # actions/checkout@v7.0.1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

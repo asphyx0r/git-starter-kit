@@ -41,6 +41,41 @@ class QualificationWorkflowTests(unittest.TestCase):
             timeout=30,
         )
 
+    def test_dependency_preflight_stops_drift_before_hosted_installations(self):
+        source = self.step("activation", "Check out internal dependency update")
+        check = self.step("activation", "Check dependency update consistency")
+        self.assertIn("github.event.pull_request.head.repo.full_name", source["if"])
+        self.assertIn("dependabot/", source["if"])
+        self.assertIs(source["with"]["persist-credentials"], False)
+        self.assertEqual(check["if"], "steps.dependency_source.outcome == 'success'")
+        self.assertNotIn("GH_TOKEN", check["env"])
+        self.assertFalse(check.get("continue-on-error"))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ("tools/quality", "tools/repository-audit"):
+                (root / name).mkdir(parents=True)
+            versions = root / "tools/quality/check-versions.py"
+            pins = root / "tools/repository-audit/workflow-contracts.py"
+            command = dict(check)
+            command["run"] = command["run"].replace(
+                "python3", '"' + sys.executable.replace("\\", "/") + '"'
+            )
+            sha = "1" * 40
+            command["run"] = f"git() {{ echo {sha}; }}\n" + command["run"]
+            for revision, declarations, actions, expected in (
+                ("0" * 40, 0, 0, 1),
+                (sha, 12, 0, 12),
+                (sha, 0, 13, 13),
+                (sha, 0, 0, 0),
+            ):
+                versions.write_text(f"raise SystemExit({declarations})")
+                pins.write_text(
+                    "import sys\nassert '--action-pins-only' in sys.argv\n"
+                    f"raise SystemExit({actions})"
+                )
+                result = self.run_step(command, root, {"AUDIT_COMMIT_SHA": revision})
+                self.assertEqual(result.returncode, expected, result.stderr)
+
     def reuse_prefilter(self, environment):
         self.assertIn(
             "VERIFY_REUSE", self.workflow["jobs"]["qualification"].get("env", {})
