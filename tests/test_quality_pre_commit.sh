@@ -4,6 +4,9 @@
 # shellcheck disable=SC2329,SC2031
 set -euo pipefail
 
+# These fixtures select specific executable versions through PATH.
+unset VIRTUAL_ENV
+
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source_root="$(git -C "${script_dir}" rev-parse --show-toplevel)"
 test_temp="$(mktemp -d "${TMPDIR:-/tmp}/quality-pre-commit.XXXXXX")"
@@ -73,6 +76,105 @@ git worktree add -q --detach "${linked_fixture}" HEAD
     fail 'linked-worktree hook resolved the tools directory as repository root'
 )
 git worktree remove "${linked_fixture}"
+
+run_index_inventory_checks() (
+  local inventory_fixture="${test_temp}/inventory repository"
+  local diff_log="${test_temp}/diff.log" diff_status=0 snapshot=partial
+  local renamed='--name [1] with spaces.md'
+  if [[ "${1:-}" != --windows ]]; then
+    renamed=$'--name [1] with spaces\tand\nnewline.md'
+  fi
+  git clone -q --no-hardlinks "${repository_root}" "${inventory_fixture}"
+  cd "${inventory_fixture}"
+  git config user.name 'Pre-commit Test'
+  git config user.email 'pre-commit@example.com'
+  git config core.autocrlf false
+  printf 'unchanged\n' >untouched.bin
+  printf '# Original\n' >existing.md
+  printf '# Deleted\n' >deleted.md
+  printf '# Renamed\n' >renamed.md
+  git add .
+  git commit -q -m 'test: add inventory fixture'
+  local diff_temp="${test_temp}/diff temporary files"
+  mkdir -p "${diff_temp}"
+  check_inventory() {
+    repository_root="${inventory_fixture}" TMPDIR="${diff_temp}" run_hook_pre_commit
+  }
+  git() {
+    if [[ "${1:-}" == diff && "${2:-}" == --cached ]]; then
+      printf '%s\n' "$*" >>"${diff_log}"
+      if ((diff_status)); then
+        printf 'M\0existing.md\0'
+        return "${diff_status}"
+      fi
+    fi
+    command git "$@"
+  }
+  run_hook_runtime_preflight() { return 0; }
+  run_hook_secret_scan() {
+    if [[ "${snapshot}" == partial ]]; then
+      [[ ! -e "$1/untouched.bin" && ! -e "$1/base.txt" ]] ||
+        fail 'partial check exported unrelated or unanalyzed content'
+    else
+      [[ -f "$1/untouched.bin" ]] || fail 'missing full indexed context'
+    fi
+    printf '%s\n' "${snapshot}" >>"${test_temp}/scan.log"
+  }
+  run_hook_markdown() {
+    [[ $# == 3 && "$2" == "./${renamed}" && "$3" == ./existing.md ]] ||
+      fail 'wrong Markdown selection after rename, deletion and edit'
+    [[ "$(cat "$1/$2")" == '# Renamed' && "$(cat "$1/$3")" == '# Modified' ]] ||
+      fail 'renamed and edited content did not come from the index'
+    printf 'checked\n' >"${test_temp}/markdown.log"
+  }
+  git mv -- renamed.md "${renamed}"
+  git rm -q deleted.md
+  printf '# Modified\n' >existing.md
+  git add existing.md
+  printf '# Unstaged\n' >existing.md
+  check_inventory || fail 'mixed staged changes rejected'
+  [[ -f "${test_temp}/markdown.log" ]] || fail 'mixed Markdown checks skipped'
+  [[ "$(cat "${diff_log}")" == 'diff --cached --name-status -z --no-renames' ]] ||
+    fail 'pre-commit needs one NUL-delimited inventory without rename detection'
+  git reset -q --hard HEAD
+  printf 'modified\n' >base.txt
+  git add base.txt
+  check_inventory || fail 'plain text rejected'
+  snapshot=full
+  printf 'pass\n' >tools/production.py
+  git add tools/production.py
+  run_hook_python_static() { return 0; }
+  check_inventory || fail 'production Python rejected'
+  git reset -q --hard HEAD
+  printf '\n' >>.codespellrc
+  git add .codespellrc
+  run_hook_spelling_configuration() { return 0; }
+  check_inventory || fail 'cross-cutting configuration rejected'
+  git reset -q --hard HEAD
+  printf '%s\n' '{"schemaVersion":1,"files":[{"path":"tools/process_runner.py","mode":"100644"}]}' \
+    >_starter-kit-files.json
+  git add _starter-kit-files.json
+  git commit -q -m 'test: switch to a consumer with a limited ownership list'
+  printf 'application\n' >base.txt
+  git add base.txt
+  check_inventory || fail 'consumer with limited ownership list rejected'
+  printf '1.0.0\n' >VERSION
+  git add VERSION
+  is_hook_owned_path() { return 1; }
+  run_hook_release_artifacts() { printf 'checked\n' >"${test_temp}/release.log"; }
+  check_inventory || fail 'consumer release change rejected'
+  [[ -f "${test_temp}/release.log" ]] || fail 'consumer ownership hid a release change'
+  [[ "$(cat "${test_temp}/scan.log")" == $'partial\npartial\nfull\nfull\nfull\nfull' ]] ||
+    fail 'wrong indexed snapshots for scanner'
+  diff_status=42
+  local status=0
+  check_inventory || status=$?
+  ((status == diff_status)) || fail "git diff failure returned ${status} instead of ${diff_status}"
+  [[ -z "$(find "${diff_temp}" -mindepth 1 -print -quit)" ]] || fail 'inventory leaked a staged checkout'
+  printf '%s\n' 'PASS: one staged inventory, literal paths, export scope and failures'
+)
+
+run_index_inventory_checks "${1:-}"
 
 run_focused_pre_commit_checks() (
   mode="$1"
@@ -226,12 +328,12 @@ run_focused_pre_commit_checks() (
 )
 
 run_actual_runtime_preflight_checks() (
-  fixture="${test_temp}/runtime repository"
-  git clone -q --no-hardlinks "${repository_root}" "${fixture}"
-  git -C "${fixture}" config core.autocrlf false
+  local runtime_fixture="${test_temp}/runtime repository"
+  git clone -q --no-hardlinks "${repository_root}" "${runtime_fixture}"
+  git -C "${runtime_fixture}" config core.autocrlf false
   # The fixture replaces repository_root only inside this test subshell.
   # shellcheck disable=SC2030
-  repository_root="${fixture}"
+  repository_root="${runtime_fixture}"
   cd "${repository_root}"
   # Reload the production preflight after the focused validator stubs.
   # shellcheck disable=SC1090,SC1091
@@ -263,6 +365,41 @@ RUFF_VERSION
   [[ "$(git hash-object "$(git rev-parse --git-path index)")" == "${before_index}" ]] ||
     fail 'runtime preflight changed the source index'
   printf '%s\n' 'PASS: actual selected runtime fails before lint without index mutation'
+
+  git reset -q --hard HEAD
+  printf '\n# staged-quality-marker\n' >>tools/quality/requirements.in
+  git add tools/quality/requirements.in
+  printf 'invalid unstaged pin\n' >>tools/quality/requirements.in
+  trace="${test_temp}/declarations.out"
+  run_hook_pre_commit >"${trace}" || fail 'valid indexed declarations rejected'
+  [[ "$(grep -cFx 'quality versions: declarations match' "${trace}")" == 1 ]] ||
+    fail 'configuration-only change did not check declarations exactly once'
+  if grep -F 'quality versions: runtimes match' "${trace}" >/dev/null; then
+    fail 'configuration-only change ran a runtime probe'
+  fi
+
+  # Distinguish the indexed checker from both the dispatcher and its worktree.
+  cat >tools/quality/check-versions.py <<'PYTHON'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[sys.argv.index("--quality-root") + 1])
+assert root.samefile(Path(__file__).parent)
+assert (root / "requirements.in").read_text().endswith("# staged-quality-marker\n")
+print("indexed quality check")
+if "--runtime" not in sys.argv or "ruff" not in sys.argv or "mypy" not in sys.argv:
+    raise SystemExit(49)
+PYTHON
+  git add tools/quality/check-versions.py
+  printf 'raise SystemExit(50)\n' >tools/quality/check-versions.py
+  run_hook_python_static() { return 0; }
+  run_hook_pre_commit >"${trace}" || fail 'mixed change did not use indexed preflight'
+  [[ "$(grep -cFx 'indexed quality check' "${trace}")" == 1 ]] ||
+    fail 'mixed change did not invoke the indexed checker exactly once'
+  if grep -F 'quality versions: declarations match' "${trace}" >/dev/null; then
+    fail 'mixed change also invoked the dispatcher checker'
+  fi
+  printf '%s\n' 'PASS: one indexed quality invocation for declarations and runtime'
 )
 
 run_actual_runtime_preflight_checks
@@ -382,81 +519,10 @@ cmp -s "${test_temp}/release-paths.expected" \
   run_hook_pre_commit
 ) || fail "pre-commit rejected coherent artifact updates with unchanged VERSION"
 
-for failed_diff_position in 1 2 3; do
-  git reset -q --hard HEAD
-  diff_case_root="${test_temp}/diff-${failed_diff_position}"
-  mkdir -p "${diff_case_root}"
-  diff_count_file="${diff_case_root}/count"
-  printf '%s\n' 0 >"${diff_count_file}"
-  diff_status=0
-  diff_failure_status=$((41 + failed_diff_position))
-  if (
-    git() {
-      if [[ "${1:-}" == diff && "${2:-}" == --cached ]]; then
-        local diff_count
-        diff_count="$(cat "${diff_count_file}")"
-        diff_count=$((diff_count + 1))
-        printf '%s\n' "${diff_count}" >"${diff_count_file}"
-        if ((diff_count == failed_diff_position)); then
-          return "${diff_failure_status}"
-        fi
-      fi
-      command git "$@"
-    }
-    TMPDIR="${diff_case_root}" run_hook_pre_commit
-  ); then
-    fail "pre-commit accepted git diff failure ${failed_diff_position}"
-  else
-    diff_status=$?
-  fi
-  if ((diff_status != diff_failure_status)); then
-    fail "git diff failure ${failed_diff_position} returned ${diff_status} instead of ${diff_failure_status}"
-  fi
-  if find "${diff_case_root}" -mindepth 1 \
-    ! -name count -print -quit | grep -q .; then
-    fail "git diff failure ${failed_diff_position} leaked a staged checkout"
-  fi
-done
-
 quality_bin="${test_temp}/bin"
 mkdir -p "${quality_bin}"
 # Later cases isolate validator status propagation with trace executables.
 run_hook_runtime_preflight() { return 0; }
-export QUALITY_DECLARATION_REAL_PYTHON
-QUALITY_DECLARATION_REAL_PYTHON="$(command -v python)"
-cat >"${quality_bin}/python" <<'PYTHON'
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == -B ]]; then
-  exec "${QUALITY_DECLARATION_REAL_PYTHON}" "$@"
-fi
-printf '%s\n' "$@" >"${QUALITY_DECLARATION_TRACE}.arguments"
-quality_root=""
-while (($#)); do
-  if [[ "$1" == --quality-root ]]; then
-    quality_root="$2"
-    break
-  fi
-  shift
-done
-[[ -n "${quality_root}" ]]
-cat "${quality_root}/requirements.in" >"${QUALITY_DECLARATION_TRACE}.content"
-PYTHON
-chmod +x "${quality_bin}/python"
-
-printf '\n# staged-quality-marker\n' >>tools/quality/requirements.in
-git add tools/quality/requirements.in
-printf '# unstaged-quality-marker\n' >>tools/quality/requirements.in
-export QUALITY_DECLARATION_TRACE="${test_temp}/declarations"
-PATH="${quality_bin}:${PATH}" run_hook_pre_commit
-grep -Fx '# staged-quality-marker' "${QUALITY_DECLARATION_TRACE}.content" \
-  >/dev/null || fail "quality checker did not read staged declarations"
-if grep -F 'unstaged-quality-marker' "${QUALITY_DECLARATION_TRACE}.content" \
-  >/dev/null; then
-  fail "quality checker read unstaged declarations"
-fi
-grep -F -- '--quality-root' "${QUALITY_DECLARATION_TRACE}.arguments" \
-  >/dev/null || fail "quality checker did not receive its staged root"
 
 git reset -q --hard HEAD
 cat >"${quality_bin}/codespell" <<'CODESPELL'

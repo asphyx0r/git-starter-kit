@@ -12,8 +12,7 @@ hook_semver_tag_pattern+='[A-Za-z-][0-9A-Za-z-]*))*))?'
 hook_semver_tag_pattern+='(\+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$'
 hook_test_timeout_seconds=900
 
-# Both hooks use these dynamically scoped selection variables. The index hook
-# uses the snapshot policy; the push hook uses the test and workflow selection.
+# Both hooks select workflow checks. Only pre-push consumes the test selection.
 classify_hook_path() {
   local changed_path="$1"
   if [[ "${hook_selection_scope:-source}" == project ]]; then
@@ -136,7 +135,6 @@ classify_hook_path() {
   fi
   if [[ -n "${module}" ]]; then
     run_python=true
-    full_snapshot=true
     if [[ "${module}" == '*' || "${python_modules:-}" == '*' ]]; then
       python_modules='*'
     else
@@ -444,11 +442,10 @@ run_hook_release_artifacts() {
 }
 
 run_hook_quality_declarations() {
-  local staged_root="$1"
-  local python_cmd
-  python_cmd="$(resolve_hook_python)" || return
-  "${python_cmd}" "${staged_root}/tools/quality/check-versions.py" \
-    --quality-root "${staged_root}/tools/quality"
+  local staged_root="$1" python_cmd="$2"
+  shift 2
+  "${python_cmd}" -B "${staged_root}/tools/quality/check-versions.py" \
+    --quality-root "${staged_root}/tools/quality" "$@"
 }
 
 run_hook_spelling_configuration() {
@@ -495,7 +492,7 @@ run_hook_markdown_configuration() {
 }
 
 run_hook_runtime_preflight() {
-  local staged_root="$1"
+  local staged_root="$1" python_cmd="$2"
   local -a selected=() arguments=()
   if ((${#markdown_paths[@]} > 0)) || [[ "${run_markdown_configuration}" == true ]]; then
     selected+=(markdownlint-cli2)
@@ -519,9 +516,8 @@ run_hook_runtime_preflight() {
   if [[ "${run_spelling_configuration}" == true ]]; then selected+=(codespell); fi
   if [[ "${run_commitlint_configuration}" == true ]]; then selected+=('@commitlint/cli'); fi
   if [[ "${run_workflows}" == true ]]; then selected+=(actionlint); fi
-  ((${#selected[@]} > 0)) || return 0
-  local tool command python_cmd runtime_root="${repository_root}/tools/quality"
-  python_cmd="$(resolve_hook_python)" || return
+  ((${#selected[@]} > 0)) || [[ "${run_quality_declarations}" == true ]] || return 0
+  local tool command runtime_root="${repository_root}/tools/quality"
   for tool in "${selected[@]}"; do
     case "${tool}" in
     markdownlint-cli2) command="$(resolve_hook_node_tool markdownlint-cli2)" || return ;;
@@ -536,9 +532,10 @@ run_hook_runtime_preflight() {
     command="$(to_hook_host_path "${command}" "${python_cmd}")" || return
     arguments+=(--tool "${tool}" --executable "${tool}=${command}")
   done
-  "${python_cmd}" -B "${audit_script_dir}/quality/check-versions.py" \
-    --quality-root "${staged_root}/tools/quality" --runtime \
-    --runtime-root "${runtime_root}" "${arguments[@]}"
+  if ((${#selected[@]} > 0)); then
+    arguments=(--runtime --runtime-root "${runtime_root}" "${arguments[@]}")
+  fi
+  run_hook_quality_declarations "${staged_root}" "${python_cmd}" "${arguments[@]}"
 }
 
 is_hook_owned_path() {
@@ -608,20 +605,58 @@ run_hook_pre_commit() (
   local run_quality_declarations=false
   local run_spelling_configuration=false
   local -a required_configuration_paths=()
-  local staged_names="${hook_temp}/staged.names"
-  local configuration_names="${hook_temp}/configuration.names"
-  local release_names="${hook_temp}/release.names"
+  local -a export_paths=()
   local run_python=false run_shell=false run_workflows=false
   local full_snapshot=false python_modules='' shell_modules=''
-  local selection_names="${hook_temp}/selection.names"
+  local staged_status selection_names="${hook_temp}/selection.names"
 
-  git diff --cached --name-only -z --diff-filter=ACMR \
-    >"${staged_names}" || return $?
-  while IFS= read -r -d '' staged_file; do
+  # A rename is a deletion and an addition, including for required policies.
+  git diff --cached --name-status -z --no-renames >"${selection_names}" || return
+  [[ -s "${selection_names}" ]] || return 0
+  while IFS= read -r -d '' staged_status; do
+    if ! IFS= read -r -d '' staged_file || [[ -z "${staged_file}" || ! "${staged_status}" =~ ^[ADMT]$ ]]; then
+      printf '%s\n' 'pre-commit: invalid or unresolved staged change.' >&2
+      return 1
+    fi
+    case "${staged_file}" in
+    VERSION | SHA256SUMS | manifest.json)
+      release_paths+=("${staged_file}")
+      ;;
+    esac
     if [[ "${hook_selection_scope}" == project ]] &&
       ! is_hook_owned_path "${staged_file}" "${owned_paths[@]}"; then
       continue
     fi
+    classify_hook_path "${staged_file}" || return
+    # Cross-file checks need the full index regardless of push test selection.
+    case "${staged_file}" in
+    tools/*.py | tools/quality/* | tools/repository-audit.sh | tools/repository-audit/* | \
+      .githooks/* | .gitleaks.toml | .gitleaksignore | .betterleaks.toml | \
+      .codespellrc | commitlint.config.cjs | .markdownlint* | */.markdownlint* | \
+      .starter-kit-project.json | _starter-kit-files.json)
+      full_snapshot=true
+      ;;
+    esac
+    case "${staged_file}" in
+    tools/quality/PSScriptAnalyzerSettings.psd1 | tools/quality/yamllint.yaml)
+      required_configuration_paths+=("${staged_file}")
+      run_quality_declarations=true
+      ;;
+    tools/quality/*)
+      run_quality_declarations=true
+      ;;
+    .codespellrc)
+      run_spelling_configuration=true
+      ;;
+    commitlint.config.cjs)
+      run_commitlint_configuration=true
+      ;;
+    .markdownlint-cli2.yaml)
+      required_configuration_paths+=("${staged_file}")
+      run_markdown_configuration=true
+      ;;
+    esac
+    [[ "${staged_status}" == A || "${staged_status}" == M ]] || continue
     case "${staged_file}" in
     *.md)
       markdown_paths+=("./${staged_file}")
@@ -644,60 +679,25 @@ run_hook_pre_commit() (
     *.ps1 | *.psd1 | *.psm1)
       powershell_paths+=("./${staged_file}")
       ;;
+    *) continue ;;
     esac
-  done <"${staged_names}"
-
-  git diff --cached --no-renames --name-only -z --diff-filter=ACDMR -- \
-    tools/quality .codespellrc commitlint.config.cjs \
-    .markdownlint-cli2.yaml >"${configuration_names}" || return $?
-  while IFS= read -r -d '' staged_file; do
-    if [[ "${hook_selection_scope}" == project ]] &&
-      ! is_hook_owned_path "${staged_file}" "${owned_paths[@]}"; then
-      continue
-    fi
-    case "${staged_file}" in
-    tools/quality/PSScriptAnalyzerSettings.psd1 | tools/quality/yamllint.yaml)
-      required_configuration_paths+=("${staged_file}")
-      run_quality_declarations=true
-      ;;
-    tools/quality/*)
-      run_quality_declarations=true
-      ;;
-    .codespellrc)
-      run_spelling_configuration=true
-      ;;
-    commitlint.config.cjs)
-      run_commitlint_configuration=true
-      ;;
-    .markdownlint-cli2.yaml)
-      required_configuration_paths+=("${staged_file}")
-      run_markdown_configuration=true
-      ;;
-    esac
-  done <"${configuration_names}"
-
-  git diff --cached --name-only -z --diff-filter=ACDMR -- \
-    VERSION SHA256SUMS manifest.json >"${release_names}" || return $?
-  while IFS= read -r -d '' staged_file; do
-    release_paths+=("${staged_file}")
-  done <"${release_names}"
-
-  git diff --cached --no-renames --name-only -z >"${selection_names}" || return
-  [[ -s "${selection_names}" ]] || return 0
-  while IFS= read -r -d '' staged_file; do
-    classify_hook_path "${staged_file}"
+    export_paths+=("${staged_file}")
   done <"${selection_names}"
+  if [[ -n "${staged_status}" ]]; then
+    printf '%s\n' 'pre-commit: truncated staged change inventory.' >&2
+    return 1
+  fi
 
   local staged_root="${hook_temp}/index"
   mkdir -p "${staged_root}" || return
   # Bound Markdownlint ignore and Actionlint project discovery to this index.
   mkdir -p "${staged_root}/.git" || return
   local check_status=0
-  if [[ "${full_snapshot}" == true || "${hook_selection_scope}" == project ]]; then
+  if [[ "${full_snapshot}" == true || "${hook_selection_scope}" == project ||
+    "${run_workflows}" == true || ${#release_paths[@]} -gt 0 ]]; then
     git checkout-index -a --prefix="${staged_root}/" || check_status=$?
   else
     local export_names="${hook_temp}/export.names"
-    cp "${staged_names}" "${export_names}" || return
     local -a export_configs=(.gitleaks.toml .gitleaksignore tools/quality/versions.json
       tools/quality/check-versions.py tools/quality/install-external-tools.py
       tools/process_runner.py tools/quality/requirements.in tools/quality/requirements.lock
@@ -711,8 +711,14 @@ run_hook_pre_commit() (
     if ((${#shell_paths[@]} > 0)); then
       export_configs+=(.shellcheckrc)
     fi
+    if ((${#powershell_paths[@]} > 0)); then
+      export_configs+=(tools/quality/PSScriptAnalyzerSettings.psd1)
+    fi
     git ls-files -z -- "${export_configs[@]}" \
-      >>"${export_names}" || return
+      >"${export_names}" || return
+    if ((${#export_paths[@]} > 0)); then
+      printf '%s\0' "${export_paths[@]}" >>"${export_names}" || return
+    fi
     sort -zu -o "${export_names}" "${export_names}" || return
     git checkout-index -z --stdin --prefix="${staged_root}/" \
       <"${export_names}" || check_status=$?
@@ -726,9 +732,6 @@ run_hook_pre_commit() (
     run_hook_secret_scan "${staged_root}" || check_status=$?
   fi
   if ((check_status == 0)); then
-    run_hook_runtime_preflight "${staged_root}" || check_status=$?
-  fi
-  if ((check_status == 0)); then
     for staged_file in "${required_configuration_paths[@]}"; do
       if [[ ! -f "${staged_root}/${staged_file}" ]]; then
         printf 'pre-commit: staged %s is required.\n' \
@@ -738,8 +741,8 @@ run_hook_pre_commit() (
       fi
     done
   fi
-  if ((check_status == 0)) && [[ "${run_quality_declarations}" == true ]]; then
-    run_hook_quality_declarations "${staged_root}" || check_status=$?
+  if ((check_status == 0)); then
+    run_hook_runtime_preflight "${staged_root}" "${selection_python}" || check_status=$?
   fi
   if ((check_status == 0)) && [[ "${run_spelling_configuration}" == true ]]; then
     run_hook_spelling_configuration "${staged_root}" || check_status=$?
@@ -813,7 +816,7 @@ run_hook_commitlint() {
   fi
   local host_command
   host_command="$(to_hook_host_path "${commitlint_cmd}" "${python_cmd}")" || return
-  "${python_cmd}" -B "${audit_script_dir}/quality/check-versions.py" \
+  "${python_cmd}" -B "${expected_root}/tools/quality/check-versions.py" \
     --quality-root "${expected_root}/tools/quality" --runtime \
     --runtime-root "${runtime_root}" --tool '@commitlint/cli' \
     --executable "@commitlint/cli=${host_command}" || return

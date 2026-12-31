@@ -479,6 +479,8 @@ git -C "$relative_fixture" add -- commitlint.config.cjs
 printf 'throw new Error("unstaged configuration must not run");\n' \
   >"$relative_fixture/commitlint.config.cjs"
 printf '["worktree"]\n' >"$relative_fixture/config/commit-scopes.json"
+printf 'raise SystemExit("unstaged version checker must not run")\n' \
+  >"$relative_fixture/tools/quality/check-versions.py"
 relative_message="$test_temp/relative-config-message.txt"
 printf 'fix(hooks): validate indexed helper\n' >"$relative_message"
 relative_output="$test_temp/relative-config.out"

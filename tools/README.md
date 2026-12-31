@@ -1834,16 +1834,18 @@ The hook profiles expose the same implementation used by `.githooks`.
 `hook-pre-commit` scans the staged index with the pinned Gitleaks version and
 checks relevant staged files from an isolated index snapshot. Scanner policy
 and ignore files come from the index, including when the working tree differs.
-Simple Markdown, Bash, and YAML checks export only required indexed files and
-configuration; checks that need repository context use the full index.
+One NUL-delimited Git diff drives the staged selections. A rename contributes
+both its removed path and its added path. Simple Markdown, Bash, and YAML
+checks export only required indexed files and configuration. Lint checks that
+need repository context use the full index independently of the push tests.
 `hook-commit-msg MESSAGE_FILE` validates the message file named by its required
 positional argument against the indexed Commitlint configuration. It exports the
 complete index so tracked relative imports retain their context, snapshots the
-quality declarations and checks the actual Commitlint first. Pre-commit
-checks only the executables its selected validators will use, with expected pins
-from the same indexed snapshot; no installation occurs. Hooks look for local Python and external
-tools before falling back to global installations. A selected tool must match
-the expected version. PowerShell validation
+quality declarations and checks the actual Commitlint first. Pre-commit uses
+the indexed version checker once for declarations and any selected runtime
+checks. Hooks look for local Python and external tools before falling back to
+global installations. A selected tool must match the expected version.
+Hooks never install tools. PowerShell validation
 loads the registry's exact PSScriptAnalyzer version.
 
 For a consumer core, pre-commit reads the managed-path inventory once through
