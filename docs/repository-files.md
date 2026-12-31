@@ -441,7 +441,7 @@ the builder replaces or excludes.
   change can skip the clone when no checks apply to that revision. Shared and
   unknown paths select all Python tests and the full shell suite inventory.
   Selected test families have a 900-second limit. Workflow changes also run
-  Actionlint and semantic contracts. Historical and non-release
+  the pinned Actionlint and semantic contracts. Historical and non-release
   refs retain their classification.
 
 ### `.gitignore`
@@ -1101,8 +1101,8 @@ the builder replaces or excludes.
 - Notes: Validates staged snapshots without modifying them, resolves locked
   local tools, runs affected pushed-object tests in isolated local clones, and
   retains release-tag artifact validation. Clone guards compare directory
-  identities so equivalent Git Bash mount paths remain valid. One affected-path
-  mapping selects snapshots and test modules for both hooks.
+  identities so equivalent Git Bash mount paths remain valid. The staged lint
+  snapshot depends on the selected validators. Push test selection is separate.
   Source test edits select their own suite. A deleted or renamed test selects
   the remaining tests in its family from the pushed revision. Initializer
   tools select initializer tests. Hook wrappers select common and focused

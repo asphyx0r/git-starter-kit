@@ -1845,8 +1845,8 @@ quality declarations and checks the actual Commitlint first. Pre-commit uses
 the indexed version checker once for declarations and any selected runtime
 checks. Hooks look for local Python and external tools before falling back to
 global installations. A selected tool must match the expected version.
-Hooks never install tools. PowerShell validation
-loads the registry's exact PSScriptAnalyzer version.
+Hooks never install tools. PowerShell checks the selected files in one
+session with the registry's exact PSScriptAnalyzer version.
 
 For a consumer core, pre-commit reads the managed-path inventory once through
 `tools/project_validation.py --list-owned`. This internal protocol emits a
@@ -1866,8 +1866,8 @@ The push uses the test mapping for each affected path. A standalone Python
 tool selects its test module. Isolated test changes select that test. The public initializer
 wrappers select `test_git_init.py`; their Python helper also selects
 `test_initialize_repository.py`. Each selected module runs once. Upgrade changes
-select the upgrade suite. Workflow changes select Actionlint and semantic
-workflow contracts.
+select the upgrade suite. Workflow changes select Actionlint at the version
+declared by the pushed revision and the semantic workflow contracts.
 Changes to the audit and package publication workflows also select their
 specialized qualification and publication tests, respectively.
 Each hook wrapper selects the common hook suite and its own focused suite.

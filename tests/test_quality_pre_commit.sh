@@ -404,6 +404,32 @@ PYTHON
 
 run_actual_runtime_preflight_checks
 
+run_powershell_batch_checks() (
+  local trace="${test_temp}/analyzer.trace" status=0
+  local settings=tools/quality/PSScriptAnalyzerSettings.psd1
+  resolve_powershell_command() { printf '%s\n' trace_analyzer; }
+  trace_analyzer() {
+    local path failed=0
+    printf 'session\n' >>"${trace}"
+    [[ -n "${AUDIT_PSSA_VERSION}" && "${AUDIT_PS_SETTINGS}" == *PSScriptAnalyzerSettings.psd1 ]] || return 55
+    while IFS= read -r -d '' path; do
+      printf '%s\n' "${path##*[/\\]}" >>"${trace}"
+      if [[ "${path}" == *middle.ps1 ]]; then failed=53; fi
+    done
+    return "${failed}"
+  }
+  run_hook_powershell_static "${source_root}" './first script.ps1' "${settings}" final.psm1 </dev/null
+  printf '%s\n' session 'first script.ps1' PSScriptAnalyzerSettings.psd1 final.psm1 >"${trace}.expected"
+  cmp -s "${trace}.expected" "${trace}" || fail 'scripts and settings did not share one analyzer session'
+
+  : >"${trace}"
+  run_hook_powershell_static "${source_root}" first.ps1 middle.ps1 last.ps1 </dev/null || status=$?
+  ((status == 53)) || fail 'middle PowerShell failure was lost'
+  printf '%s\n' session first.ps1 middle.ps1 last.ps1 >"${trace}.expected"
+  cmp -s "${trace}.expected" "${trace}" || fail 'PowerShell batch dropped a path after a failure'
+)
+run_powershell_batch_checks
+
 if [[ "${1:-}" == --windows ]]; then
   run_focused_pre_commit_checks --windows
   exit 0

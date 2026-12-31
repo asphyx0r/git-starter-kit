@@ -787,4 +787,45 @@ if ! cmp -s "${test_temp}/release.expected" "${QUALITY_RELEASE_TRACE}"; then
 fi
 unset QUALITY_RELEASE_REAL_PYTHON
 
+run_pushed_actionlint_checks() (
+  local pushed="${test_temp}/pushed workflows" output="${test_temp}/workflow.out"
+  # shellcheck disable=SC1090,SC1091
+  source "${source_root}/tools/repository-audit.sh"
+  # The resolver must use installed tools while expected versions come from the push.
+  # shellcheck disable=SC2034
+  repository_root="${source_root}"
+  mkdir -p "${pushed}"/{.git,.github/workflows,tools/quality,tools/repository-audit}
+  find "${source_root}/tools/quality" -maxdepth 1 -type f -exec cp -- {} "${pushed}/tools/quality/" \;
+  cp "${source_root}/tools/process_runner.py" "${pushed}/tools/"
+  printf 'print("checked pushed contracts")\n' >"${pushed}/tools/repository-audit/workflow-contracts.py"
+  printf 'on: push\njobs:\n  example:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n' \
+    >"${pushed}/.github/workflows/example.yml"
+  run_hook_affected_tests "${pushed}" false false '*' true >"${output}" ||
+    fail 'matching Actionlint version rejected the pushed workflow'
+  grep -Fx 'checked pushed contracts' "${output}" >/dev/null ||
+    fail 'workflow contracts skipped after Actionlint'
+
+  python -B - "${pushed}/tools/quality/versions.json" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+registry = json.loads(path.read_text(encoding="utf-8"))
+tool = registry["external"]["actionlint"]
+tool["version"] = tool["probe"]["expectedLine"] = "0.0.0"
+path.write_text(json.dumps(registry), encoding="utf-8")
+PYTHON
+  printf 'invalid: [\n' >"${pushed}/.github/workflows/example.yml"
+  if run_hook_affected_tests "${pushed}" false false '*' true >"${output}" 2>&1; then
+    fail 'mismatched Actionlint was accepted'
+  fi
+  grep -F 'actionlint expected 0.0.0' "${output}" >/dev/null ||
+    fail 'Actionlint was not checked against the pushed registry'
+  if grep -E 'example.yml|checked pushed contracts' "${output}" >/dev/null; then
+    fail 'workflow checks ran after Actionlint version mismatch'
+  fi
+)
+run_pushed_actionlint_checks
+
 printf '%s\n' 'PASS: exact pushed OID hook behavior'

@@ -370,6 +370,7 @@ run_hook_javascript_static() {
 run_hook_powershell_static() {
   local staged_root="$1"
   shift
+  (($# > 0)) || return 0
   local pwsh_cmd
   pwsh_cmd="$(resolve_powershell_command)" || return
   local settings_path
@@ -377,52 +378,45 @@ run_hook_powershell_static() {
   local python_cmd pssa_version
   python_cmd="$(resolve_hook_python)" || return
   pssa_version="$("${python_cmd}" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["external"]["PSScriptAnalyzer"]["version"])' "${staged_root}/tools/quality/versions.json")" || return
-  local file_path
-  for file_path in "$@"; do
-    if [[ "${file_path#./}" == tools/quality/PSScriptAnalyzerSettings.psd1 ]]; then
-      run_hook_powershell_settings "${staged_root}" || return
-      continue
-    fi
-    local host_path
-    host_path="$(to_hook_host_path "${staged_root}/${file_path#./}" "${pwsh_cmd}")" || return
-    # PowerShell expands its environment variables in the single-quoted script.
-    # shellcheck disable=SC2016
-    AUDIT_PS_PATH="${host_path}" AUDIT_PS_SETTINGS="${settings_path}" AUDIT_PSSA_VERSION="${pssa_version}" \
+  local host_root
+  host_root="$(to_hook_host_path "${staged_root}" "${pwsh_cmd}")" || return
+  # Keep paths out of the command line and preserve spaces and newlines.
+  # PowerShell expands its environment variables in the single-quoted script.
+  # shellcheck disable=SC2016
+  printf '%s\0' "${@#./}" |
+    WSLENV="${WSLENV:+$WSLENV:}AUDIT_PS_ROOT:AUDIT_PS_SETTINGS:AUDIT_PSSA_VERSION" \
+      AUDIT_PS_ROOT="${host_root}" AUDIT_PS_SETTINGS="${settings_path}" AUDIT_PSSA_VERSION="${pssa_version}" \
       "${pwsh_cmd}" -NoProfile -Command '
 $ErrorActionPreference = "Stop"
-Import-Module PSScriptAnalyzer -RequiredVersion $env:AUDIT_PSSA_VERSION -Force -ErrorAction Stop
-$null = Get-Content -LiteralPath $env:AUDIT_PS_PATH -Raw
-$null = Get-Content -LiteralPath $env:AUDIT_PS_SETTINGS -Raw
-$findings = Invoke-ScriptAnalyzer `
-    -Path $env:AUDIT_PS_PATH `
-    -Settings $env:AUDIT_PS_SETTINGS
-if ($findings) {
-    $findings | Format-Table -AutoSize | Out-String | Write-Error
-    exit 1
+$reader = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+try {
+    $paths = $reader.ReadToEnd().TrimEnd([char]0) -split [char]0
+} finally {
+    $reader.Dispose()
 }
-' || return
-  done
+Import-Module PSScriptAnalyzer -RequiredVersion $env:AUDIT_PSSA_VERSION -Force -ErrorAction Stop
+$null = Get-Content -LiteralPath $env:AUDIT_PS_SETTINGS -Raw
+$failed = $false
+foreach ($relative in $paths) {
+    if ($relative -ceq "tools/quality/PSScriptAnalyzerSettings.psd1") {
+        $null = Invoke-ScriptAnalyzer -ScriptDefinition "`$null = `$null" -Settings $env:AUDIT_PS_SETTINGS
+        continue
+    }
+    $path = Join-Path -Path $env:AUDIT_PS_ROOT -ChildPath $relative
+    $null = Get-Content -LiteralPath $path -Raw
+    $findings = Invoke-ScriptAnalyzer -Path $path -Settings $env:AUDIT_PS_SETTINGS
+    foreach ($finding in $findings) {
+        $failed = $true
+        $message = "{0}:{1} {2} {3}" -f $path, $finding.Line, $finding.RuleName, $finding.Message
+        Write-Error -ErrorAction Continue -Message $message
+    }
+}
+if ($failed) { exit 1 }
+'
 }
 
 run_hook_powershell_settings() {
-  local staged_root="$1"
-  local pwsh_cmd
-  pwsh_cmd="$(resolve_powershell_command)" || return
-  local settings_path
-  settings_path="$(to_hook_host_path "${staged_root}/tools/quality/PSScriptAnalyzerSettings.psd1" "${pwsh_cmd}")" || return
-  local python_cmd pssa_version
-  python_cmd="$(resolve_hook_python)" || return
-  pssa_version="$("${python_cmd}" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["external"]["PSScriptAnalyzer"]["version"])' "${staged_root}/tools/quality/versions.json")" || return
-  # PowerShell expands its environment variables in the single-quoted script.
-  # shellcheck disable=SC2016
-  AUDIT_PS_SETTINGS="${settings_path}" AUDIT_PSSA_VERSION="${pssa_version}" \
-    "${pwsh_cmd}" -NoProfile -Command '
-$ErrorActionPreference = "Stop"
-Import-Module PSScriptAnalyzer -RequiredVersion $env:AUDIT_PSSA_VERSION -Force -ErrorAction Stop
-$null = Invoke-ScriptAnalyzer `
-    -ScriptDefinition "`$null = `$null" `
-    -Settings $env:AUDIT_PS_SETTINGS
-'
+  run_hook_powershell_static "$1" tools/quality/PSScriptAnalyzerSettings.psd1
 }
 
 run_hook_release_artifacts() {
@@ -771,7 +765,7 @@ run_hook_pre_commit() (
     run_hook_javascript_static "${staged_root}" "${javascript_paths[@]}" || check_status=$?
   fi
   if ((check_status == 0)) && [[ "${run_powershell_settings}" == true ]]; then
-    run_hook_powershell_settings "${staged_root}" || check_status=$?
+    powershell_paths+=(./tools/quality/PSScriptAnalyzerSettings.psd1)
   fi
   if ((check_status == 0 && ${#powershell_paths[@]} > 0)); then
     run_hook_powershell_static "${staged_root}" "${powershell_paths[@]}" || check_status=$?
@@ -1066,7 +1060,7 @@ run_hook_affected_tests() {
     ' hook-shell-family "${pushed_root}" "${shell_modules}" || return $?
   fi
   if [[ "${run_workflows}" == true ]]; then
-    run_hook_workflows "${pushed_root}" || return
+    run_hook_workflows "${pushed_root}" push || return
   fi
 }
 
@@ -1075,7 +1069,15 @@ run_hook_workflows() (
   local actionlint_cmd python_cmd
   actionlint_cmd="$(resolve_hook_command registry actionlint actionlint.exe)" || return
   python_cmd="$(resolve_hook_python)" || return
-  "${actionlint_cmd}" || return
+  # Pre-commit already checks the selected tools against the index.
+  if [[ "${2:-}" == push ]]; then
+    local host_command
+    host_command="$(to_hook_host_path "${actionlint_cmd}" "${python_cmd}")" || return
+    "${python_cmd}" -B "${audit_script_dir}/quality/check-versions.py" \
+      --quality-root tools/quality --runtime --tool actionlint \
+      --executable "actionlint=${host_command}" || return
+  fi
+  PATH="${repository_root}/tools/quality/external/bin:${PATH}" "${actionlint_cmd}" || return
   "${python_cmd}" -B tools/repository-audit/workflow-contracts.py --repository-root .
 )
 
