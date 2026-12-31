@@ -1678,6 +1678,12 @@ other destinations require a project-owned ignore decision. Existing roots
 are never overwritten or extended, so use a different absent root when changing
 the selected tool set.
 
+Hooks look for Python commands in the active `VIRTUAL_ENV`, then in the
+repository's `.venv` (`Scripts` in Git Bash, `bin` on Linux). For external
+executables they prefer `tools/quality/external/bin`. Both searches fall
+back to `PATH` when the command is absent. A version mismatch blocks the
+check. Keep the session paths below for standalone commands and full audits.
+
 For example, install two selected capabilities on Linux:
 
 ```bash
@@ -1835,7 +1841,9 @@ positional argument against the indexed Commitlint configuration. It exports the
 complete index so tracked relative imports retain their context, snapshots the
 quality declarations and checks the actual Commitlint first. Pre-commit
 checks only the executables its selected validators will use, with expected pins
-from the same indexed snapshot; no installation occurs. PowerShell validation
+from the same indexed snapshot; no installation occurs. Hooks look for local Python and external
+tools before falling back to global installations. A selected tool must match
+the expected version. PowerShell validation
 loads the registry's exact PSScriptAnalyzer version.
 
 For a consumer core, pre-commit reads the managed-path inventory once through

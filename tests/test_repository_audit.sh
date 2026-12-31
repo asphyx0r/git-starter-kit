@@ -638,6 +638,7 @@ run_powershell_host_checks() (
   )
   local fixture="${test_temp}/PowerShell host fixture"
   mkdir -p "${fixture}/tools/quality"
+  cp "${source_root}/tools/quality/versions.json" "${fixture}/tools/quality/"
   # This writes literal PowerShell source.
   # shellcheck disable=SC2016
   printf '$null = "valid"\n' >"${fixture}/valid.ps1"
@@ -1287,6 +1288,12 @@ if [[ "$1" == run ]]; then
 fi
 COVERAGE
 chmod +x "${coverage_bin}/coverage"
+# An activated or local venv would bypass the stub and rerun the Python suite.
+run_with_fixture_path() {
+  local fixture_path="$1"
+  shift
+  VIRTUAL_ENV='' hook_tool_root="${test_temp}" PATH="${fixture_path}" "$@"
+}
 (
   # shellcheck disable=SC1090
   source "${dispatcher}"
@@ -1295,9 +1302,8 @@ chmod +x "${coverage_bin}/coverage"
   # shellcheck disable=SC2034
   audit_temp="${coverage_data}"
   cd "${repository_root}"
-  PATH="${coverage_bin}:${PATH}" \
-    QUALITY_COVERAGE_TRACE="${coverage_trace}" \
-    run_python_coverage
+  QUALITY_COVERAGE_TRACE="${coverage_trace}" \
+    run_with_fixture_path "${coverage_bin}:${PATH}" run_python_coverage
 )
 assert_file_contains "${coverage_trace}" \
   "${coverage_data}/.coverage|run --rcfile=tools/quality/pyproject.toml"
@@ -1315,9 +1321,8 @@ coverage_failure_trace="${test_temp}/coverage-failure.trace"
   # shellcheck disable=SC2034
   audit_temp="${coverage_data}"
   cd "${repository_root}"
-  if PATH="${coverage_bin}:${PATH}" \
-    QUALITY_COVERAGE_TRACE="${coverage_failure_trace}" \
-    QUALITY_COVERAGE_RUN_STATUS=7 run_python_coverage; then
+  if QUALITY_COVERAGE_TRACE="${coverage_failure_trace}" QUALITY_COVERAGE_RUN_STATUS=7 \
+    run_with_fixture_path "${coverage_bin}:${PATH}" run_python_coverage; then
     fail "coverage reports masked a failing Python suite in a conditional call"
   else
     coverage_status=$?
@@ -1857,7 +1862,7 @@ if (
   cd "${repository_root}"
   require_command() { :; }
   resolve_command() { printf '%s\n' /bin/true; }
-  PATH="${test_temp}/empty-path" run_fast
+  run_with_fixture_path "${test_temp}/empty-path" run_fast
 ) >"${test_temp}/fast-missing.out" 2>"${fast_missing_error}"; then
   fail "fast accepted missing locked Python quality dependencies"
 fi

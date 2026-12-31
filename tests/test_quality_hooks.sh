@@ -136,9 +136,50 @@ fi
 
 # shellcheck disable=SC1090
 source "${dispatcher}"
+
+check_hook_tool_resolution() {
+  local repository_root="${test_temp}/tool repository"
+  local active="${test_temp}/active environment"
+  local global_bin="${test_temp}/global bin"
+  local external="${repository_root}/tools/quality/external/bin"
+  local venv="${repository_root}/.venv"
+  local -x VIRTUAL_ENV='' OSTYPE=linux-gnu
+  local PATH="${global_bin}:${PATH}"
+  local executable
+  mkdir -p "${global_bin}" "${external}" "${venv}/bin" "${venv}/Scripts" "${active}/bin"
+  for executable in "${global_bin}/ruff" "${venv}/bin/python3" "${venv}/bin/ruff" \
+    "${active}/bin/ruff" "${venv}/Scripts/python.exe" "${venv}/Scripts/ruff.exe" \
+    "${external}/shfmt" "${external}/shellcheck.exe"; do
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${executable}"
+    chmod +x "${executable}"
+  done
+  [[ "$(resolve_hook_python)" == "${venv}/bin/python3" ]] || fail 'local Python ignored'
+  [[ "$(resolve_hook_command python ruff ruff.exe)" == "${venv}/bin/ruff" ]] ||
+    fail 'global Ruff shadowed the local executable'
+  [[ "$(resolve_hook_command registry shfmt shfmt.exe)" == "${external}/shfmt" ]] ||
+    fail 'local shfmt ignored'
+  [[ "$(VIRTUAL_ENV="${active}" resolve_hook_command python ruff ruff.exe)" == "${active}/bin/ruff" ]] ||
+    fail 'explicit environment ignored'
+  OSTYPE=msys
+  [[ "$(resolve_hook_python)" == "${venv}/Scripts/python.exe" ]] || fail 'local Windows Python ignored'
+  [[ "$(resolve_hook_command python ruff ruff.exe)" == "${venv}/Scripts/ruff.exe" ]] ||
+    fail 'local Windows Ruff ignored'
+  [[ "$(resolve_hook_command system shellcheck shellcheck.exe)" == "${external}/shellcheck.exe" ]] ||
+    fail 'local Windows ShellCheck ignored'
+  local caller="${repository_root}"
+  repository_root="${test_temp}/no-local-tools"
+  [[ "$(hook_tool_root="${caller}" resolve_hook_python)" == "${venv}/Scripts/python.exe" ]] ||
+    fail 'project clone lost access to the caller environment'
+  [[ "$(resolve_hook_command python ruff ruff.exe)" == "${global_bin}/ruff" ]] ||
+    fail 'missing local executable did not fall back to PATH'
+}
+
 if [[ "${1:-}" == --security ]]; then
-  scanner_bin="${test_temp}/scanner-bin"
+  check_hook_tool_resolution
+  repository_root="${test_temp}/scanner repository"
+  scanner_bin="${repository_root}/tools/quality/external/bin"
   mkdir -p "${scanner_bin}"
+  cp "${source_root}/tools/quality/versions.json" "${repository_root}/tools/quality/"
   cat >"${scanner_bin}/gitleaks" <<'SCANNER'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -150,14 +191,13 @@ printf '%s\n' "$@" >"${QUALITY_SCANNER_TRACE}"
 exit "${QUALITY_SCANNER_STATUS}"
 SCANNER
   chmod +x "${scanner_bin}/gitleaks"
-  export PATH="${scanner_bin}:${PATH}"
   export QUALITY_SCANNER_VERSION=0.0.0 QUALITY_SCANNER_STATUS=42
   export QUALITY_SCANNER_TRACE="${test_temp}/scanner.trace"
-  repository_root="${source_root}"
   if run_full_secret_scan >"${test_temp}/scanner.out" 2>"${test_temp}/scanner.err"; then
     fail 'full scan accepted unpinned Gitleaks'
   fi
   assert_file_contains "${test_temp}/scanner.err" 'Gitleaks version mismatch'
+  assert_file_contains "${test_temp}/scanner.err" 'found 0.0.0'
   [[ ! -e "${QUALITY_SCANNER_TRACE}" ]] || fail 'wrong scanner version ran'
   QUALITY_SCANNER_VERSION="$(python -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["external"]["gitleaks"]["version"])' "${source_root}/tools/quality/versions.json")"
   scanner_status=0
@@ -166,7 +206,7 @@ SCANNER
   for expected in git --config --redact --no-banner --no-color --log-opts=--all --timeout 300; do
     assert_file_contains "${QUALITY_SCANNER_TRACE}" "${expected}"
   done
-  PATH="${test_temp}" resolve_hook_command registry gitleaks gitleaks.exe \
+  repository_root="${test_temp}" PATH="${test_temp}" resolve_hook_command registry gitleaks gitleaks.exe \
     >"${test_temp}/missing-scanner.out" 2>"${test_temp}/missing-scanner.err" &&
     fail 'missing Gitleaks accepted'
   assert_file_contains "${test_temp}/missing-scanner.err" 'Install the pinned gitleaks version'
@@ -411,7 +451,9 @@ exec "${QUALITY_REAL_PYTHON}" "$@"
 OWNERSHIP_PYTHON
   chmod +x "${ownership_bin}/python"
   run_hook_secret_scan() { return 0; }
-  run_hook_runtime_preflight() { return 0; }
+  run_hook_runtime_preflight() {
+    [[ "${run_quality_declarations:-false}" != true ]] || run_hook_quality_declarations "$@"
+  }
   run_hook_markdown() {
     shift
     printf '%s\n' "$@" >"${test_temp}/ownership.markdown"
@@ -746,7 +788,7 @@ if grep -F "pinned shellcheck" \
   "${test_temp}/missing-shellcheck.err" >/dev/null; then
   fail "ShellCheck diagnostic incorrectly described it as registry-pinned"
 fi
-if PATH="${missing_command_path}" resolve_hook_command python ruff ruff.exe \
+if VIRTUAL_ENV='' PATH="${missing_command_path}" resolve_hook_command python ruff ruff.exe \
   >"${test_temp}/missing-ruff.out" 2>"${test_temp}/missing-ruff.err"; then
   fail "Ruff resolver accepted a missing command"
 fi
@@ -781,7 +823,9 @@ initialize_repository_root() {
 initialize_repository_root
 
 # These validators are traces; real version probes have dedicated integration tests.
-run_hook_runtime_preflight() { return 0; }
+run_hook_runtime_preflight() {
+  [[ "${run_quality_declarations:-false}" != true ]] || run_hook_quality_declarations "$@"
+}
 
 empty_output="${test_temp}/empty.out"
 empty_error="${test_temp}/empty.err"

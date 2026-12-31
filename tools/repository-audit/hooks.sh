@@ -181,7 +181,48 @@ print_system_quality_setup() {
 resolve_hook_command() {
   local setup_kind="$1"
   shift
-  local candidate
+  local candidate directory executable python_bin=bin suffix=''
+  local tool_root="${hook_tool_root:-${repository_root}}"
+  local -a directories=()
+  case "${OSTYPE}" in
+  msys* | cygwin*)
+    python_bin=Scripts
+    suffix=.exe
+    ;;
+  esac
+  case "${setup_kind}:$1" in
+  python:*)
+    if [[ -n "${VIRTUAL_ENV:-}" ]]; then
+      directories+=("${VIRTUAL_ENV//\\//}/${python_bin}")
+    fi
+    if [[ -n "${tool_root}" ]]; then
+      directories+=("${tool_root}/.venv/${python_bin}")
+    fi
+    ;;
+  registry:* | system:actionlint | system:shellcheck | system:shfmt)
+    if [[ -n "${tool_root}" ]]; then
+      directories+=("${tool_root}/tools/quality/external/bin")
+    fi
+    ;;
+  esac
+
+  for directory in "${directories[@]}"; do
+    [[ -d "${directory}" ]] || continue
+    for candidate in "$@"; do
+      executable="${directory}/${candidate}"
+      # Git Bash also matches a .exe file when the extension is omitted.
+      if [[ -n "${suffix}" && -f "${executable}${suffix}" ]]; then
+        executable+="${suffix}"
+      fi
+      [[ -f "${executable}" ]] || continue
+      if [[ ! -x "${executable}" ]]; then
+        printf 'hook: local command is not executable: %s\n' "${executable}" >&2
+        return 1
+      fi
+      printf '%s\n' "${executable}"
+      return
+    done
+  done
 
   for candidate in "$@"; do
     if command -v "${candidate}" >/dev/null 2>&1; then
@@ -1253,6 +1294,8 @@ run_hook_pre_push() (
           "${test_shell_modules[update_index]}" || return
       else
         (
+          # Keep using the caller's installed tools when checking a project clone.
+          local hook_tool_root="${repository_root}"
           repository_root="${validated_hook_root}"
           cd "${repository_root}" || return
           run_consumer_core fast
