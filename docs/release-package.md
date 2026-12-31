@@ -97,6 +97,34 @@ When an initialization-only file changed upstream, the plan reports
 `review-initialize-only`. The signal does not block or write the target; it
 identifies repository-owned content that maintainers should review separately.
 
+## Package integrity before initialization
+
+Before extracting the ZIP or running its tools, compare its SHA-256 with the
+digest for that exact asset from a trusted source independent of the download.
+Stop on a mismatch. A matching inventory inside a modified ZIP cannot establish
+its origin. The initializer and its Python imports are themselves package files.
+
+For an additional check after extraction, set `GSK_TRUSTED_INVENTORY_SHA256`
+in the initialization session to the SHA-256 of the raw
+`_starter-kit-files.json` bytes from a separately verified copy of that release.
+Use 64 hexadecimal characters without a prefix. Preserve the original line
+endings. The ZIP digest and the inventory digest cover different bytes.
+An invalid value or a mismatch stops initialization. Without the variable,
+the initializer still checks the embedded inventory for internal consistency.
+
+Every file record in inventory schemas 1 through 3 must have a valid raw
+`sha256`. Keep system files byte-for-byte intact until initialization finishes,
+including hooks, workflows, merge-managed configuration and tools. Only the
+following exact paths permit content changes before initialization, regardless
+of the upgrade strategy recorded in the inventory.
+
+- `.starter-kit-project.json`, `README.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`,
+  `SECURITY.md`, `SUPPORT.md` and `LICENSE`. Preserve the starter's license notice.
+- `docs/SKILLS.md`, `docs/repository-files.md`, `tools/README.md` and
+  `docs/repository-migration.md` when included in an earlier package.
+- `CHANGELOG.md` is accepted but regenerated during preparation. Add project
+  history after initialization.
+
 ## Rule Freshness Gate
 
 The package builder resolves the latest published public `agent-coding-rules`

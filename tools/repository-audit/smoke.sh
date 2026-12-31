@@ -39,6 +39,7 @@ COMMITLINT
   local fixture_python
   fixture_python="$(resolve_command python python3 python.exe)" || return
   "$fixture_python" -B - "$fixture_root" <<'PY' || return
+import hashlib
 import json
 import subprocess
 import sys
@@ -61,6 +62,7 @@ for record in subprocess.check_output(["git", "ls-files", "--stage", "-z"]).spli
         modes[name.decode("utf-8")] = metadata.split()[0].decode("ascii")
 entries = [
     {"path": path.relative_to(root).as_posix(),
+     "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
      "mode": modes.get(path.relative_to(root).as_posix(), "100644")}
     for path in sorted(root.rglob("*"))
     if path.is_file() and "node_modules" not in path.relative_to(root).parts

@@ -1904,6 +1904,9 @@ for name in ('initialize-repository.py', 'release-artifacts.py', 'repository-aud
                     archive.read("templates/GITHUB_RELEASE_NOTES.md"),
                     (SOURCE_ROOT / "templates/GITHUB_RELEASE_NOTES.md").read_bytes(),
                 )
+                trusted_inventory = hashlib.sha256(
+                    archive.read("_starter-kit-files.json")
+                ).hexdigest()
                 archive.extractall(consumer)
             readme = (consumer / "README.md").read_text()
             bootstrap = next(
@@ -1936,6 +1939,7 @@ for name in ('initialize-repository.py', 'release-artifacts.py', 'repository-aud
             ]
             environment = os.environ.copy()
             environment.pop("PYTHONPATH", None)
+            environment.pop("GSK_TRUSTED_INVENTORY_SHA256", None)
             result = subprocess.run(
                 [str(clean_python), *validation],
                 cwd=consumer,
@@ -1945,14 +1949,41 @@ for name in ('initialize-repository.py', 'release-artifacts.py', 'repository-aud
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("No module named 'jsonschema'", result.stderr)
-            result = subprocess.run(
-                [sys.executable, *validation],
-                cwd=consumer,
-                env=environment,
-                text=True,
-                capture_output=True,
-            )
+
+            def validate():
+                return subprocess.run(
+                    [sys.executable, *validation],
+                    cwd=consumer,
+                    env=environment,
+                    text=True,
+                    capture_output=True,
+                )
+
+            result = validate()
             self.assertEqual(result.returncode, 0, result.stderr)
+
+            environment["GSK_TRUSTED_INVENTORY_SHA256"] = trusted_inventory
+            (consumer / "README.md").write_text("# My project\n", encoding="utf-8")
+            result = validate()
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            hook = ".githooks/commit-msg"
+            changed = b"changed hook\n"
+            (consumer / hook).write_bytes(changed)
+            result = validate()
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(f"Package SHA-256 mismatch: {hook}", result.stderr)
+
+            inventory_path = consumer / "_starter-kit-files.json"
+            inventory = json.loads(inventory_path.read_bytes())
+            entry = next(item for item in inventory["files"] if item["path"] == hook)
+            digest = hashlib.sha256(changed).hexdigest()
+            entry["sha256"] = entry["canonicalSha256"] = digest
+            inventory_path.write_bytes(json.dumps(inventory).encode())
+            result = validate()
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("Trusted inventory SHA-256 mismatch", result.stderr)
+            self.assertFalse((consumer / ".git").exists())
 
     @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 is required.")
     def test_composed_zip_passes_source_smoke_distribution_contract(self):

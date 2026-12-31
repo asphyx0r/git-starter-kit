@@ -32,8 +32,9 @@ temporary cleanup accompany the original error. Use one writer during preparatio
 
 Use Windows or Linux with Git, Python 3.11+, Bash, Node.js 24 and npm.
 Windows `.ps1` tools support Windows PowerShell 5.1 or PowerShell 7; Linux `.ps1`
-tools require PowerShell 7. Before initialization, create and select the local
-Python environment described in [Installation](../README.md#installation).
+tools require PowerShell 7. Before initialization, verify the ZIP, then create
+and select the local Python environment as described in
+[Installation](../README.md#installation).
 Use its active `python` for
 `python -m pip install --require-hashes --requirement tools/quality/requirements.lock`;
 the initializer requires `jsonschema`, not provided by standard Python. Install
@@ -49,11 +50,22 @@ installation roots and platform selection, and
 [Local external tools](#local-external-tools). Configure your real Git identity
 before initialization. Optional remote operations require GitHub CLI authentication.
 
-The root ignore policy protects the documented `.venv/` and
-`tools/quality/node_modules/` setup outputs. `tools/quality/external/` is an
-explicit local external-tool destination example; tools do not select it
-implicitly or install dependencies during audits. Keep other application files
-under `tools/quality/` trackable. See
+Every inventory entry requires a valid SHA-256. Until initialization finishes,
+keep system files unchanged, including hooks, workflows and
+merge-managed configuration. You may edit `.starter-kit-project.json`,
+`README.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `LICENSE`, `SECURITY.md`,
+`SUPPORT.md`, `docs/SKILLS.md`, `docs/repository-files.md`, `tools/README.md`
+and, if included, `docs/repository-migration.md`. Preserve the starter's
+license notice. Initialization regenerates `CHANGELOG.md`, so add project
+history afterwards.
+
+The root ignore policy protects `.venv/`, `tools/quality/node_modules/` and
+`tools/quality/external/`. Hooks look for Python commands in the active
+`VIRTUAL_ENV`, then in the repository's `.venv` (`Scripts` in Git Bash,
+`bin` on Linux). They prefer external executables in
+`tools/quality/external/bin` before searching `PATH`. A version mismatch
+blocks the check. Audits do not install dependencies. Keep other application
+files under `tools/quality/` trackable. See
 [Ignore policy](../docs/project-configuration.md#ignore-policy).
 
 ## Local external tools
@@ -152,9 +164,10 @@ hooks, commit messages, pre-commit, pre-push, repository audit and agent rules
 transfer. Consumer
 projects keep their managed-core scope and explicitly declared application checks.
 
-Pre-commit probes only its selected executables against indexed pins before
-linting. Commit-msg checks the actual Commitlint and indexed configuration.
-PowerShell validation loads the exact pinned PSScriptAnalyzer module. Use
+Pre-commit uses the indexed validator to check declarations and selected
+executables together before linting. Commit-msg checks the actual Commitlint
+and indexed configuration. PowerShell validates the selected files in one
+session with the exact pinned PSScriptAnalyzer module. Use
 `python -B tools/quality/check-versions.py --runtime --tool NAME` for a focused
 runtime check; repeat `--tool` as needed. `--runtime-root` separates installed
 packages from expected metadata, and `--executable TOOL=PATH` names the exact

@@ -533,11 +533,14 @@ the builder replaces or excludes.
 - Type: `file`
 - Status: `optional`
 - Goal: Records the managed files in an enriched release package.
-- Usage: Generated inside the ZIP and used by cumulative upgrade tooling.
+- Usage: The builder generates it inside the ZIP. Initialization requires it,
+  and cumulative upgrades use it to identify managed files.
 - Notes: Schema 3 stores raw and canonical SHA-256 digests, content kinds, Git
   modes, and `agent-rules`, `replace`, `merge`, `initialize-only`, or
   `starter-kit-state` strategies. The manifest does not include its own
-  digest.
+  digest. The initializer checks raw SHA-256 values for schemas 1 through 3.
+  See [Package integrity before initialization](release-package.md#package-integrity-before-initialization)
+  for editable paths and the optional `GSK_TRUSTED_INVENTORY_SHA256` check.
 
 ### `starter-kit-manifest.json`
 
@@ -958,10 +961,12 @@ the builder replaces or excludes.
   system index used by the public initializers.
 - Usage: Use the public initializer. Both `validate` and `prepare` accept
   `--path`, `--tag` and `--dry-run`.
-- Notes: Validates the tag and checks the inventory before changing files.
-  An actual `prepare` requires the repository root, an unborn `main` branch
-  and no existing history. It prepares the changelog, release artifacts and
-  index modes only after those checks pass.
+- Notes: `validate` accepts a fresh extraction or a repository without commits.
+  Both operations check the selected tag and inventory. With `--remote`, the
+  launchers pass `--require-new-origin` to reject an existing `origin`.
+  Even in dry-run mode, `prepare` requires the repository root, an unborn
+  `main` branch and no existing history. Only a real run prepares the
+  changelog, release artifacts and index modes.
 
 ### `tools/quality/pyproject.toml`
 

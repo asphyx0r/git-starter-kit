@@ -260,6 +260,9 @@ usage: python tools/initialize-repository.py [-h] [--version] [--dry-run] [-v] \
 
 `validate` checks the package inventory, paths, modes and repository schema.
 It accepts a fresh ZIP extraction or an existing repository without commits.
+Both operations check the raw SHA-256 of each immutable file. For editable
+paths and the optional `GSK_TRUSTED_INVENTORY_SHA256` check, see
+[Package integrity before initialization](../docs/release-package.md#package-integrity-before-initialization).
 The launchers select `main` before calling `prepare`. Both operations reject
 an existing tag matching `--tag`. The launchers pass `--require-new-origin`
 when given `--remote` to reject a conflicting remote before changing the target.
@@ -1028,9 +1031,11 @@ Review the file preview before confirming the commit. If risky paths are
 reported, inspect them carefully and cancel unless they are intentional.
 
 The target must contain readable `.githooks/commit-msg` and
-`commitlint.config.cjs` files. Install Commitlint and every tool required by
-the target hooks before initialization. Any Commitlint or hook failure blocks
-`HEAD`, the tag, and the optional push.
+`commitlint.config.cjs` files. Before initialization, install Commitlint and
+the tools required by the target hooks. For the standard hooks, run
+`npm ci --ignore-scripts --prefix tools/quality` from the target root to
+install the locked Node dependencies locally. Any Commitlint or hook failure
+blocks `HEAD`, the tag, and the optional push.
 
 Use `--remote` only after checking that the target remote URL is correct. When
 `--remote` is omitted, the initializer creates only local Git history.
@@ -1133,9 +1138,11 @@ Review the file preview before confirming the commit. If risky paths are
 reported, inspect them carefully and cancel unless they are intentional.
 
 The target must contain readable and executable `.githooks/commit-msg` and a
-readable `commitlint.config.cjs`. Install Commitlint and every tool required by
-the target hooks before initialization. Any Commitlint or hook failure blocks
-`HEAD`, the tag, and the optional push.
+readable `commitlint.config.cjs`. Before initialization, install Commitlint and
+the tools required by the target hooks. For the standard hooks, run
+`npm ci --ignore-scripts --prefix tools/quality` from the target root to
+install the locked Node dependencies locally. Any Commitlint or hook failure
+blocks `HEAD`, the tag, and the optional push.
 
 Use `--remote` only after checking that the target remote URL is correct. When
 `--remote` is omitted, the initializer creates only local Git history.

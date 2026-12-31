@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
 import ctypes
+import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -148,6 +150,85 @@ class PackageInitializerTests(unittest.TestCase):
             INITIALIZER.InitializationError, "required initializer"
         ):
             INITIALIZER.load_inventory(self.root)
+
+    def test_inventory_rejects_modified_system_files_in_each_schema(self):
+        self.fixture.write("runner", "#!/bin/sh\nexit 1\n")
+        for schema in (1, 2, 3):
+            with self.subTest(schema=schema):
+                self.inventory["schemaVersion"] = schema
+                entry = next(
+                    item for item in self.inventory["files"] if item["path"] == "runner"
+                )
+                entry["strategy"] = "initialize-only"
+                self.fixture.write(INITIALIZER.INVENTORY, json.dumps(self.inventory))
+                before = self.fixture.snapshot()
+                with self.assertRaisesRegex(
+                    INITIALIZER.InitializationError, "SHA-256 mismatch: runner"
+                ):
+                    INITIALIZER.load_inventory(self.root)
+                self.assertEqual(self.fixture.snapshot(), before)
+
+    def test_inventory_rejects_invalid_or_missing_hashes(self):
+        entry = self.inventory["files"][0]
+        for digest in (None, "", 42, "a" * 63, "x" * 64):
+            with self.subTest(digest=digest):
+                if digest is None:
+                    entry.pop("sha256")
+                else:
+                    entry["sha256"] = digest
+                self.fixture.write(INITIALIZER.INVENTORY, json.dumps(self.inventory))
+                with self.assertRaisesRegex(
+                    INITIALIZER.InitializationError, "Invalid package SHA-256"
+                ):
+                    INITIALIZER.load_inventory(self.root)
+
+    def test_inventory_allows_personalized_files_with_trusted_inventory(self):
+        self.fixture.write(".starter-kit-project.json", "{}\n")
+        self.fixture.inventory()
+        trusted = hashlib.sha256((self.root / INITIALIZER.INVENTORY).read_bytes())
+        self.fixture.write(".starter-kit-project.json", '{"name":"example"}\n')
+        self.fixture.write("README.md", "# My project\n")
+        with patch.dict(
+            os.environ, {"GSK_TRUSTED_INVENTORY_SHA256": trusted.hexdigest()}
+        ):
+            self.assertIn("README.md", INITIALIZER.load_inventory(self.root))
+            self.fixture.write("runner", "changed\n")
+            self.fixture.inventory()
+            with self.assertRaisesRegex(
+                INITIALIZER.InitializationError, "Trusted inventory SHA-256 mismatch"
+            ):
+                INITIALIZER.load_inventory(self.root)
+
+    def test_inventory_precedes_import_of_packaged_helpers(self):
+        script = self.root / "tools/initialize-repository.py"
+        script.write_bytes((SOURCE / "tools/initialize-repository.py").read_bytes())
+        self.fixture.inventory()
+        for name in ("tools/process_runner.py", "tools/release-artifacts.py"):
+            with self.subTest(helper=name):
+                helper = self.root / name
+                original = helper.read_bytes()
+                helper.write_bytes(
+                    b"raise RuntimeError('imported before validation')\n"
+                )
+                try:
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            "-B",
+                            str(script),
+                            "validate",
+                            "--path",
+                            str(self.root),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f"Package SHA-256 mismatch: {name}", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                finally:
+                    helper.write_bytes(original)
 
     def test_validate_rejects_invalid_tag_before_git_initialization(self):
         before = self.fixture.snapshot()
@@ -318,6 +399,7 @@ class PackageInitializerTests(unittest.TestCase):
         self.fixture.write(
             "templates/release/repository-manifest.schema.json", '{"type": 42}'
         )
+        self.fixture.inventory()
         with self.assertRaisesRegex(
             INITIALIZER.InitializationError, "invalid repository schema"
         ):

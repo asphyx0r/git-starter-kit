@@ -4,19 +4,38 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import logging
 import os
+import re
 import stat
 import subprocess
 import sys
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path, PurePosixPath
-
-from process_runner import run as run_process
+from types import ModuleType
 
 INVENTORY = "_starter-kit-files.json"
+# Never let the inventory's upgrade strategy exempt a system file.
+CUSTOMIZABLE = frozenset(
+    {
+        ".starter-kit-project.json",
+        "CHANGELOG.md",
+        "CODE_OF_CONDUCT.md",
+        "CONTRIBUTING.md",
+        "LICENSE",
+        "README.md",
+        "SECURITY.md",
+        "SUPPORT.md",
+        "docs/SKILLS.md",
+        "docs/repository-files.md",
+        "docs/repository-migration.md",
+        "tools/README.md",
+    }
+)
 CONTEXT = "tools/git-inventory-context"
 CONTEXT_FILES = {
     "HEAD": b"ref: refs/heads/main\n",
@@ -50,9 +69,19 @@ class InitializationError(RuntimeError):
     """A package cannot safely initialize a system-only repository."""
 
 
+@cache
+def _load_helper(name: str) -> ModuleType:
+    """Defer sibling imports until the package inventory has been checked."""
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def run(command: list[str]) -> bytes:
     logging.debug("%s", " ".join(command))
-    result = run_process(command, timeout=300)
+    result = _load_helper("process_runner.py").run(command, timeout=300)
     if result.returncode:
         raise InitializationError(
             result.stderr.decode("utf-8", errors="replace").strip()
@@ -81,7 +110,11 @@ def load_inventory(root: Path) -> dict[str, str]:
             "Extract the composed starter release ZIP into a new directory; "
             f"its {INVENTORY} inventory is required. A source clone is not supported."
         )
-    value = json.loads(inventory_path.read_text(encoding="utf-8"))
+    inventory = inventory_path.read_bytes()
+    trusted = os.environ.get("GSK_TRUSTED_INVENTORY_SHA256")
+    if trusted is not None and hashlib.sha256(inventory).hexdigest() != trusted.lower():
+        raise InitializationError(f"Trusted inventory SHA-256 mismatch: {INVENTORY}")
+    value = json.loads(inventory.decode("utf-8"))
     if (
         not isinstance(value, dict)
         or type(value.get("schemaVersion")) is not int
@@ -132,6 +165,13 @@ def load_inventory(root: Path) -> dict[str, str]:
             parent.is_symlink() for parent in path.parents
         ):
             raise InitializationError(f"Missing or unsafe package file: {name}")
+        digest = entry.get("sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise InitializationError(f"Invalid package SHA-256: {name}")
+        if name not in CUSTOMIZABLE:
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                    raise InitializationError(f"Package SHA-256 mismatch: {name}")
         seen.add(name.casefold())
         modes[name] = mode
     if (
@@ -232,11 +272,7 @@ def validate(root: Path) -> dict[str, str]:
 
 def validate_tag(tag: str) -> None:
     """Use the release tool's SemVer contract before initialization mutates anything."""
-    path = Path(__file__).with_name("release-artifacts.py")
-    spec = importlib.util.spec_from_file_location("initializer_release_artifacts", path)
-    assert spec is not None and spec.loader is not None
-    artifacts = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(artifacts)
+    artifacts = _load_helper("release-artifacts.py")
     try:
         artifacts.version_from_ref(tag)
     except artifacts.ReleaseArtifactError as error:
