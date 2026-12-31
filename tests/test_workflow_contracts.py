@@ -1344,6 +1344,25 @@ class WorkflowContractTests(unittest.TestCase):
         with self.assertRaises(self.validator.ContractError):
             self.validate(name, workflow)
 
+    def test_sync_required_gates_only_the_external_synchronization(self):
+        name = "agent-rules-update"
+        workflow = self.read_workflow(name)
+        steps = workflow["jobs"]["prepare"]["steps"]
+        sync = next(step for step in steps if "env -i" in step.get("run", ""))
+        seal = next(step for step in steps if step.get("id") == "seal")
+        self.assertEqual(
+            sync.get("if"), "steps.resolve.outputs.sync_required != 'false'"
+        )
+        self.assertNotIn("if", seal)
+        self.validate(name, workflow)
+        del sync["if"]
+        with self.assertRaises(self.validator.ContractError):
+            self.validate(name, workflow)
+        for value in ("true", "false"):
+            sync["if"] = f"steps.resolve.outputs.sync_required == '{value}'"
+            with self.assertRaises(self.validator.ContractError):
+                self.validate(name, workflow)
+
     def test_shallow_checkouts_are_limited_to_transfer_and_aggregation(self):
         for name, jobs in (
             ("agent-rules-update", {"prepare": 1, "publish": 1}),

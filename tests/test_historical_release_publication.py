@@ -534,7 +534,6 @@ class HistoricalPublicationTests(unittest.TestCase):
         self.assertEqual(self.mutations(), [])
 
     def test_reviewed_artifact_origin_must_match_receipt_run_and_attempt(self):
-        self.seal()
         script = step_script(
             "historical-release-repair", "qualification", "Requalify reviewed candidate"
         )
@@ -545,13 +544,20 @@ class HistoricalPublicationTests(unittest.TestCase):
         (self.root / "lineage.py").write_text(match[1], encoding="utf-8")
         (self.root / "runner.py").write_text(API_RUNNER, encoding="utf-8")
         (self.root / "gh.py").write_text(GH_STUB, encoding="utf-8")
-        for run_id, artifact_name, expected in (
-            ("456", "historical-repair-v2.8.0-456-1", False),
-            ("123", "historical-repair-v2.8.0-123-2", False),
-            ("123", "historical-repair-v2.1.0-123-1", False),
-            ("123", "historical-repair-v2.8.0-123-1", True),
+        for run_id, artifact_name, altered, expected in (
+            ("456", "historical-repair-v2.8.0-456-1", False, False),
+            ("123", "historical-repair-v2.8.0-123-2", False, False),
+            ("123", "historical-repair-v2.1.0-123-1", False, False),
+            ("123", "historical-repair-v2.8.0-123-1", True, False),
+            ("123", "historical-repair-v2.8.0-123-1", False, True),
         ):
-            with self.subTest(run_id=run_id, artifact_name=artifact_name):
+            with self.subTest(
+                run_id=run_id, artifact_name=artifact_name, altered=altered
+            ):
+                self.seal()
+                if altered:
+                    path = self.bundle / "candidate.json"
+                    path.write_bytes(path.read_bytes() + b" ")
                 self.state["trace"] = []
                 self.state_path.write_text(json.dumps(self.state), encoding="utf-8")
                 environment = dict(
@@ -579,6 +585,8 @@ class HistoricalPublicationTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(result.returncode == 0, expected, result.stderr)
+                if altered:
+                    self.assertIn("Reviewed candidate hash changed", result.stderr)
                 self.assertEqual(json.loads(self.state_path.read_text())["trace"], [])
 
     def test_reviewed_candidate_keeps_original_receipt_and_requires_current_qualification(
@@ -897,6 +905,26 @@ class HistoricalPublicationTests(unittest.TestCase):
     "consumer package does not ship historical publication",
 )
 class HistoricalWorkflowTests(unittest.TestCase):
+    def test_local_preparation_and_transferred_candidate_have_separate_checks(self):
+        path = ROOT / ".github/workflows/historical-release-repair.yml"
+        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        steps = workflow["jobs"]["qualification"]["steps"]
+        by_name = {step["name"]: step for step in steps}
+        prepare = by_name["Prepare and verify historical candidate"]
+        download = by_name["Download reviewed candidate"]
+        requalify = by_name["Requalify reviewed candidate"]
+        self.assertEqual(prepare["if"], "!inputs.publish")
+        self.assertEqual(download["if"], "inputs.publish")
+        self.assertEqual(requalify["if"], "inputs.publish")
+        self.assertLess(steps.index(download), steps.index(requalify))
+        self.assertLess(
+            steps.index(requalify), steps.index(by_name["Seal qualified candidate"])
+        )
+        self.assertIn("tools/historical-release-repair.py prepare", prepare["run"])
+        self.assertIn("tools/historical-release-repair.py verify", requalify["run"])
+        self.assertNotIn("tools/historical-release-repair.py verify", prepare["run"])
+        self.assertNotIn("sha256sum", requalify["run"])
+
     def test_python_only_steps_use_native_python_shell(self):
         workflow = yaml.safe_load(
             (ROOT / ".github/workflows/historical-release-repair.yml").read_text(

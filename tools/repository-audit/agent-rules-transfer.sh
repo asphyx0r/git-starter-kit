@@ -134,6 +134,64 @@ write_github_output() {
   printf '%s=%s\n' "${name}" "${value}" >>"${GITHUB_OUTPUT:?}"
 }
 
+matches_rule_provenance() {
+  local python_cmd
+
+  python_cmd="$(command -v python || command -v python3)" || return 1
+  "${python_cmd}" -I - "$@" "${agent_rule_paths[@]}" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+source_repository, source_ref, source_commit, *rule_paths, manifest = sys.argv[1:]
+try:
+    with open(manifest, encoding="utf-8") as stream:
+        actual = json.load(stream)
+except ValueError:
+    sys.exit(1)
+expected = {
+    "schemaVersion": 3,
+    "agentRules": {
+        "repository": f"https://github.com/{source_repository}",
+        "requestedRef": source_ref,
+        "ref": source_ref,
+        "commit": source_commit,
+        "files": rule_paths,
+        "fileHashes": {
+            path: hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+            for path in rule_paths
+        },
+    },
+}
+sys.exit(0 if actual == expected else 1)
+PY
+}
+
+rules_are_current() {
+  local source_checkout="$1"
+  local source_repository="$2"
+  local source_ref="$3"
+  local verified_commit="$4"
+  local path
+  local source_entry
+
+  for path in "${agent_rule_paths[@]}"; do
+    [[ -f "${path}" && ! -L "${path}" && ! -x "${path}" ]] || return 1
+    if [[ "${path}" == '_agent-rules-source.json' ]]; then
+      continue
+    fi
+    # A locally rewritten manifest cannot attest to the upstream file contents.
+    source_entry="$(
+      git -C "${source_checkout}" ls-tree "${verified_commit}" -- "${path}"
+    )" || return 1
+    [[ "${source_entry}" == '100644 blob '* ]] || return 1
+    git -C "${source_checkout}" cat-file blob "${verified_commit}:${path}" |
+      cmp -s - "${path}" || return 1
+  done
+  matches_rule_provenance "${source_repository}" "${source_ref}" "${verified_commit}"
+}
+
 resolve_transfer() {
   local first_source_commit
   local first_source_tag_oid
@@ -145,6 +203,7 @@ resolve_transfer() {
   local source_ref
   local source_repository="${RULES_REPOSITORY:-${source_repository_default}}"
   local source_url
+  local sync_required=true
   local target_base_commit
 
   require_target_checkout
@@ -227,6 +286,11 @@ resolve_transfer() {
     fail 'Source tag changed during resolution.'
   fi
 
+  if rules_are_current "${source_checkout}" "${source_repository}" \
+    "${source_ref}" "${first_source_commit}"; then
+    sync_required=false
+  fi
+  write_github_output sync_required "${sync_required}"
   write_github_output target_repository "${TARGET_REPOSITORY}"
   write_github_output target_default_branch "${TARGET_DEFAULT_BRANCH}"
   write_github_output target_base_commit "${target_base_commit}"
@@ -662,42 +726,10 @@ PY
   if [[ ! -s "${preserved_file}" ]]; then
     printf '%s\n' 'None.' >"${preserved_file}"
   fi
-  "${python_cmd}" - "${source_repository}" "${SOURCE_REF}" \
-    "${SOURCE_COMMIT}" <<'PY'
-import hashlib
-import json
-import pathlib
-import sys
-
-source_repository, source_ref, source_commit = sys.argv[1:]
-rule_paths = [
-    "AGENTS.md",
-    "BRANCH_RULES.md",
-    "CODING_RULES.md",
-    "COMMIT_RULES.md",
-    "DOCUMENTATION_RULES.md",
-    "LANGUAGE_RULES.md",
-    "RELEASE_RULES.md",
-]
-with open("_agent-rules-source.json", encoding="utf-8") as stream:
-    actual = json.load(stream)
-expected = {
-    "schemaVersion": 3,
-    "agentRules": {
-        "repository": f"https://github.com/{source_repository}",
-        "requestedRef": source_ref,
-        "ref": source_ref,
-        "commit": source_commit,
-        "files": rule_paths,
-        "fileHashes": {
-            path: hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
-            for path in rule_paths
-        },
-    },
-}
-if actual != expected:
-    raise SystemExit("_agent-rules-source.json provenance is invalid")
-PY
+  if ! matches_rule_provenance "${source_repository}" "${SOURCE_REF}" \
+    "${SOURCE_COMMIT}"; then
+    fail '_agent-rules-source.json provenance is invalid'
+  fi
   if ! git diff --cached --check; then
     fail 'Applied agent rules update contains whitespace errors.'
   fi
@@ -812,8 +844,14 @@ cleanup_publish_temp() {
 
 publish_transfer() {
   local askpass
+  local expected_body
   local expected_remote_oid
-  local pr_numbers
+  local expected_title
+  local pr_body
+  local pr_number
+  local pr_oid
+  local pr_records
+  local pr_title
   local revalidation_diagnostic
   local remote_branch_identity
   local required_remote_oid
@@ -912,17 +950,19 @@ ASKPASS
     fail "${revalidation_diagnostic}"
   fi
 
-  pr_numbers="$(
+  # Keep multiline PR text out of the record delimiters and normalize GitHub line endings.
+  pr_records="$(
     gh pr list \
       --repo "${target_repository}" \
       --head "${sync_branch}" \
       --base "${TARGET_DEFAULT_BRANCH}" \
       --state open \
-      --json number \
-      --jq '.[].number'
+      --json number,headRefOid,title,body \
+      --jq '.[] | [.number, .headRefOid, (.title | @base64),
+        (.body | gsub("\r\n"; "\n") | rtrimstr("\n") | @base64)] | @tsv'
   )"
   title="chore(agents): sync agent rules to ${SOURCE_REF}"
-  case "${pr_numbers}" in
+  case "${pr_records}" in
   '' | '[]')
     gh pr create \
       --repo "${target_repository}" \
@@ -932,9 +972,20 @@ ASKPASS
       --body-file "${body_file}"
     ;;
   *$'\n'*) fail 'Multiple open agent rules pull requests found.' ;;
-  *[!0-9]*) fail 'Invalid pull request query response.' ;;
   *)
-    gh pr edit "${pr_numbers}" \
+    IFS=$'\t' read -r pr_number pr_oid pr_title pr_body <<<"${pr_records}"
+    if [[ ! "${pr_number}" =~ ^[0-9]+$ ]]; then
+      fail 'Invalid pull request query response.'
+    fi
+    if [[ "${pr_oid}" != "${required_remote_oid}" ]]; then
+      fail 'Pull request head differs from the verified remote branch.'
+    fi
+    expected_title="$(printf %s "${title}" | base64 -w0)"
+    expected_body="$(printf %s "$(<"${body_file}")" | base64 -w0)"
+    if [[ "${pr_title}" == "${expected_title}" && "${pr_body}" == "${expected_body}" ]]; then
+      return 0
+    fi
+    gh pr edit "${pr_number}" \
       --repo "${target_repository}" \
       --base "${TARGET_DEFAULT_BRANCH}" \
       --title "${title}" \

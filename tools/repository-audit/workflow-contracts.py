@@ -713,6 +713,7 @@ def agent_rules_update_contract(node_version: str) -> dict:
                         "run": SEALED_SCRIPTS["agent-rules-update/prepare/resolve"],
                     },
                     {
+                        "if": "steps.resolve.outputs.sync_required != 'false'",
                         "working-directory": "target",
                         "shell": "bash",
                         "env": {

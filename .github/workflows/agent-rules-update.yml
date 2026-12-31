@@ -115,6 +115,7 @@ jobs:
           bash tools/repository-audit/agent-rules-transfer.sh resolve
 
       - name: Run external synchronization without credentials
+        if: steps.resolve.outputs.sync_required != 'false'
         working-directory: target
         shell: bash
         env:

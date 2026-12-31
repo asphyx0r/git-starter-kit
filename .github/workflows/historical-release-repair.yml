@@ -142,9 +142,8 @@ jobs:
           if [[ -n "$DRAFT_RELEASE_SNAPSHOT_PATH" ]]; then
             prepare_args+=(--draft-release-snapshot "$DRAFT_RELEASE_SNAPSHOT_PATH")
           fi
+          # prepare verifies the staged bundle before publishing it atomically.
           python -B tools/historical-release-repair.py prepare "${prepare_args[@]}"
-          python -B tools/historical-release-repair.py verify \
-            --repository-root "$GITHUB_WORKSPACE" --bundle-dir "$BUNDLE_DIR"
 
       - name: Resolve reviewed artifact
         if: inputs.publish
@@ -205,8 +204,6 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          actual_hash="$(sha256sum "$BUNDLE_DIR/candidate.json" | cut -d' ' -f1)"
-          test "$actual_hash" = "$EXPECTED_HASH"
           python - <<'PY'
           import hashlib
           import json
