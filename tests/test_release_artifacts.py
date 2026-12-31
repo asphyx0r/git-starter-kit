@@ -994,6 +994,67 @@ class ReleaseArtifactTests(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         self.assertEqual(json.loads(stdout)["releaseRef"], "v1.2.3")
 
+    def shallow_release(self, *, annotated, mismatch=False):
+        code, _, error = self.prepare()
+        self.assertEqual(code, 0, error)
+        if mismatch:
+            path = self.root / "manifest.json"
+            manifest = json.loads(path.read_bytes())
+            manifest["version"] = "1.2.4"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.run_git("add", "VERSION", "SHA256SUMS", "manifest.json")
+        self.run_git("commit", "-m", "test: prepare shallow release")
+        tag_options = ["-a", "-m", "Release v1.2.3"] if annotated else []
+        self.run_git("tag", "--no-sign", *tag_options, "v1.2.3")
+        tag_sha = self.run_git("rev-parse", "refs/tags/v1.2.3")
+        commit_sha = self.run_git("rev-parse", "HEAD")
+        self.assertEqual(tag_sha != commit_sha, annotated)
+
+        # A plain local clone ignores --depth. Use the file transport instead.
+        checkout = Path(self.temporary.name) / "checkout"
+        self.run_git(
+            "clone",
+            "--depth=1",
+            "--branch=v1.2.3",
+            self.root.resolve().as_uri(),
+            str(checkout),
+        )
+        self.assertEqual(
+            self.run_git("-C", str(checkout), "rev-list", "--count", "HEAD"), "1"
+        )
+        return checkout, tag_sha, commit_sha
+
+    def check_shallow_release(self, checkout, sha):
+        return self.run_main(
+            "check",
+            "--expected-ref",
+            "v1.2.3",
+            "--treeish",
+            sha,
+            "--repository-root",
+            str(checkout),
+        )
+
+    def test_shallow_checkout_validates_annotated_tag_and_commit_shas(self):
+        checkout, tag_sha, commit_sha = self.shallow_release(annotated=True)
+        for sha in (tag_sha, commit_sha):
+            with self.subTest(sha=sha):
+                code, stdout, error = self.check_shallow_release(checkout, sha)
+                self.assertEqual(code, 0, error)
+                self.assertEqual(json.loads(stdout)["treeish"], sha)
+
+    def test_shallow_checkout_validates_lightweight_tag(self):
+        checkout, tag_sha, _ = self.shallow_release(annotated=False)
+        code, stdout, error = self.check_shallow_release(checkout, tag_sha)
+        self.assertEqual(code, 0, error)
+        self.assertEqual(json.loads(stdout)["releaseRef"], "v1.2.3")
+
+    def test_shallow_checkout_rejects_mismatched_manifest(self):
+        checkout, _, commit_sha = self.shallow_release(annotated=True, mismatch=True)
+        code, _, error = self.check_shallow_release(checkout, commit_sha)
+        self.assertEqual(code, 1)
+        self.assertIn("manifest version does not match the expected ref", error)
+
     def test_check_rejects_checksum_drift(self):
         self.assertEqual(self.prepare()[0], 0)
         (self.root / "SHA256SUMS").write_text(

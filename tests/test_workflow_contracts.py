@@ -1326,6 +1326,24 @@ class WorkflowContractTests(unittest.TestCase):
                 with self.assertRaises(self.validator.ContractError):
                     self.validate(name, workflow)
 
+    def test_release_artifacts_require_a_live_tag_and_shallow_checkout(self):
+        name = "release-artifacts"
+        workflow = self.read_workflow(name)
+        job = workflow["jobs"][name]
+        self.assertEqual(job.get("if"), "github.event.deleted == false")
+        self.assertEqual(job["steps"][0]["with"]["fetch-depth"], 1)
+        self.validate(name, workflow)
+        job["steps"][0]["with"]["fetch-depth"] = 0
+        with self.assertRaises(self.validator.ContractError):
+            self.validate(name, workflow)
+        job["steps"][0]["with"]["fetch-depth"] = 1
+        del job["if"]
+        with self.assertRaises(self.validator.ContractError):
+            self.validate(name, workflow)
+        job["if"] = "github.event.deleted == true"
+        with self.assertRaises(self.validator.ContractError):
+            self.validate(name, workflow)
+
     def test_shallow_checkouts_are_limited_to_transfer_and_aggregation(self):
         for name, jobs in (
             ("agent-rules-update", {"prepare": 1, "publish": 1}),

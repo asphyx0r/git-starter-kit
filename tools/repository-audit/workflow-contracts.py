@@ -2028,10 +2028,11 @@ def release_artifacts_contract(node_version: str) -> dict:
         "jobs": {
             "release-artifacts": {
                 "name": "Release artifacts",
+                "if": "github.event.deleted == false",
                 "runs-on": "ubuntu-24.04",
                 "timeout-minutes": 10,
                 "steps": [
-                    checkout(),
+                    checkout(**{"fetch-depth": 1}),
                     setup_python("3.11", "tools/release-artifacts-requirements.txt"),
                     {
                         "run": SEALED_SCRIPTS[
