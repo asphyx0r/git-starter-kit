@@ -244,11 +244,12 @@ class QualificationTests(unittest.TestCase):
             )
             self.assertEqual(result["decision"], "full")
 
-    def test_cli_fallback_outputs_never_control_activation(self):
+    def test_cli_distinguishes_candidate_from_verified_reuse_and_full(self):
         event = self.root / "event.json"
         event.write_text('{"action":"published"}')
         output = self.root / "result.json"
         github_output = self.root / "outputs"
+        self.run["created_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         environment = {
             "GITHUB_EVENT_PATH": str(event),
             "GITHUB_REPOSITORY": self.context["repository"],
@@ -266,7 +267,11 @@ class QualificationTests(unittest.TestCase):
             redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(self.q.main(["resolve", "--output", str(output)]), 0)
-            self.assertFalse(github_output.exists())
+            self.assertEqual(github_output.read_text(), "decision=candidate\n")
+            self.assertNotIn("decision", json.loads(output.read_text()))
+            with mock.patch.dict(self.run, {"conclusion": "failure"}):
+                self.assertEqual(self.q.main(["resolve", "--output", str(output)]), 0)
+                self.assertEqual(json.loads(output.read_text())["decision"], "full")
             self.assertEqual(
                 self.q.main(
                     [
@@ -300,7 +305,10 @@ class QualificationTests(unittest.TestCase):
                 ),
                 0,
             )
-        self.assertEqual(github_output.read_text(), "decision=full\nsealed=false\n")
+        self.assertEqual(
+            github_output.read_text(),
+            "decision=candidate\ndecision=full\ndecision=full\nsealed=false\n",
+        )
         with (
             mock.patch.dict(
                 os.environ, {"GITHUB_EVENT_PATH": str(self.root / "missing")}

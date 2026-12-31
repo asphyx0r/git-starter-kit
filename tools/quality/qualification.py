@@ -44,6 +44,7 @@ INPUTS = (
     "tools/quality/versions.json",
     "tools/quality/pyproject.toml",
     "tools/quality/coverage-artifacts.py",
+    "tools/quality/check-versions.py",
     "tools/quality/check-coverage.py",
     "tools/repository-audit/profiles.sh",
 )
@@ -332,11 +333,13 @@ def validate_pair(
     root: Path, directory: Path, producer: dict, fresh: Path, context: dict
 ) -> None:
     """Recheck original identities, executed environments and measured coverage."""
+    import coverage
+
     policy = module("check-coverage")
     artifacts = module("coverage-artifacts")
     expected = {k: producer[k] for k in ("commit", "run", "attempt")}
     expected.update(
-        coverage=artifacts.coverage.__version__,
+        coverage=coverage.__version__,
         policy=digest(root / "tools/quality/pyproject.toml"),
     )
     for platform in ("linux", "windows"):
@@ -689,9 +692,13 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(result, sort_keys=True) + "\n", encoding="utf-8"
         )
         output = os.environ.get("GITHUB_OUTPUT")
-        if output and args.command != "resolve":
-            key = "decision" if args.command == "verify" else "sealed"
-            value = str(result[key]).lower()
+        if output:
+            key = "sealed" if args.command == "seal" else "decision"
+            value = (
+                "candidate"
+                if args.command == "resolve" and "producer" in result
+                else str(result[key]).lower()
+            )
             with Path(output).open("a", encoding="utf-8") as stream:
                 stream.write(f"{key}={value}\n")
         print(json.dumps(result, sort_keys=True))

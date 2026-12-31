@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -69,6 +70,61 @@ class CoverageArtifactsTests(unittest.TestCase):
             self.artifacts.export(
                 self.root, data_path, self.output / platform, platform
             )
+
+    def test_requirements_cli_uses_only_locked_coverage_without_site_packages(self):
+        destination = self.root / "aggregation requirements.txt"
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                str(SCRIPT),
+                "requirements",
+                "--output",
+                str(destination),
+            ],
+            cwd=SCRIPT.parents[2],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        quality = SCRIPT.parent
+        registry = json.loads((quality / "versions.json").read_text(encoding="utf-8"))
+        lock = (quality / "requirements.lock").read_text(encoding="utf-8")
+        block = re.search(r"(?m)^coverage==[^\n]+(?:\n[ \t]+--hash=[^\n]+)+", lock)
+        self.assertIsNotNone(block)
+        expected = re.findall(r"--hash=sha256:[0-9a-f]{64}", block.group())
+        self.assertTrue(expected)
+        fields = destination.read_text(encoding="utf-8").replace("\\", "").split()
+        self.assertEqual(fields[0], f"coverage=={registry['python']['coverage']}")
+        self.assertCountEqual(fields[1:], expected)
+
+    def test_requirements_reject_missing_invalid_or_drifting_pins_before_writing(self):
+        lock = self.root / "tools/quality/requirements.lock"
+        destination = self.root / "requirements.txt"
+        hashed = " \\\n    --hash=sha256:" + "a" * 64 + "\n"
+        for content in (
+            "other==1.0" + hashed,
+            "coverage==7.16.2\n",
+            "coverage==7.16.2 \\\n    --hash=sha256:abc\n",
+            "coverage==0.0.0" + hashed,
+            "coverage[other]==7.16.2" + hashed,
+            ("coverage==7.16.2" + hashed) * 2,
+        ):
+            with (
+                self.subTest(content=content),
+                mock.patch.object(Path, "cwd", return_value=self.root),
+                redirect_stderr(io.StringIO()) as errors,
+            ):
+                lock.write_text(content, encoding="utf-8")
+                status = self.artifacts.main(
+                    ["requirements", "--output", str(destination)]
+                )
+                self.assertEqual(status, 1)
+                self.assertIn("requirements.lock", errors.getvalue())
+                self.assertFalse(destination.exists())
 
     def test_combination_unions_windows_and_linux_branches(self):
         report = self.artifacts.combine(self.root, self.output)

@@ -1478,6 +1478,15 @@ downloading reuse inputs. Source tag pushes and release events still invoke the
 strict verifier. OS environment captures and aggregate producer sealing remain
 active, so a default-branch push can still produce verified evidence.
 
+Both OS preflights run for each event. The decision and aggregate jobs require
+matching Linux and Windows scopes. `resolve` selects a candidate or `full`.
+
+The workflow transfers candidate and environment artifacts only for verification,
+sealing or the manual experiment. Verification and aggregation use the locked
+Coverage requirement and hashes extracted by `coverage-artifacts.py requirements`
+with `--require-hashes --no-deps` at installation. Jobs that run tests still
+install the full locked toolchain.
+
 ## quality/check-versions.py
 
 `quality/check-versions.py` detects drift between `quality/versions.json` and
@@ -1966,8 +1975,8 @@ cannot make a failed complete audit successful. Evidence validity, retry
 authorization, log/resume records and cleanup are described in the
 [canonical validation pilot](../docs/release-package.md#validation-evidence-and-optimization-pilot).
 
-In GitHub Actions, each isolated quality job installs the Python and npm locks
-once and invokes the external-tool installer once for the tools compatible with
+In GitHub Actions, each OS job running the full toolchain installs the Python
+and npm locks once and invokes the external-tool installer once for tools compatible with
 its platform. Setup actions cache pip and npm downloads using dependency locks;
 the npm key also includes the declared runtime policy. Installation still uses
 `--require-hashes` and `npm ci --ignore-scripts`. The workflow uses no Go setup or

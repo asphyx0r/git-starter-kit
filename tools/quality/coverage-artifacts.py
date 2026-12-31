@@ -16,13 +16,11 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import unittest
 
-import coverage
-from coverage import Coverage, CoverageData
-from coverage.exceptions import CoverageException
-from coverage.files import canonical_filename
+if TYPE_CHECKING:
+    from coverage import CoverageData
 
 
 SHELL_SUITE_TIMEOUT_SECONDS = 900
@@ -38,6 +36,8 @@ def digest(path: Path) -> str:
 
 def identity(root: Path) -> dict[str, str]:
     """Bind each measurement to its immutable workflow inputs and policy."""
+    import coverage
+
     commit = os.environ.get("AUDIT_COMMIT_SHA", "")
     run = os.environ.get("GITHUB_RUN_ID", "")
     attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
@@ -71,6 +71,9 @@ def canonical_name(name: str) -> str:
 
 
 def read_data(path: Path, root: Path) -> tuple[CoverageData, dict[str, str]]:
+    from coverage import CoverageData
+    from coverage.exceptions import CoverageException
+
     if not path.is_file() or any(
         parent.is_symlink() for parent in (path, *path.parents)
     ):
@@ -144,6 +147,9 @@ def coverage_report(
     root: Path, measurements: list[CoverageData], report_path: Path
 ) -> dict[str, Any]:
     """Recompute exact totals from the original branch data, not saved percentages."""
+    from coverage import Coverage, CoverageData
+    from coverage.files import canonical_filename
+
     merged = CoverageData(no_disk=True)
     report_data: CoverageData | None = None
     try:
@@ -308,15 +314,40 @@ def run_shell(output: Path, platform: str) -> int:
     return 0
 
 
-def environment(root: Path, platform: str) -> dict:
-    """Probe executables actually selected on this runner, including its image."""
+def quality_module(name: str) -> Any:
+    """Load the same standard-library-only policies used by their CLI entry points."""
     spec = importlib.util.spec_from_file_location(
-        "quality_versions", Path(__file__).with_name("check-versions.py")
+        name.replace("-", "_"), Path(__file__).with_name(f"{name}.py")
     )
     assert spec is not None and spec.loader is not None
-    versions = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = versions
-    spec.loader.exec_module(versions)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def write_requirements(root: Path, destination: Path) -> None:
+    """Select the sole aggregation dependency, retaining all locked SHA-256 hashes."""
+    quality = root / "tools/quality"
+    versions = quality_module("check-versions")
+    expected = versions.load_json(quality / "versions.json")["python"]["coverage"]
+    pin = versions.parse_requirement_pins(quality / "requirements.lock").get("coverage")
+    if (
+        pin is None
+        or pin.name != "coverage"
+        or pin.version != expected
+        or not pin.hashes
+    ):
+        raise ValueError(f"requirements.lock: expected hashed coverage=={expected}")
+    parts = [f"coverage=={pin.version}"]
+    parts.extend(f"--hash=sha256:{digest}" for digest in sorted(pin.hashes))
+    with destination.open("x", encoding="utf-8", newline="\n") as output:
+        output.write(" \\\n    ".join(parts) + "\n")
+
+
+def environment(root: Path, platform: str) -> dict:
+    """Probe executables actually selected on this runner, including its image."""
+    versions = quality_module("check-versions")
     registry = json.loads(
         (root / "tools/quality/versions.json").read_text(encoding="utf-8")
     )
@@ -379,6 +410,10 @@ def environment(root: Path, platform: str) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    requirements_parser = commands.add_parser(
+        "requirements", help="extract the hash-locked aggregation dependency"
+    )
+    requirements_parser.add_argument("--output", type=Path, required=True)
     export_parser = commands.add_parser(
         "export", help="seal one successful OS measurement"
     )
@@ -408,9 +443,16 @@ def main(argv: list[str] | None = None) -> int:
         "--platform", choices=("linux", "windows"), required=True
     )
     options = parser.parse_args(argv)
+    errors: tuple[type[Exception], ...] = (OSError, ValueError, KeyError, TypeError)
+    if options.command != "requirements":
+        from coverage.exceptions import CoverageException
+
+        errors += (CoverageException,)
     try:
         root = Path.cwd()
-        if options.command == "export":
+        if options.command == "requirements":
+            write_requirements(root, options.output)
+        elif options.command == "export":
             export(
                 root,
                 options.data.absolute(),
@@ -426,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             write_json(options.output, environment(root, options.platform))
         return 0
-    except (OSError, ValueError, KeyError, TypeError, CoverageException) as error:
+    except errors as error:
         print(f"coverage artifacts: {error}", file=sys.stderr)
         return 1
 

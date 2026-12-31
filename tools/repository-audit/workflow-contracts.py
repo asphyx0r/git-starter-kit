@@ -805,7 +805,11 @@ def repository_audit_contract(node_version: str) -> dict:
             "workflow_dispatch": None,
         },
         "permissions": {"contents": "read"},
-        "env": {"NODE_VERSION": "24.20.0"},
+        "env": {
+            "NODE_VERSION": "24.20.0",
+            "QUALIFICATION_EXPERIMENT": "${{ github.repository == 'asphyx0r/git-starter-kit' "
+            "&& github.event_name == 'workflow_dispatch' && inputs.qualification_experiment }}",
+        },
         "concurrency": {
             "group": "repository-audit-${{ github.event_name }}-${{ "
             "github.event.pull_request.number || (github.event_name == 'push' && "
@@ -826,6 +830,10 @@ def repository_audit_contract(node_version: str) -> dict:
                     "enabled": "${{ steps.resolve.outputs.enabled || "
                     "steps.activation.outputs.enabled }}",
                     "trusted_sha": "${{ steps.resolve.outputs.trusted_sha }}",
+                    "producer": "${{ github.repository == 'asphyx0r/git-starter-kit' && "
+                    "github.event_name == 'push' && github.ref_type == 'branch' && "
+                    "github.ref_name == github.event.repository.default_branch && !github.event.deleted }}",
+                    "consumer": "${{ steps.candidate.outputs.decision == 'candidate' }}",
                 },
                 "steps": [
                     {
@@ -896,6 +904,7 @@ def repository_audit_contract(node_version: str) -> dict:
                     },
                     {
                         "shell": "bash",
+                        "id": "candidate",
                         "run": "sha256:18b177a89d8f8384ce9f90fbc99f040f5a420c6efb808989ee939e35372dda76",
                         "if": "github.repository == 'asphyx0r/git-starter-kit' && "
                         "steps.resolve.outputs.enabled != 'false' && "
@@ -918,10 +927,7 @@ def repository_audit_contract(node_version: str) -> dict:
                             "if-no-files-found": "error",
                             "retention-days": 7,
                         },
-                        "if": "github.repository == 'asphyx0r/git-starter-kit' && "
-                        "steps.resolve.outputs.enabled != 'false' && "
-                        "(github.event_name == 'release' || (github.event_name "
-                        "== 'push' && github.ref_type == 'tag'))",
+                        "if": "steps.candidate.outputs.decision == 'candidate'",
                         "continue-on-error": True,
                     },
                 ],
@@ -1045,7 +1051,10 @@ def repository_audit_contract(node_version: str) -> dict:
                             "if-no-files-found": "error",
                             "retention-days": 7,
                         },
-                        "if": "steps.scope.outputs.scope == 'source'",
+                        "if": "steps.scope.outputs.scope == 'source' && "
+                        "(needs.activation.outputs.producer == 'true' || "
+                        "needs.activation.outputs.consumer == 'true' || "
+                        "env.QUALIFICATION_EXPERIMENT == 'true')",
                         "continue-on-error": True,
                     },
                 ],
@@ -1143,7 +1152,10 @@ def repository_audit_contract(node_version: str) -> dict:
                             "if-no-files-found": "error",
                             "retention-days": 7,
                         },
-                        "if": "steps.scope.outputs.scope == 'source'",
+                        "if": "steps.scope.outputs.scope == 'source' && "
+                        "(needs.activation.outputs.producer == 'true' || "
+                        "needs.activation.outputs.consumer == 'true' || "
+                        "env.QUALIFICATION_EXPERIMENT == 'true')",
                         "continue-on-error": True,
                     },
                     {
@@ -1174,11 +1186,13 @@ def repository_audit_contract(node_version: str) -> dict:
                 "env": {
                     "VERIFY_REUSE": "${{ github.repository == 'asphyx0r/git-starter-kit' && "
                     "needs.quality-linux.outputs.scope == 'source' && "
+                    "needs.activation.outputs.consumer == 'true' && "
                     "(github.event_name == 'release' || "
                     "(github.event_name == 'push' && github.ref_type == 'tag')) }}"
                 },
                 "steps": [
                     {
+                        "if": "env.VERIFY_REUSE == 'true'",
                         "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
                         "with": {
                             "ref": "${{ github.event.pull_request.head.sha || "
@@ -1188,6 +1202,7 @@ def repository_audit_contract(node_version: str) -> dict:
                         },
                     },
                     {
+                        "if": "env.VERIFY_REUSE == 'true'",
                         "shell": "bash",
                         "env": {
                             "AUDIT_COMMIT_SHA": "${{ "
@@ -1208,7 +1223,7 @@ def repository_audit_contract(node_version: str) -> dict:
                     {
                         "if": "env.VERIFY_REUSE == 'true'",
                         "shell": "bash",
-                        "run": "sha256:c497417714f0346ffb8c6159765bc5a6c3869f94940f5a88eb3760ef662261e2",
+                        "run": "sha256:b85ad18c0d0dd05b6d519291c2790bce423bc5528181d2621865987d89f55981",
                     },
                     {
                         "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
@@ -1244,8 +1259,10 @@ def repository_audit_contract(node_version: str) -> dict:
                     },
                     {
                         "shell": "bash",
-                        "run": "sha256:febde27dbacaf0a422efd3b4b8426e9a8bd8849fcfa9530b2921a4675d412c24",
+                        "run": "sha256:de95aead43574e95b53875f52097cdc941020196a60e14be78dfc65e3d549747",
                         "env": {
+                            "SCOPE": "${{ needs.quality-linux.outputs.scope }}",
+                            "WINDOWS_SCOPE": "${{ needs.compatibility-windows.outputs.scope }}",
                             "AUDIT_COMMIT_SHA": "${{ "
                             "github.event.pull_request.head.sha "
                             "|| github.sha }}",
@@ -1519,6 +1536,7 @@ def repository_audit_contract(node_version: str) -> dict:
                             "DECISION_RESULT": "${{ needs.qualification.result }}",
                             "DECISION": "${{ needs.qualification.outputs.decision }}",
                             "SCOPE": "${{ needs.quality-linux.outputs.scope }}",
+                            "WINDOWS_SCOPE": "${{ needs.compatibility-windows.outputs.scope }}",
                             "HEAVY_LINUX_RESULT": "${{ "
                             "needs.quality-linux-heavy.result "
                             "}}",
@@ -1526,7 +1544,7 @@ def repository_audit_contract(node_version: str) -> dict:
                             "needs.compatibility-windows-heavy.result "
                             "}}",
                         },
-                        "run": "sha256:7c9abcdc5c2356f0117662eef85f390a4cc3e68f4927e0380a86f181276d61da",
+                        "run": "sha256:9601ddaf0bfb39156f8064bb255fafb370d99aa6bb049a0ba70b7c7d8063b015",
                     },
                     {
                         "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
@@ -1558,7 +1576,7 @@ def repository_audit_contract(node_version: str) -> dict:
                     {
                         "if": "needs.quality-linux.outputs.scope == 'source'",
                         "shell": "bash",
-                        "run": "sha256:c497417714f0346ffb8c6159765bc5a6c3869f94940f5a88eb3760ef662261e2",
+                        "run": "sha256:b85ad18c0d0dd05b6d519291c2790bce423bc5528181d2621865987d89f55981",
                     },
                     {
                         "if": "needs.quality-linux.outputs.scope == 'source' && "
@@ -1603,7 +1621,9 @@ def repository_audit_contract(node_version: str) -> dict:
                             "github.run_attempt }}",
                             "path": "${{ runner.temp }}/fresh",
                         },
-                        "if": "needs.quality-linux.outputs.scope == 'source'",
+                        "if": "needs.quality-linux.outputs.scope == 'source' && "
+                        "(needs.activation.outputs.producer == 'true' || "
+                        "needs.qualification.outputs.decision == 'reuse')",
                         "continue-on-error": "${{ "
                         "needs.qualification.outputs.decision "
                         "== 'full' }}",
@@ -1616,7 +1636,9 @@ def repository_audit_contract(node_version: str) -> dict:
                             "github.run_attempt }}",
                             "path": "${{ runner.temp }}/fresh",
                         },
-                        "if": "needs.quality-linux.outputs.scope == 'source'",
+                        "if": "needs.quality-linux.outputs.scope == 'source' && "
+                        "(needs.activation.outputs.producer == 'true' || "
+                        "needs.qualification.outputs.decision == 'reuse')",
                         "continue-on-error": "${{ "
                         "needs.qualification.outputs.decision "
                         "== 'full' }}",
@@ -1644,7 +1666,7 @@ def repository_audit_contract(node_version: str) -> dict:
                     {
                         "shell": "bash",
                         "run": "sha256:3e19b8d77b367ec9f9955f7c782f5186b694bf1d6a7acb69ab6c7e033ac8919e",
-                        "if": "github.repository == 'asphyx0r/git-starter-kit' "
+                        "if": "needs.activation.outputs.producer == 'true' "
                         "&& needs.quality-linux.outputs.scope == 'source' "
                         "&& needs.qualification.outputs.decision == 'full'",
                         "env": {

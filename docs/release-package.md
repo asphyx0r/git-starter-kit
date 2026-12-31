@@ -339,11 +339,11 @@ release. PRs, manual runs, preparation branches and application consumers run
 their normal complete qualifications. Equal trees with different commit SHAs
 are insufficient.
 
-The normal qualification has seven jobs: activation and candidate resolution,
-two fresh OS preflights, one common decision, two conditional heavy OS jobs, and
-the required aggregate. One decision controls both heavy jobs. The aggregate accepts either
-the verified original pair or both successful current heavy jobs. The required
-check names remain `Repository audit` and `Repository audit (manual)`.
+The seven normal jobs cover activation, two fresh OS preflights, one shared
+decision, two conditional heavy OS jobs and the required aggregate. The
+decision and aggregate require matching Linux and Windows scopes. For the
+source repository, one decision controls both heavy jobs. Only those jobs
+may be skipped after verification of an original pair.
 
 | Always fresh for the current event | Reusable only as one original pair |
 | --- | --- |
@@ -358,12 +358,19 @@ SHA, in the canonical repository and expected workflow. Its original date is
 valid for at most seven days; the artifact retention is also seven days.
 Consumers never become producers or refresh that date.
 
-The source-only `tools/quality/qualification.py` helper exposes three CI commands:
+The source-only `tools/quality/qualification.py` helper coordinates the checks.
 
-- `resolve` records an immutable candidate run, attempt and artifact identity.
+- For tags and releases, `resolve` records a `candidate` run, attempt and
+  artifact identity or selects `full` when no candidate qualifies.
 - `verify` compares the packet with both fresh environments and emits one
   `reuse` or `full` decision with a reason.
 - `seal` prepares a packet only after a full eligible producer qualification.
+
+The workflow limits candidate and environment transfers to jobs that need
+them for verification, sealing or the manual experiment. For verification and
+aggregation, `coverage-artifacts.py requirements` extracts the locked Coverage
+requirement and hashes. Installation uses `--require-hashes --no-deps`.
+The jobs that execute tests still install the full locked toolchain.
 
 The packet retains the original two OS measurements, test/shell results,
 reports, file hashes and environments. Verification binds the workflow and
