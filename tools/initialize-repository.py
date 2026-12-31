@@ -61,10 +61,22 @@ def run(command: list[str]) -> bytes:
     return result.stdout
 
 
+def _is_unshared_file(path: Path, *, allow_missing: bool = False) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return allow_missing
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    if info.st_nlink > 1:
+        raise InitializationError(f"Hard-linked package file: {path}")
+    return True
+
+
 def load_inventory(root: Path) -> dict[str, str]:
     resolved_root = root.resolve()
     inventory_path = root / INVENTORY
-    if inventory_path.is_symlink() or not inventory_path.is_file():
+    if not _is_unshared_file(inventory_path):
         raise InitializationError(
             "Extract the composed starter release ZIP into a new directory; "
             f"its {INVENTORY} inventory is required. A source clone is not supported."
@@ -116,9 +128,8 @@ def load_inventory(root: Path) -> dict[str, str]:
         path = root / name
         if not path.resolve().is_relative_to(resolved_root):
             raise InitializationError(f"Package path resolves outside target: {name}")
-        if (
-            any(parent.is_symlink() for parent in (path, *path.parents))
-            or not path.is_file()
+        if not _is_unshared_file(path) or any(
+            parent.is_symlink() for parent in path.parents
         ):
             raise InitializationError(f"Missing or unsafe package file: {name}")
         seen.add(name.casefold())
@@ -133,7 +144,7 @@ def load_inventory(root: Path) -> dict[str, str]:
         )
     for name in GENERATED:
         path = root / name
-        if path.is_symlink() or (path.exists() and not path.is_file()):
+        if not _is_unshared_file(path, allow_missing=True):
             raise InitializationError(f"Unsafe generated system file: {name}")
         modes[name] = "100644"
     return modes

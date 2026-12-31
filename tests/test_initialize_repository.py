@@ -401,6 +401,29 @@ class PackageInitializerTests(unittest.TestCase):
     def test_prepare_rejects_uninitialized_package(self):
         self.assert_prepare_rejected_without_writes()
 
+    def test_initializer_rejects_hard_links_without_changing_shared_files(self):
+        self.fixture.git("init", "--initial-branch=main")
+        self.fixture.write("VERSION", "previous version\n")
+        for name in ("runner", "CHANGELOG.md", "VERSION", INITIALIZER.INVENTORY):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.chmod(0o600)
+                external = self.root.parent / name
+                external.hardlink_to(path)
+                before = self.fixture.snapshot()
+                content, mode = external.read_bytes(), external.stat().st_mode
+                try:
+                    for operation in ("validate", "prepare"):
+                        with self.subTest(operation=operation):
+                            code, _, error = self.cli(operation)
+                            self.assertEqual(external.read_bytes(), content)
+                            self.assertEqual(external.stat().st_mode, mode)
+                            self.assertEqual(code, 1, error)
+                            self.assertIn(name, error)
+                            self.assertEqual(self.fixture.snapshot(), before)
+                finally:
+                    external.unlink()
+
     def test_prepare_rejects_subdirectory_of_unborn_repository(self):
         self.fixture.git("-C", "..", "init", "--initial-branch=main")
         self.assert_prepare_rejected_without_writes()
