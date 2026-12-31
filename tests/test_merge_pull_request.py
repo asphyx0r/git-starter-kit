@@ -21,6 +21,9 @@ REQUEST_ID = "12345678-1234-4abc-8def-1234567890ab"
 HEAD_OID = "0123456789abcdef0123456789abcdef01234567"
 MERGE_OID = "89abcdef0123456789abcdef0123456789abcdef"
 REPOSITORY = "owner/repository"
+DEPENDABOT_TITLE = (
+    "build(tools): bump markdownlint-cli2 from 0.22.1 to 0.23.3 in /tools/quality"
+)
 
 
 def completed(arguments, *, stdout="", stderr="", returncode=0):
@@ -2722,6 +2725,87 @@ class MergePullRequestTests(unittest.TestCase):
                     1,
                     False,
                 )
+
+    def test_dependabot_invalid_squash_message_blocks_merge_before_pr_checks(self):
+        for candidate, rule in (
+            (DEPENDABOT_TITLE, "header-max-length"),
+            ("build(deps): bump markdownlint-cli2", "scope-enum"),
+            (
+                "build(tools): update markdownlint-cli2\n\n" + "x" * 73,
+                "body-max-line-length",
+            ),
+        ):
+            raw = (candidate + "\n").encode()
+            event = self.write_event(valid_event(raw))
+
+            def reject(arguments, **_kwargs):
+                self.assertEqual(arguments[1], "--edit")
+                self.assertEqual(pathlib.Path(arguments[2]).read_bytes(), raw)
+                return completed(arguments, stderr=rule, returncode=1)
+
+            with (
+                self.subTest(rule=rule),
+                patch.object(
+                    self.module,
+                    "_resolve_commitlint_command",
+                    return_value="commitlint",
+                ),
+                patch.object(self.module.subprocess, "run", side_effect=reject) as lint,
+                patch.object(self.module, "_validate_pull_request") as validate,
+                patch.object(self.module, "_run_gh") as merge,
+            ):
+                code, _, error = self.run_main(["execute", "--event-file", str(event)])
+                self.assertEqual(code, 1, error)
+                self.assertIn(rule, error)
+                lint.assert_called_once()
+                validate.assert_not_called()
+                merge.assert_not_called()
+
+    def test_dependabot_squash_uses_the_explicit_validated_message_byte_for_byte(self):
+        subject = "build(tools): update markdownlint-cli2"
+        body = "Refresh the quality lock for markdownlint-cli2 0.23.3.\n"
+        raw = f"{subject}\n\n{body}".encode()
+        event = self.write_event(valid_event(raw))
+        pull_request = dict(
+            valid_pull_request(),
+            title=DEPENDABOT_TITLE,
+            author={"login": "dependabot[bot]"},
+        )
+        linted = []
+
+        def merge(arguments):
+            self.assertEqual(linted, [raw])
+            payload = json.loads(
+                pathlib.Path(arguments[-1]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                payload,
+                {
+                    "sha": HEAD_OID,
+                    "merge_method": "squash",
+                    "commit_title": subject,
+                    "commit_message": body,
+                },
+            )
+            return completed(arguments)
+
+        with (
+            patch.object(
+                self.module,
+                "_validate_message_with_commitlint",
+                side_effect=lambda path: linted.append(path.read_bytes()),
+            ),
+            patch.object(
+                self.module, "_validate_pull_request", return_value=pull_request
+            ) as validate,
+            patch.object(self.module, "_run_gh", side_effect=merge) as gh,
+            patch.object(self.module, "_post_merge_message", return_value=raw),
+        ):
+            code, _, error = self.run_main(["execute", "--event-file", str(event)])
+        self.assertEqual(code, 0, error)
+        validate.assert_called_once_with(REPOSITORY, "main", 17, HEAD_OID)
+        gh.assert_called_once()
+        self.assertEqual(linted, [raw, raw])
 
     def test_execute_dry_run_revalidates_without_merge(self):
         event_path = self.write_event(valid_event())
