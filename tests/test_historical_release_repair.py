@@ -42,10 +42,11 @@ class ReadOnlyAPI:
             raise AssertionError(f"Unexpected API request: {path}")
         return copy.deepcopy(self.responses[path])
 
-    def download(self, asset_id):
+    def download(self, asset_id, size):
         if asset_id not in self.downloads:
             raise AssertionError(f"Unexpected asset download: {asset_id}")
-        return self.downloads[asset_id]
+        data = self.downloads[asset_id]
+        return data, hashlib.sha256(data).hexdigest()
 
 
 class HistoricalRepairTests(unittest.TestCase):
@@ -281,7 +282,7 @@ class HistoricalRepairTests(unittest.TestCase):
         release = {**observation["releaseBefore"], "assets": [asset]}
 
         class MetadataOnlyAPI(ReadOnlyAPI):
-            def download(self, asset_id):
+            def download(self, asset_id, size):
                 raise AssertionError("Draft capture must never download assets")
 
         output = self.root / "draft.json"
@@ -514,6 +515,112 @@ class HistoricalRepairTests(unittest.TestCase):
             ):
                 self.driver.public_rules(ReadOnlyAPI({}), ref, commit, names)
 
+    def test_release_snapshot_validates_all_records_before_downloading(self):
+        tag = "v2.1.0"
+        release_id = self.driver.RELEASE_IDS[tag]
+        endpoint = f"repos/{self.driver.REPOSITORY}/releases/{release_id}"
+        package, toolkit = self.driver.asset_names(tag)
+        first = {"name": package, "size": 6, "id": 10, "state": "uploaded"}
+        second = dict(first, name=toolkit, id=11, size=4)
+        for mutation in (
+            {"size": 11},
+            {"size": 5},
+            {"size": True},
+            {"size": -1},
+            {"id": 10},
+            {"name": "unexpected.zip"},
+            {"name": self.driver.PROOF},
+            {"name": package},
+            {"state": "new"},
+            {"digest": "invalid"},
+        ):
+            release = {
+                "id": release_id,
+                "tag_name": tag,
+                "draft": False,
+                "prerelease": False,
+                "assets": [first, {**second, **mutation}],
+            }
+            api = ReadOnlyAPI({endpoint: release})
+            with (
+                self.subTest(mutation=mutation),
+                patch.object(self.driver, "MAX_ARCHIVE_BYTES", 10),
+                patch.object(
+                    api, "download", side_effect=AssertionError("unexpected download")
+                ) as download,
+                self.assertRaises(self.driver.RepairError),
+            ):
+                self.driver.release_snapshot(api, tag)
+            download.assert_not_called()
+        with patch.object(self.driver, "MAX_ARCHIVE_BYTES", 10):
+            self.assertEqual(
+                self.driver._validate_existing_assets(tag, [first, second]),
+                {package, toolkit},
+            )
+
+    def test_verify_rejects_oversized_retained_assets_before_download(self):
+        tag = "v2.0.1"
+        release_id = self.driver.RELEASE_IDS[tag]
+        candidate = {
+            "schemaVersion": 1,
+            "repository": self.driver.REPOSITORY,
+            "tag": tag,
+            "releaseBefore": {
+                "id": release_id,
+                "tag_name": tag,
+                "draft": False,
+                "prerelease": False,
+            },
+            "assetsBefore": [
+                {
+                    "id": 10,
+                    "name": self.driver.asset_names(tag)[0],
+                    "size": self.driver.MAX_ARCHIVE_BYTES + 1,
+                    "state": "uploaded",
+                    "sha256": "0" * 64,
+                }
+            ],
+        }
+        (self.root / "candidate.json").write_text(
+            json.dumps(candidate), encoding="utf-8"
+        )
+        with (
+            patch.object(self.driver, "tag_identity", return_value={"tag": tag}),
+            self.assertRaisesRegex(self.driver.RepairError, "asset size"),
+        ):
+            self.driver.verify(self.root, self.root, api=ReadOnlyAPI({}))
+
+    def test_asset_stream_stops_at_declared_size_plus_one_and_on_interruption(self):
+        class Interrupted(io.BytesIO):
+            def read(self, size):
+                if self.tell():
+                    raise OSError("transfer interrupted")
+                return super().read(size)
+
+        payload = b"q" * (128 * 1024)
+        for stream, size, consumed in (
+            (io.BytesIO(payload), 12, 13),
+            (Interrupted(payload), len(payload), 64 * 1024),
+            (io.BytesIO(payload[:6]), len(payload), 6),
+        ):
+            with (
+                self.subTest(size=size, consumed=consumed),
+                patch.object(
+                    self.driver.git_objects.process_runner, "ProcessScope"
+                ) as runner,
+                patch.object(
+                    self.driver, "run", side_effect=AssertionError("unbounded download")
+                ),
+            ):
+                scope = runner.return_value.__enter__.return_value
+                scope.process.stdout = stream
+                scope.process.wait.return_value = 0
+                scope.expired.is_set.return_value = False
+                with self.assertRaises(self.driver.RepairError):
+                    self.driver.PublicAPI().download(10, size)
+                self.assertEqual(stream.tell(), consumed)
+                runner.return_value.__exit__.assert_called_once()
+
     def test_release_snapshot_rejects_corrupt_downloads_and_incomplete_reuse(self):
         name = "git-starter-kit-v2.0.1-with-agent-rules.zip"
         archive = archive_bytes({"hello": b"original bytes"})
@@ -652,7 +759,7 @@ class HistoricalRepairTests(unittest.TestCase):
             self.driver.run([str(self.root / "missing-native-command")])
 
     def test_read_only_api_preserves_binary_assets_and_checks_http_failures(self):
-        binary = archive_bytes({"payload": b"\0\xff\0"})
+        binary = archive_bytes({"payload": b"\0\xff\0" * 32768})
 
         def network(command, **options):
             self.assertEqual(command[:4], ["gh", "api", "--method", "GET"])
@@ -660,9 +767,6 @@ class HistoricalRepairTests(unittest.TestCase):
                 return subprocess.CompletedProcess(
                     command, 0, b'{"id":100,"tag_name":"v3.0.0"}', b""
                 )
-            if command[-1] == "repos/asphyx0r/git-starter-kit/releases/assets/10":
-                self.assertIn("Accept: application/octet-stream", command)
-                return subprocess.CompletedProcess(command, 0, binary, b"")
             return subprocess.CompletedProcess(command, 1, b"", b"HTTP 403: forbidden")
 
         with patch.object(self.driver.subprocess, "run", side_effect=network):
@@ -671,9 +775,33 @@ class HistoricalRepairTests(unittest.TestCase):
                 api.get("repos/asphyx0r/git-starter-kit/releases/latest"),
                 {"id": 100, "tag_name": "v3.0.0"},
             )
-            self.assertEqual(api.download(10), binary)
             with self.assertRaisesRegex(self.driver.RepairError, "403"):
                 api.get("repos/asphyx0r/git-starter-kit/releases/forbidden")
+
+        with patch.object(
+            self.driver.git_objects.process_runner, "ProcessScope"
+        ) as runner:
+            scope = runner.return_value.__enter__.return_value
+            scope.expired.is_set.return_value = False
+            scope.process.wait.return_value = 0
+            scope.process.stdout = io.BytesIO(binary)
+            self.assertEqual(
+                api.download(10, len(binary)),
+                (binary, hashlib.sha256(binary).hexdigest()),
+            )
+            command = runner.call_args.args[0]
+            self.assertEqual(command[:4], ["gh", "api", "--method", "GET"])
+            self.assertIn("Accept: application/octet-stream", command)
+            self.assertEqual(
+                command[-1], "repos/asphyx0r/git-starter-kit/releases/assets/10"
+            )
+            scope.process.stdout = io.BytesIO(binary)
+            scope.process.wait.return_value = 1
+            with self.assertRaisesRegex(self.driver.RepairError, "Incomplete"):
+                api.download(10, len(binary))
+            scope.expired.is_set.return_value = True
+            with self.assertRaisesRegex(self.driver.RepairError, "timed out"):
+                api.download(10, len(binary))
 
     def test_rejects_unsafe_and_duplicate_archive_paths(self):
         for name in ["../escape", "/absolute", "a//b", "a/./b", "C:/drive"]:
@@ -856,6 +984,111 @@ class HistoricalRepairTests(unittest.TestCase):
             self.assertNotIn(name, environment)
         self.assertNotIn("GIT_CONFIG_COUNT", environment)
         self.assertEqual(Path(environment["GH_CONFIG_DIR"]).parent, self.root / "home")
+
+    def prepare_candidate(self, output):
+        tag = "v1.7.3"
+        api = ReadOnlyAPI(
+            {
+                f"repos/{self.driver.REPOSITORY}/releases/latest": {
+                    "id": 1,
+                    "tag_name": tag,
+                }
+            }
+        )
+
+        def build(root, tag, payload, rules, upstream):
+            (payload / self.driver.asset_names(tag)[0]).write_bytes(b"fixture")
+            return []
+
+        with (
+            patch.object(self.driver, "tag_identity", return_value={"tag": tag}),
+            patch.object(self.driver, "release_snapshot", return_value=(None, [], {})),
+            patch.object(self.driver, "public_rules", return_value=({}, {})),
+            patch.object(self.driver, "build_archives", side_effect=build),
+            patch.object(
+                self.driver, "build_proof", return_value={"transformations": []}
+            ),
+        ):
+            return self.driver.prepare(self.root, tag, output, api=api)
+
+    def test_prepare_cleans_interrupted_candidate_and_allows_retry(self):
+        output = self.root / "candidate"
+        with (
+            patch.object(self.driver, "notes_body", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.prepare_candidate(output)
+        self.assertEqual(list(self.root.iterdir()), [])
+        candidate = self.prepare_candidate(output)
+        self.assertEqual(list(self.root.iterdir()), [output])
+        self.assertEqual(
+            self.driver.read_json_file(output / "candidate.json"), candidate
+        )
+
+    def test_prepare_verifies_once_and_changed_download_fails_requalification(self):
+        output = self.root / "candidate"
+        with patch.object(self.driver, "verify", wraps=self.driver.verify) as verify:
+            candidate = self.prepare_candidate(output)
+        verify.assert_called_once()
+
+        downloaded = self.root / "downloaded"
+        shutil.copytree(output, downloaded)
+        proof = downloaded / "payload" / self.driver.PROOF
+        proof.write_bytes(b"!" + proof.read_bytes()[1:])
+        with (
+            patch.object(
+                self.driver, "tag_identity", return_value={"tag": candidate["tag"]}
+            ),
+            self.assertRaisesRegex(self.driver.RepairError, "Payload digest mismatch"),
+        ):
+            self.driver.verify(self.root, downloaded, api=ReadOnlyAPI({}))
+
+    def test_prepare_preserves_concurrent_empty_candidate_directory(self):
+        output = self.root / "candidate"
+        verify = self.driver.verify
+        concurrent = []
+
+        def occupy_after_verification(root, bundle, **kwargs):
+            candidate = verify(root, bundle, **kwargs)
+            output.mkdir()
+            concurrent.append(output.stat())
+            return candidate
+
+        with (
+            patch.object(self.driver, "verify", side_effect=occupy_after_verification),
+            self.assertRaises(FileExistsError),
+        ):
+            self.prepare_candidate(output)
+        self.assertEqual(list(self.root.iterdir()), [output])
+        self.assertEqual(list(output.iterdir()), [])
+        self.assertTrue(os.path.samestat(output.stat(), concurrent[0]))
+
+    def test_prepare_rejects_invalid_candidate_before_publication(self):
+        output = self.root / "candidate"
+        verify = self.driver.verify
+
+        def corrupt_before_verification(root, bundle, **kwargs):
+            (bundle / "payload" / self.driver.PROOF).write_bytes(b"corrupt")
+            return verify(root, bundle, **kwargs)
+
+        with (
+            patch.object(
+                self.driver, "verify", side_effect=corrupt_before_verification
+            ),
+            self.assertRaisesRegex(self.driver.RepairError, "Payload digest mismatch"),
+        ):
+            self.prepare_candidate(output)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    @unittest.skipIf(os.name == "nt", "Symlink creation requires Windows privileges")
+    def test_prepare_refuses_dangling_output_link(self):
+        output = self.root / "candidate"
+        destination = self.root / "outside"
+        output.symlink_to(destination, target_is_directory=True)
+        with self.assertRaisesRegex(self.driver.RepairError, "preexisting"):
+            self.prepare_candidate(output)
+        self.assertFalse(destination.exists())
+        self.assertTrue(output.is_symlink())
 
     def test_prepare_refuses_preexisting_output_without_any_source_or_network_change(
         self,
@@ -1224,8 +1457,8 @@ class HistoricalRepairTests(unittest.TestCase):
                     "content": base64.b64encode(blobs[object_id]).decode(),
                 }
 
-            def download(self, asset_id):
-                return zip_content
+            def download(self, asset_id, size):
+                return zip_content, hashlib.sha256(zip_content).hexdigest()
 
         bundle = self.root / "bundle"
         with patch.dict(self.driver.TAGS, {"v2.0.1": commit}):

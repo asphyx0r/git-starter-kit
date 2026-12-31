@@ -447,19 +447,45 @@ class PublicAPI:
         ]
         return json.loads(run(command, timeout=90))
 
-    def download(self, asset_id: int) -> bytes:
-        return run(
-            [
-                "gh",
-                "api",
-                "--method",
-                "GET",
-                "-H",
-                "Accept: application/octet-stream",
-                f"repos/{REPOSITORY}/releases/assets/{asset_id}",
-            ],
-            timeout=180,
-        )
+    def download(self, asset_id: int, size: int) -> tuple[bytes, str]:
+        if type(size) is not int or not 0 < size <= MAX_ARCHIVE_BYTES:
+            raise RepairError("Invalid release asset size")
+        command = [
+            "gh",
+            "api",
+            "--method",
+            "GET",
+            "-H",
+            "Accept: application/octet-stream",
+            f"repos/{REPOSITORY}/releases/assets/{asset_id}",
+        ]
+        data = io.BytesIO()
+        checksum = hashlib.sha256()
+        try:
+            with git_objects.process_runner.ProcessScope(
+                command, timeout=180, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+            ) as scope:
+                stream = scope.process.stdout
+                while chunk := stream.read(min(64 * 1024, size - data.tell() + 1)):
+                    if data.tell() + len(chunk) > size:
+                        raise RepairError(
+                            f"Release asset {asset_id} exceeds declared size"
+                        )
+                    checksum.update(chunk)
+                    data.write(chunk)
+                status = scope.process.wait(timeout=scope.work_remaining())
+                if scope.expired.is_set():
+                    raise RepairError(f"Release asset download timed out: {asset_id}")
+                if status or data.tell() != size:
+                    raise RepairError(
+                        f"Incomplete release asset download: {asset_id} "
+                        f"(gh exit {status}, received {data.tell()} of {size} bytes)"
+                    )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RepairError(
+                f"Cannot download release asset {asset_id}: {error}"
+            ) from error
+        return data.getvalue(), checksum.hexdigest()
 
 
 def public_rules(
@@ -582,6 +608,53 @@ def require_release_absent(api: Any, tag: str) -> None:
         page += 1
 
 
+def _validate_existing_assets(tag: str, assets: Any) -> set[str]:
+    if not isinstance(assets, list):
+        raise RepairError("Invalid existing release assets")
+    allowed = set(asset_names(tag)) if tag in RELEASE_IDS else set()
+    names: set[str] = set()
+    identifiers: set[int] = set()
+    total = 0
+    for asset in assets:
+        if not isinstance(asset, dict):
+            raise RepairError("Invalid existing asset record")
+        name = asset.get("name")
+        asset_id = asset.get("id")
+        size = asset.get("size")
+        if name == PROOF:
+            raise RepairError(
+                "Release already has a historical repair proof; use its sealed original candidate"
+            )
+        if not isinstance(name, str) or name not in allowed:
+            raise RepairError("Unexpected existing release asset names")
+        if tag not in REUSED_TAGS and name.endswith(".zip"):
+            raise RepairError(
+                "Refusing to rebuild a release with preexisting ZIP assets"
+            )
+        if (
+            name in names
+            or type(asset_id) is not int
+            or asset_id <= 0
+            or asset_id in identifiers
+            or asset.get("state") != "uploaded"
+        ):
+            raise RepairError("Invalid or duplicate existing asset")
+        if type(size) is not int or size <= 0 or total + size > MAX_ARCHIVE_BYTES:
+            raise RepairError("Invalid or excessive cumulative release asset size")
+        advertised = asset.get("digest")
+        if advertised is not None and (
+            not isinstance(advertised, str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", advertised)
+        ):
+            raise RepairError(f"Invalid release asset digest: {name}")
+        names.add(name)
+        identifiers.add(asset_id)
+        total += size
+    if tag in REUSED_TAGS and names != allowed:
+        raise RepairError("Historical existing assets are missing")
+    return names
+
+
 def release_snapshot(
     api: Any, tag: str
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, bytes]]:
@@ -590,14 +663,12 @@ def release_snapshot(
         return None, [], {}
     release = api.get(f"repos/{REPOSITORY}/releases/{RELEASE_IDS[tag]}")
     validate_release_before(tag, release)
+    _validate_existing_assets(tag, release.get("assets"))
     assets = []
     content = {}
     for asset in release["assets"]:
-        name = safe_path(asset["name"])
-        if "/" in name or name in content or asset["state"] != "uploaded":
-            raise RepairError("Invalid or duplicate existing asset")
-        data = api.download(asset["id"])
-        sha256 = digest(data)
+        name = asset["name"]
+        data, sha256 = api.download(asset["id"], asset["size"])
         if len(data) != asset["size"] or asset.get("digest") not in {
             None,
             "sha256:" + sha256,
@@ -613,9 +684,6 @@ def release_snapshot(
             }
         )
         content[name] = data
-    baseline_names = set(asset_names(tag)) if tag in REUSED_TAGS else set()
-    if not baseline_names.issubset(content):
-        raise RepairError("Historical existing assets are missing")
     return (
         {key: release[key] for key in RELEASE_STATE_FIELDS},
         sorted(assets, key=lambda asset: asset["name"]),
@@ -1391,6 +1459,22 @@ def notes_body(
     return ((previous.rstrip() + "\n\n") if previous else "") + text
 
 
+def _publish_candidate(staging: Path, output: Path) -> None:
+    # A plain POSIX rename can replace a concurrently created empty directory.
+    installer_path = (
+        Path(__file__).resolve().parent / "quality/install-external-tools.py"
+    )
+    spec = importlib.util.spec_from_file_location("repair_publication", installer_path)
+    if spec is None or spec.loader is None:
+        raise RepairError(f"Cannot load directory publisher: {installer_path}")
+    installer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(installer)
+    try:
+        installer._publish(staging, output)
+    except installer.InstallerError as error:
+        raise RepairError(str(error)) from error
+
+
 def prepare(
     root: Path,
     tag: str,
@@ -1399,34 +1483,41 @@ def prepare(
     api: Any = None,
     draft_release_snapshot: Path | None = None,
 ) -> dict[str, Any]:
-    root = root.resolve()
-    output = output.resolve()
-    if output.exists():
+    output = output.parent.resolve() / output.name
+    if os.path.lexists(output):
         raise RepairError("Refusing preexisting output directory")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".repair-", dir=output.parent) as work:
+        staging = Path(work) / "bundle"
+        candidate = _prepare_candidate(
+            root.resolve(), tag, staging, api or PublicAPI(), draft_release_snapshot
+        )
+        _publish_candidate(staging, output)
+        return candidate
+
+
+def _prepare_candidate(
+    root: Path,
+    tag: str,
+    output: Path,
+    api: Any,
+    draft_release_snapshot: Path | None,
+) -> dict[str, Any]:
     release_observation = (
         read_release_observation(draft_release_snapshot, tag)
         if draft_release_snapshot is not None
         else None
     )
     identity = tag_identity(root, tag)
-    api = api or PublicAPI()
     if release_observation is None:
         release, existing, retained = release_snapshot(api, tag)
     else:
         release = release_observation["releaseBefore"]
         existing = []
         retained = {}
-    if PROOF in retained:
-        raise RepairError(
-            "Release already has a historical repair proof; use its sealed original candidate"
-        )
     latest = api.get(f"repos/{REPOSITORY}/releases/latest")
     latest_before = {"id": latest["id"], "tag": latest["tag_name"]}
     names = asset_names(tag)
-    if set(retained) - set(names):
-        raise RepairError("Unexpected existing release asset names")
-    if tag not in REUSED_TAGS and any(name.endswith(".zip") for name in retained):
-        raise RepairError("Refusing to rebuild a release with preexisting ZIP assets")
     run_identity = qualification()
     prepared_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     if tag in REUSED_TAGS:
@@ -1549,11 +1640,13 @@ def verify(root: Path, bundle: Path, *, api: Any = None) -> dict[str, Any]:
         raise RepairError("Unexpected bundle paths")
     expected_names = set(asset_names(tag)) | {PROOF}
     before = candidate["assetsBefore"]
-    if len({asset["name"] for asset in before}) != len(before) or len(
-        {asset["id"] for asset in before}
-    ) != len(before):
-        raise RepairError("Duplicate existing asset identity")
-    retained_names = {asset["name"] for asset in before}
+    retained_names = _validate_existing_assets(tag, before)
+    if any(
+        not isinstance(record.get("sha256"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", record["sha256"])
+        for record in before
+    ):
+        raise RepairError("Invalid retained asset digest")
     payload_records = candidate["payload"]
     payload_names = {record["name"] for record in payload_records}
     if (
@@ -1571,18 +1664,18 @@ def verify(root: Path, bundle: Path, *, api: Any = None) -> dict[str, Any]:
         if len(content) != record["size"] or digest(content) != record["sha256"]:
             raise RepairError(f"Payload digest mismatch: {record['name']}")
     api = api or PublicAPI()
-    retained = (
-        regular_files(bundle / "retained", retained_names)
-        if (bundle / "retained").exists()
-        else {record["name"]: api.download(record["id"]) for record in before}
-    )
+    retained = {}
+    if (bundle / "retained").exists():
+        retained = regular_files(bundle / "retained", retained_names)
     for record in before:
-        content = retained[record["name"]]
-        if (
-            len(content) != record["size"]
-            or digest(content) != record["sha256"]
-            or record["state"] != "uploaded"
-        ):
+        name = record["name"]
+        if name in retained:
+            content = retained[name]
+            sha256 = digest(content)
+        else:
+            content, sha256 = api.download(record["id"], record["size"])
+            retained[name] = content
+        if len(content) != record["size"] or sha256 != record["sha256"]:
             raise RepairError("Retained asset digest/identity mismatch")
     archives = {**retained, **payload}
     archives.pop(PROOF)
