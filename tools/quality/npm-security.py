@@ -18,6 +18,65 @@ from typing import Any
 VERSION = "0.1.0"
 AUDIT_TIMEOUT_SECONDS = 120
 SEVERITIES = ("info", "low", "moderate", "high", "critical")
+DEPENDENCY_FLAGS = ("dev", "optional", "peer", "peerOptional")
+
+
+def validate_inventory(counts: Any, vulnerabilities: dict[str, Any]) -> None:
+    """Require the complete npm inventory, including development dependencies."""
+    if (
+        not isinstance(counts, dict)
+        or set(counts) != {"prod", "total", *DEPENDENCY_FLAGS}
+        or any(type(value) is not int or value < 0 for value in counts.values())
+        or not counts["dev"]
+        or not counts["prod"]
+    ):
+        raise ValueError("Invalid npm dependency inventory")
+
+    # Arborist counts the root in prod but not total. Other flags may overlap.
+    flagged = counts["total"] + 1 - counts["prod"]
+    categories = [counts[flag] for flag in DEPENDENCY_FLAGS]
+    nodes = {node for record in vulnerabilities.values() for node in record["nodes"]}
+    if not max(categories) <= flagged <= sum(categories) or counts["total"] < max(
+        len(nodes), len(vulnerabilities)
+    ):
+        raise ValueError("Inconsistent npm dependency counts")
+
+
+def validate_locked_inventory(root: Path, counts: dict[str, int]) -> None:
+    """Compare the audited inventory with the packages in the quality lock."""
+    lock = json.loads((root / "package-lock.json").read_text(encoding="utf-8"))
+    packages = lock.get("packages") if isinstance(lock, dict) else None
+    if not isinstance(packages, dict) or "" not in packages:
+        raise ValueError("Missing npm lock inventory")
+    records = list(packages.values())
+    if any(
+        not isinstance(record, dict)
+        or any(type(record.get(flag, False)) is not bool for flag in DEPENDENCY_FLAGS)
+        for record in records
+    ):
+        raise ValueError("Invalid npm lock inventory")
+
+    # Only platform-specific optional packages can account for a smaller tree.
+    optional = [
+        record
+        for record in records
+        if record.get("optional")
+        and any(record.get(key) for key in ("os", "cpu", "libc"))
+    ]
+    missing = len(records) - 1 - counts["total"]
+    prod = sum(
+        not any(record.get(flag) for flag in DEPENDENCY_FLAGS) for record in records
+    )
+    if prod != counts["prod"] or not 0 <= missing <= len(optional):
+        raise ValueError("npm dependency inventory contradicts the lock")
+    for flag in DEPENDENCY_FLAGS:
+        deficit = sum(record.get(flag, False) for record in records) - counts[flag]
+        eligible = sum(record.get(flag, False) for record in optional)
+        if not (
+            0 <= deficit <= eligible
+            and 0 <= missing - deficit <= len(optional) - eligible
+        ):
+            raise ValueError(f"npm dependency count contradicts the lock: {flag}")
 
 
 def evaluate_audit(report: dict[str, Any]) -> dict[str, Any]:
@@ -66,9 +125,9 @@ def evaluate_audit(report: dict[str, Any]) -> dict[str, Any]:
         counts[record["severity"]] += 1
     counts["total"] = len(vulnerabilities)
     metadata = report.get("metadata")
-    reported_counts = (
-        metadata.get("vulnerabilities") if isinstance(metadata, dict) else None
-    )
+    if not isinstance(metadata, dict):
+        raise ValueError("Missing npm audit metadata")
+    reported_counts = metadata.get("vulnerabilities")
     if (
         not isinstance(reported_counts, dict)
         or set(reported_counts) != set(counts)
@@ -78,6 +137,7 @@ def evaluate_audit(report: dict[str, Any]) -> dict[str, Any]:
         or reported_counts != counts
     ):
         raise ValueError("Inconsistent npm vulnerability counts")
+    validate_inventory(metadata.get("dependencies"), vulnerabilities)
 
     complete: set[str] = set()
     active: set[str] = set()
@@ -162,6 +222,7 @@ def audit(root: Path, *, dry_run: bool = False) -> dict[str, Any]:
             if returncode not in {0, 1}:
                 raise ValueError(f"npm audit failed ({returncode}): {stderr.strip()}")
     result = evaluate_audit(json.loads(stdout))
+    validate_locked_inventory(root, result["rawReport"]["metadata"]["dependencies"])
     if returncode != int(bool(result["blocked"])):
         raise ValueError("npm audit exit status contradicts the report")
     return result
