@@ -1188,8 +1188,8 @@ execute:
 
 `merge-pull-request.py` provides the local request side and workflow execution
 side of the guarded squash merge path. `request` validates the exact message,
-repository, default branch, pull request head, effective required-check
-contexts, repository auto-merge setting, and applicable merge-queue rules
+repository, default branch, pull request head, required checks and their
+configured GitHub App identities, repository auto-merge setting and merge-queue rules
 before it sends one `guarded-squash-merge` repository dispatch. It then waits
 for the workflow-specific `Guarded merge <UUID>` run.
 

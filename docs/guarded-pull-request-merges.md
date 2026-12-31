@@ -11,7 +11,7 @@ The requester validates the exact UTF-8 message with the repository-pinned
 Commitlint, seals the pull request number and 40-character head SHA, and sends a
 `guarded-squash-merge` repository dispatch. The workflow correlates the request
 with `Guarded merge <UUID>` and checks out only the immutable default-branch
-commit in `github.sha`, with credential persistence disabled.
+commit resolved by `activation`, with credential persistence disabled.
 
 The workflow never checks out or executes pull request code. Fork pull requests
 are therefore supported. Its first pass has only `contents: read` and
@@ -23,18 +23,24 @@ audit` workflow on a `pull_request` event. The tool brackets that check query
 with reads of the pull request head SHA so a concurrent head update fails
 closed.
 
-An effective required-check rule may use a null `integration_id` or a positive
-integer such as the GitHub Actions App ID. The preflight rejects booleans,
-strings, and nonpositive values, binds the visible context, workflow, event,
-state, and head SHA, and leaves enforcement of the configured integration ID
-to GitHub when the merge is attempted.
+Each pass reads the [check results](https://docs.github.com/en/graphql/reference/checks)
+for the latest pull request commit through GraphQL and verifies the sealed SHA
+on every page. When a rule specifies a positive `integration_id`, every result
+for that context must identify the expected GitHub App through
+`checkSuite.app.databaseId`. A missing or different App, a legacy commit
+status without App identity, or an incomplete response stops validation.
+GitHub also enforces the rule when it evaluates the merge.
+
+A null `integration_id` permits any source for that rule. The successful state
+and the audit workflow and event requirements still apply. The guard rejects
+boolean, string and nonpositive integration IDs.
 
 The final read in each pass uses a dedicated GraphQL query for the pull request
 head, base target, auto-merge request, actual merge-queue membership, and
 merge-queue availability. GitHub CLI's `pr view --json` does not expose both
 merge-queue booleans. This final point-in-time read closes head, base, auto, or
-queue changes that occur while checks are inspected; a change after that read
-and before `gh pr merge` remains an API race, so the exact postcondition below
+queue changes that occur while checks are inspected. A change after that read
+and before the merge API call remains a race, so the exact postcondition below
 is still mandatory.
 
 Only after that pass succeeds does the workflow mint the existing GitHub App
