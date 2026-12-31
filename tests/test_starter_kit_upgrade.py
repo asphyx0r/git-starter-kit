@@ -230,6 +230,103 @@ class StarterKitUpgradeTests(unittest.TestCase):
         manifest, files = UPGRADE.load_upgrade(self.upgrade_package)
         return manifest, files, UPGRADE.evaluate_target(manifest, files, target)
 
+    def test_baseline_plan_preserves_all_strategies_fields_and_order(self):
+        target = self.create_target()
+        (target / "project notes.txt").write_bytes(b"untouched")
+        _, _, plan = self.load_plan(target)
+        expected = []
+        for path, strategy, action in (
+            ("AGENTS.md", "agent-rules", "delegate-agent-rules"),
+            ("BRANCH_RULES.md", "agent-rules", "delegate-agent-rules"),
+            ("CODING_RULES.md", "agent-rules", "delegate-agent-rules"),
+            ("COMMIT_RULES.md", "agent-rules", "delegate-agent-rules"),
+            ("DOCUMENTATION_RULES.md", "agent-rules", "delegate-agent-rules"),
+            ("LANGUAGE_RULES.md", "agent-rules", "delegate-agent-rules"),
+            ("README.md", "initialize-only", "review-initialize-only"),
+            ("RELEASE_RULES.md", "agent-rules", "delegate-agent-rules"),
+            (UPGRADE.PROVENANCE_PATH, "agent-rules", "update"),
+            (UPGRADE.FILES_MANIFEST_PATH, "replace", "add"),
+            ("a.txt", "replace", "update"),
+            ("merge.txt", "merge", "update"),
+            ("new.txt", "replace", "add"),
+            (UPGRADE.STARTER_MANIFEST_PATH, "starter-kit-state", "update"),
+        ):
+            base = self.base_files.get(path)
+            digest = UPGRADE.sha256_bytes(base) if base is not None else None
+            expected.append(
+                {
+                    "path": path,
+                    "strategy": strategy,
+                    "action": action,
+                    "localCanonicalSha256": digest,
+                    "baseCanonicalSha256": digest,
+                    "newCanonicalSha256": UPGRADE.sha256_bytes(self.new_files[path]),
+                    "localMode": stat.S_IMODE((target / path).stat().st_mode)
+                    if os.name != "nt" and base is not None
+                    else None,
+                    "modeAligned": os.name == "nt" or base is not None,
+                    "modeOnly": False,
+                }
+            )
+        self.assertEqual(
+            json_bytes(plan),
+            json_bytes(
+                {
+                    "schemaVersion": 2,
+                    "target": str(target),
+                    "provenance": "base",
+                    "clean": True,
+                    "preservedUntrackedPaths": ["project notes.txt"],
+                    "actions": expected,
+                    "obsoletePaths": ["removed.txt"],
+                    "summary": {
+                        "add": 2,
+                        "aligned": 0,
+                        "delegate-agent-rules": 7,
+                        "conflict-merge": 0,
+                        "conflict-missing": 0,
+                        "conflict-modified": 0,
+                        "merge": 0,
+                        "preserve": 0,
+                        "review-initialize-only": 1,
+                        "update": 4,
+                    },
+                    "applicable": True,
+                }
+            ),
+        )
+
+    def test_plan_distinguishes_conflicts_and_blocking_git_paths(self):
+        target = self.create_target()
+        (target / "a.txt").unlink()
+        (target / "merge.txt").write_bytes(b"conflicting edit\n")
+        (target / "new.txt").write_bytes(b"custom file\n")
+        manifest, files = UPGRADE.load_upgrade(self.upgrade_package)
+        planning = importlib.import_module("starter_kit_upgrade.planning")
+        journal = mock.Mock()
+        status = f"?? z.txt\0?? {UPGRADE.ADOPTION_PATH}\0 M a.txt\0?? a\nb.txt\0"
+        with (
+            mock.patch.object(
+                planning,
+                "run_git",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, "true\n\n"),
+                    subprocess.CompletedProcess([], 0, status),
+                ],
+            ),
+            mock.patch.object(planning, "merge_text_payload", return_value=None),
+        ):
+            plan = UPGRADE.evaluate_target(manifest, files, target, journal)
+        self.assertFalse(plan["clean"])
+        self.assertFalse(plan["applicable"])
+        self.assertEqual(plan["preservedUntrackedPaths"], ["a\nb.txt", "z.txt"])
+        for conflict in ("conflict-merge", "conflict-modified", "conflict-missing"):
+            self.assertEqual(plan["summary"][conflict], 1)
+        for blocked in (f"?? {UPGRADE.ADOPTION_PATH}", " M a.txt"):
+            journal.write.assert_any_call(
+                "WARNING", "target-analysis", f"BLOCKING_GIT_STATUS={blocked}"
+            )
+
     def rebuild_content_upgrade(self, base, new, path="merge.txt"):
         self.base_files[path] = base
         self.new_files[path] = new

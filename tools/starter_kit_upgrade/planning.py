@@ -10,7 +10,7 @@ import re
 import stat
 import subprocess
 import tempfile
-from typing import Any
+from typing import Any, NamedTuple
 
 from .archive import updated_agent_rules_provenance
 from .common import (
@@ -221,23 +221,9 @@ def updated_starter_manifest(
     return normalized_starter_manifest(new_value, source)
 
 
-def evaluate_target(
-    manifest: dict[str, Any],
-    files: dict[str, bytes],
-    root: Path,
-    journal: RunJournal | None = None,
-) -> dict[str, Any]:
-    if journal is not None:
-        journal.phase("target-analysis", "START")
-        journal.write("INFO", "target-analysis", f"TARGET={root}")
-    if not root.is_dir():
-        raise UpgradeError(f"Target directory does not exist: {root}")
-    location = run_git(root, "rev-parse", "--is-inside-work-tree", "--show-prefix")
-    if location.returncode != 0:
-        raise UpgradeError(f"Target is not a Git repository: {root}")
-    if location.stdout.splitlines() != ["true", ""]:
-        raise UpgradeError(f"Target must be a Git worktree root: {root}")
-
+def _target_provenance(
+    root: Path, manifest: dict[str, Any]
+) -> tuple[str, dict[str, Any] | None]:
     provenance_path = target_path(root, PROVENANCE_PATH)
     provenance_status = "invalid"
     if provenance_path.is_file():
@@ -255,181 +241,185 @@ def evaluate_target(
     adoption = validate_adoption(root, manifest, target_path(root, ADOPTION_PATH))
     if provenance_status == "invalid" and adoption is not None:
         provenance_status = "adopted"
+    source = adoption.get("starterKitSource") if adoption is not None else None
+    return provenance_status, source if isinstance(source, dict) else None
+
+
+class _FileContent(NamedTuple):
+    local: bytes | None
+    local_kind: str
+    local_digest: str | None
+    raw_digest: str | None
+    base_kind: str | None
+    base_digest: str | None
+    new_kind: str
+    new_digest: str | None
+
+
+def _compare_content(
+    entry: dict[str, Any], local: bytes | None, schema_version: int
+) -> _FileContent:
+    new_kind = str(entry.get("contentKind", "binary"))
+    base_kind = entry["baseContentKind"] if schema_version == 4 else new_kind
+    local_kind = new_kind
+    local_digest: str | None = None
+    raw_digest: str | None = None
+    if local is not None:
+        if base_kind is not None and base_kind != new_kind:
+            local_kind, local_digest = content_metadata(local)
+            raw_digest = sha256_bytes(local)
+        elif schema_version < 2:
+            local_digest = sha256_bytes(local)
+        else:
+            try:
+                local_digest = canonical_sha256(local, new_kind)
+            except UnicodeDecodeError:
+                raw_digest = sha256_bytes(local)
+    return _FileContent(
+        local=local,
+        local_kind=local_kind,
+        local_digest=local_digest,
+        raw_digest=raw_digest,
+        base_kind=base_kind,
+        base_digest=entry.get("baseCanonicalSha256")
+        if schema_version >= 2
+        else entry.get("baseSha256"),
+        new_kind=new_kind,
+        new_digest=entry.get("newCanonicalSha256")
+        if schema_version >= 2
+        else entry["newSha256"],
+    )
+
+
+def _managed_action(
+    entry: dict[str, Any], files: dict[str, bytes], content: _FileContent
+) -> str:
+    if content.local is not None and content.local_digest is None:
+        return "conflict-modified"
+    if (
+        content.local_kind == content.new_kind
+        and content.local_digest == content.new_digest
+    ):
+        return "aligned"
+    if content.local is None:
+        return "add" if content.base_digest is None else "conflict-missing"
+    if (
+        content.local_kind == content.base_kind
+        and content.local_digest == content.base_digest
+    ):
+        return "update"
+    if (
+        entry["strategy"] != "merge"
+        or content.new_kind != "text"
+        or content.base_kind != content.new_kind
+        or entry.get("basePayload") not in files
+    ):
+        return "conflict-modified"
+    merged = merge_text_payload(
+        content.local, files[entry["basePayload"]], files[entry["payload"]]
+    )
+    if merged is None:
+        return "conflict-merge"
+    if canonical_sha256(merged, content.new_kind) == content.local_digest:
+        return "aligned"
+    return "merge"
+
+
+def _strategy_action(
+    entry: dict[str, Any],
+    files: dict[str, bytes],
+    content: _FileContent,
+    adopted_source: dict[str, Any] | None,
+) -> str:
+    strategy = entry["strategy"]
+    if strategy == "agent-rules":
+        if entry["path"] != PROVENANCE_PATH:
+            return "delegate-agent-rules"
+        try:
+            updated = updated_agent_rules_provenance(
+                content.local, files[entry["payload"]]
+            )
+        except UpgradeError:
+            return "conflict-missing" if content.local is None else "conflict-modified"
+        if canonical_sha256(updated, content.new_kind) == content.local_digest:
+            return "delegate-agent-rules"
+        return "update"
+    if strategy == "starter-kit-state":
+        base_payload = entry.get("basePayload")
+        return starter_manifest_action(
+            content.local,
+            files[base_payload] if isinstance(base_payload, str) else None,
+            files[entry["payload"]],
+            adopted_source,
+        )
+    if strategy == "initialize-only":
+        if content.local_digest == content.new_digest:
+            return "aligned"
+        if content.base_digest != content.new_digest:
+            return "review-initialize-only"
+        return "preserve"
+    return _managed_action(entry, files, content)
+
+
+def _plan_file(
+    local_path: Path,
+    entry: dict[str, Any],
+    files: dict[str, bytes],
+    schema_version: int,
+    adopted_source: dict[str, Any] | None,
+    journal: RunJournal | None,
+) -> dict[str, Any]:
+    local = local_path.read_bytes() if local_path.is_file() else None
+    local_mode = (
+        stat.S_IMODE(local_path.stat().st_mode)
+        if os.name != "nt" and local is not None
+        else None
+    )
+    mode_aligned = os.name == "nt" or (
+        local_mode is not None
+        and bool(local_mode & stat.S_IXUSR) == (entry["mode"] == "100755")
+    )
+    content = _compare_content(entry, local, schema_version)
+    action = _strategy_action(entry, files, content, adopted_source)
+    mode_only = False
+    if action == "aligned" and not mode_aligned:
+        if entry["strategy"] == "initialize-only":
+            action = "review-initialize-only"
+        else:
+            action = "update"
+            mode_only = True
+    result = {
+        "path": entry["path"],
+        "strategy": entry["strategy"],
+        "action": action,
+        "localCanonicalSha256": content.local_digest,
+        "baseCanonicalSha256": content.base_digest,
+        "newCanonicalSha256": content.new_digest,
+        "localMode": local_mode,
+        "modeAligned": mode_aligned,
+        "modeOnly": mode_only,
+    }
+    if content.raw_digest is not None:
+        result["localRawSha256"] = content.raw_digest
     if journal is not None:
         journal.write(
             "INFO",
-            "target-analysis",
-            f"PROVENANCE_STATUS={provenance_status}",
+            "file",
+            (
+                f"path={entry['path']} action={action} strategy={entry['strategy']} "
+                f"localCanonicalSha256={content.local_digest} "
+                f"baseCanonicalSha256={content.base_digest} "
+                f"targetCanonicalSha256={content.new_digest} "
+                f"localMode={local_mode} targetMode={entry['mode']} "
+                f"modeAligned={mode_aligned} modeOnly={mode_only}"
+            ),
         )
+    return result
 
-    actions: list[dict[str, Any]] = []
-    destinations: set[str] = set()
-    for entry in manifest["entries"]:
-        relative = entry["path"]
-        local_path = target_path(root, relative)
-        destination_key = str(local_path.resolve()).casefold()
-        if destination_key in destinations:
-            raise UpgradeError(f"Duplicate canonical destination: {relative}")
-        destinations.add(destination_key)
-        local_content = local_path.read_bytes() if local_path.is_file() else None
-        local_mode = (
-            stat.S_IMODE(local_path.stat().st_mode)
-            if os.name != "nt" and local_content is not None
-            else None
-        )
-        mode_aligned = os.name == "nt" or (
-            local_mode is not None
-            and bool(local_mode & stat.S_IXUSR) == (entry["mode"] == "100755")
-        )
-        content_kind = str(entry.get("contentKind", "binary"))
-        schema_version = int(manifest.get("schemaVersion", 1))
-        base_content_kind = (
-            entry["baseContentKind"] if schema_version == 4 else content_kind
-        )
-        classification_changed = (
-            base_content_kind is not None and base_content_kind != content_kind
-        )
-        local_content_kind = content_kind
-        local_digest: str | None
-        local_raw_digest = None
-        try:
-            if classification_changed and local_content is not None:
-                local_content_kind, local_digest = content_metadata(local_content)
-                local_raw_digest = sha256_bytes(local_content)
-            else:
-                local_digest = (
-                    canonical_sha256(local_content, content_kind)
-                    if local_content is not None and schema_version >= 2
-                    else sha256_bytes(local_content)
-                    if local_content is not None
-                    else None
-                )
-        except UnicodeDecodeError:
-            assert local_content is not None
-            local_digest = None
-            local_raw_digest = sha256_bytes(local_content)
-        base_digest = (
-            entry.get("baseCanonicalSha256")
-            if schema_version >= 2
-            else entry.get("baseSha256")
-        )
-        new_digest = (
-            entry.get("newCanonicalSha256")
-            if schema_version >= 2
-            else entry["newSha256"]
-        )
-        strategy = entry["strategy"]
-        if strategy == "agent-rules":
-            if relative != PROVENANCE_PATH:
-                action = "delegate-agent-rules"
-            else:
-                try:
-                    updated_provenance = updated_agent_rules_provenance(
-                        local_content, files[entry["payload"]]
-                    )
-                except UpgradeError:
-                    action = (
-                        "conflict-missing"
-                        if local_content is None
-                        else "conflict-modified"
-                    )
-                else:
-                    action = (
-                        "delegate-agent-rules"
-                        if canonical_sha256(updated_provenance, content_kind)
-                        == local_digest
-                        else "update"
-                    )
-        elif strategy == "starter-kit-state":
-            base_payload = entry.get("basePayload")
-            base_content = (
-                files[base_payload] if isinstance(base_payload, str) else None
-            )
-            action = starter_manifest_action(
-                local_content,
-                base_content,
-                files[entry["payload"]],
-                adoption.get("starterKitSource")
-                if adoption is not None
-                and isinstance(adoption.get("starterKitSource"), dict)
-                else None,
-            )
-        elif strategy == "initialize-only":
-            if local_digest == new_digest:
-                action = "aligned"
-            elif base_digest != new_digest:
-                action = "review-initialize-only"
-            else:
-                action = "preserve"
-        elif local_content is not None and local_digest is None:
-            action = "conflict-modified"
-        elif local_content_kind == content_kind and local_digest == new_digest:
-            action = "aligned"
-        elif local_content is None and base_digest is None:
-            action = "add"
-        elif local_content is None:
-            action = "conflict-missing"
-        elif local_content_kind == base_content_kind and local_digest == base_digest:
-            action = "update"
-        elif (
-            strategy == "merge"
-            and content_kind == "text"
-            and base_content_kind == content_kind
-            and local_content is not None
-            and entry.get("basePayload") in files
-        ):
-            merged = merge_text_payload(
-                local_content,
-                files[entry["basePayload"]],
-                files[entry["payload"]],
-            )
-            if merged is None:
-                action = "conflict-merge"
-            elif canonical_sha256(merged, content_kind) == local_digest:
-                action = "aligned"
-            else:
-                action = "merge"
-        else:
-            action = "conflict-modified"
-        mode_only = False
-        if action == "aligned" and not mode_aligned:
-            if strategy == "initialize-only":
-                action = "review-initialize-only"
-            else:
-                action = "update"
-                mode_only = True
-        actions.append(
-            {
-                "path": relative,
-                "strategy": strategy,
-                "action": action,
-                "localCanonicalSha256": local_digest,
-                "baseCanonicalSha256": base_digest,
-                "newCanonicalSha256": new_digest,
-                "localMode": local_mode,
-                "modeAligned": mode_aligned,
-                "modeOnly": mode_only,
-            }
-        )
-        if local_raw_digest is not None:
-            actions[-1]["localRawSha256"] = local_raw_digest
-        if journal is not None:
-            journal.write(
-                "INFO",
-                "file",
-                (
-                    f"path={relative} action={action} strategy={strategy} "
-                    f"localCanonicalSha256={local_digest} "
-                    f"baseCanonicalSha256={base_digest} "
-                    f"targetCanonicalSha256={new_digest} "
-                    f"localMode={local_mode} targetMode={entry['mode']} "
-                    f"modeAligned={mode_aligned} modeOnly={mode_only}"
-                ),
-            )
 
-    conflicts = [
-        action for action in actions if action["action"].startswith("conflict-")
-    ]
+def _classify_git_status(
+    root: Path, actions: list[dict[str, Any]]
+) -> tuple[list[str], list[str]]:
     status = run_git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
     if status.returncode != 0:
         raise UpgradeError("Unable to inspect target Git status.")
@@ -451,6 +441,57 @@ def evaluate_target(
                 preserved_untracked.append(untracked_path)
         else:
             blocking_status.append(status_entry)
+    return blocking_status, sorted(preserved_untracked)
+
+
+def evaluate_target(
+    manifest: dict[str, Any],
+    files: dict[str, bytes],
+    root: Path,
+    journal: RunJournal | None = None,
+) -> dict[str, Any]:
+    if journal is not None:
+        journal.phase("target-analysis", "START")
+        journal.write("INFO", "target-analysis", f"TARGET={root}")
+    if not root.is_dir():
+        raise UpgradeError(f"Target directory does not exist: {root}")
+    location = run_git(root, "rev-parse", "--is-inside-work-tree", "--show-prefix")
+    if location.returncode != 0:
+        raise UpgradeError(f"Target is not a Git repository: {root}")
+    if location.stdout.splitlines() != ["true", ""]:
+        raise UpgradeError(f"Target must be a Git worktree root: {root}")
+
+    provenance_status, adopted_source = _target_provenance(root, manifest)
+    if journal is not None:
+        journal.write(
+            "INFO",
+            "target-analysis",
+            f"PROVENANCE_STATUS={provenance_status}",
+        )
+
+    schema_version = int(manifest.get("schemaVersion", 1))
+    actions: list[dict[str, Any]] = []
+    destinations: set[str] = set()
+    for entry in manifest["entries"]:
+        relative = entry["path"]
+        local_path = target_path(root, relative)
+        destination_key = str(local_path.resolve()).casefold()
+        if destination_key in destinations:
+            raise UpgradeError(f"Duplicate canonical destination: {relative}")
+        destinations.add(destination_key)
+        actions.append(
+            _plan_file(
+                local_path,
+                entry,
+                files,
+                schema_version,
+                adopted_source,
+                journal,
+            )
+        )
+
+    conflicts = any(action["action"].startswith("conflict-") for action in actions)
+    blocking_status, preserved_untracked = _classify_git_status(root, actions)
     if journal is not None:
         for path in sorted(manifest.get("obsoletePaths", [])):
             journal.write(
@@ -458,24 +499,24 @@ def evaluate_target(
                 "file",
                 f"path={path} action=PRESERVE_OBSOLETE_FILE",
             )
-        for path in sorted(preserved_untracked):
+        for path in preserved_untracked:
             journal.write(
                 "INFO",
                 "file",
                 f"path={path} action=PRESERVE_UNTRACKED_FILE",
             )
-        for entry in blocking_status:
+        for status_entry in blocking_status:
             journal.write(
                 "WARNING",
                 "target-analysis",
-                f"BLOCKING_GIT_STATUS={entry}",
+                f"BLOCKING_GIT_STATUS={status_entry}",
             )
     plan = {
         "schemaVersion": 2,
         "target": str(root),
         "provenance": provenance_status,
         "clean": not blocking_status,
-        "preservedUntrackedPaths": sorted(preserved_untracked),
+        "preservedUntrackedPaths": preserved_untracked,
         "actions": actions,
         "obsoletePaths": manifest.get("obsoletePaths", []),
         "summary": {
