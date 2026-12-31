@@ -432,7 +432,7 @@ if ($dryRun) {
     Resolve-CommitlintCommand | Out-Null
     Write-Output "Dry run: initialize main; prepare system CHANGELOG and staged release artifacts; validate; create the first commit and annotated $tag tag."
     if (-not [string]::IsNullOrWhiteSpace($remote)) {
-        Write-Output "Dry run: add origin and push main and tags to $remote."
+        Write-Output "Dry run: add origin and atomically push main and tag $tag to $remote."
     }
     exit 0
 }
@@ -528,7 +528,19 @@ Invoke-Git -Arguments @("-C", $targetPath, "tag", "-a", $tag, "-m", $TagMessage)
 
 if (-not [string]::IsNullOrWhiteSpace($remote)) {
     Invoke-Git -Arguments @("-C", $targetPath, "remote", "add", "origin", $remote) | Out-Null
-    Invoke-Git -Arguments @("-C", $targetPath, "push", "-u", "origin", "main", "--tags") | Out-Null
+    try {
+        Invoke-Git -Arguments @(
+            "-C", $targetPath, "push", "--atomic", "--no-follow-tags", "-u", "origin",
+            "refs/heads/main:refs/heads/main", "refs/tags/${tag}:refs/tags/${tag}"
+        ) | Out-Null
+    }
+    catch {
+        $pushError = $_
+        [Console]::Error.WriteLine(
+            "Initial push failed. Local main and $tag retained. Check remote refs before retrying."
+        )
+        throw $pushError
+    }
 }
 
 Write-Output "Git repository initialized: $targetPath"

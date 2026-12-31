@@ -979,8 +979,12 @@ powershell -NoProfile -File tools\git-init.ps1 --version
 - `-v`, `--verbose`: prints Git commands before running them.
 - `-p PATH`, `--path PATH`: target repository root. This option is required.
   The path must be an existing non-empty directory.
-- `-r URL`, `--remote URL`: optional remote URL. When provided, the script adds
-  it as `origin` and runs `git push -u origin main --tags`.
+- `-r URL`, `--remote URL` adds `origin` and requests an atomic push of
+  `main` and the selected tag only. An existing `origin` stops initialization
+  before any target changes. On push failure, the script keeps both local
+  references and never retries without `--atomic`. Check the remote references
+  before retrying. Git 2.43.0 servers using `receive.hideRefs` can accept one
+  reference while rejecting the hidden one despite advertising atomic support.
 - `-t TAG`, `--tag TAG`: annotated Git tag to create. Defaults to `v1.0.0`.
   The tag must be a SemVer tag prefixed with `v`.
 
@@ -1118,8 +1122,12 @@ bash tools/git-init.sh --version
 - `-v`, `--verbose`: prints Git commands before running them.
 - `-p PATH`, `--path PATH`: target repository root. This option is required.
   The path must be an existing non-empty directory.
-- `-r URL`, `--remote URL`: optional remote URL. When provided, the script adds
-  it as `origin` and runs `git push -u origin main --tags`.
+- `-r URL`, `--remote URL` adds `origin` and requests an atomic push of
+  `main` and the selected tag only. An existing `origin` stops initialization
+  before any target changes. On push failure, the script keeps both local
+  references and never retries without `--atomic`. Check the remote references
+  before retrying. Git 2.43.0 servers using `receive.hideRefs` can accept one
+  reference while rejecting the hidden one despite advertising atomic support.
 - `-t TAG`, `--tag TAG`: annotated Git tag to create. Defaults to `v1.0.0`.
   The tag must be a SemVer tag prefixed with `v`.
 

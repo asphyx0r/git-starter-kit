@@ -845,6 +845,82 @@ class InitializerTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(external.read_text(), "untouched\n")
 
+    def test_initial_push_is_atomic_and_excludes_other_tags(self):
+        tag = "v2.3.4-beta.1+build.5"
+        branch_ref = "refs/heads/main"
+        tag_ref = f"refs/tags/{tag}"
+        cases = ("accept", "reject tag", "reject branch", "no atomic support", "hidden")
+        for case in cases:
+            for shell in self.shells():
+                with self.subTest(case=case, shell=shell):
+                    remote = str(Path(self.temporary.name) / "isolated remote.git")
+                    self.git("init", "--quiet", "--bare", remote)
+                    if case in ("reject tag", "reject branch"):
+                        refused = tag_ref if case == "reject tag" else branch_ref
+                        hook = Path(remote) / "hooks/update"
+                        hook.parent.mkdir(exist_ok=True)
+                        hook.write_text(
+                            "#!/bin/sh\n"
+                            f'test "$1" != "{refused}" && exit 0\n'
+                            'echo "refused $1" >&2\nexit 1\n',
+                            encoding="utf-8",
+                            newline="\n",
+                        )
+                        hook.chmod(0o755)
+                    elif case == "no atomic support":
+                        self.git(
+                            "-C", remote, "config", "receive.advertiseAtomic", "false"
+                        )
+                    elif case == "hidden":
+                        self.git("-C", remote, "config", "receive.hideRefs", tag_ref)
+                    else:
+                        with Path(self.env["GIT_CONFIG_GLOBAL"]).open("a") as stream:
+                            stream.write("[push]\n\tfollowTags = true\n")
+                        self.write(
+                            ".githooks/post-commit",
+                            "#!/bin/sh\ngit tag -a local-only -m retained HEAD\n",
+                        )
+                        self.inventory()
+                        inventory = self.root / "_starter-kit-files.json"
+                        data = json.loads(inventory.read_text())
+                        for entry in data["files"]:
+                            if entry["path"] == ".githooks/post-commit":
+                                entry["mode"] = "100755"
+                        self.write(inventory.name, json.dumps(data))
+
+                    result = self.run_initializer(
+                        shell, "--tag", tag, "--remote", remote
+                    )
+                    output = result.stdout + result.stderr
+                    self.assertEqual(
+                        self.git("cat-file", "-t", tag_ref, check=False), "tag", output
+                    )
+                    head = self.git("rev-parse", branch_ref)
+                    self.assertEqual(self.git("rev-parse", tag_ref + "^{}"), head)
+                    remote_refs = self.git(
+                        "-C",
+                        remote,
+                        "for-each-ref",
+                        "--format=%(refname) %(objectname)",
+                    )
+                    if case != "accept":
+                        self.assertNotEqual(result.returncode, 0, output)
+                        self.assertIn("Check remote refs", result.stderr)
+                        if case in ("reject tag", "reject branch"):
+                            self.assertIn("refused", output)
+                        if case != "hidden":
+                            self.assertEqual(remote_refs, "", output)
+                    else:
+                        self.assertEqual(result.returncode, 0, output)
+                        self.assertEqual(
+                            self.git("cat-file", "-t", "local-only"), "tag"
+                        )
+                        tag_object = self.git("rev-parse", tag_ref)
+                        self.assertEqual(
+                            remote_refs, f"{branch_ref} {head}\n{tag_ref} {tag_object}"
+                        )
+                self.reset_fixture()
+
 
 if __name__ == "__main__":
     unittest.main()

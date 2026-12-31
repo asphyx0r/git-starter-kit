@@ -76,14 +76,19 @@ these setup steps. The commands below use Windows PowerShell.
 
 8. **Publish to GitHub — optional.** Create an empty GitHub repository without
    a README, license or `.gitignore`, and ensure Git can authenticate to it.
-   Replace the example URL below with your repository URL.
+   Replace the example URL below with your repository URL. If you selected a
+   custom tag during initialization, substitute it for `v1.0.0`.
    **For no workflow runs, complete step 10 before this first push.**
 
    ```powershell
    git remote add origin https://github.com/YOUR-ACCOUNT/my-project.git
-   git push -u origin main --tags
+   git push --atomic --no-follow-tags -u origin refs/heads/main refs/tags/v1.0.0
    ```
 
+   If publication fails, keep both local references. Check the remote with
+   `git ls-remote origin` before retrying, even if it advertises atomic pushes.
+   For example, Git 2.43.0 servers using `receive.hideRefs` can accept one
+   reference and reject the other. Resolve the cause and keep `--atomic`.
    If GitHub Actions is enabled, check the results in the repository's
    **Actions** tab and resolve any failures.
 

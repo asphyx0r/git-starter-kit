@@ -48,7 +48,8 @@ Full/static audits also require the pinned tools in `quality/versions.json` and
 PSScriptAnalyzer where PowerShell files are audited. See each CLI's help for
 installation roots and platform selection, and
 [Local external tools](#local-external-tools). Configure your real Git identity
-before initialization. Optional remote operations require GitHub CLI authentication.
+before initialization. The initializer uses Git authentication for `--remote`.
+Authenticate the GitHub CLI separately for tools that use it.
 
 Every inventory entry requires a valid SHA-256. Until initialization finishes,
 keep system files unchanged, including hooks, workflows and
@@ -185,8 +186,15 @@ python -B tools/release-artifacts.py --help
 python -B tools/quality/install-external-tools.py --help
 ```
 
-Initialization creates Git state, system release artifacts and the initial tag;
-it does not publish. `fast` checks managed core behavior. Full/readonly audits
+Both launchers accept `--dry-run` to check the package, selected tag and
+local Git state without writing to the target. Initialization creates the
+system commit, release artifacts and annotated tag locally. With `--remote`,
+an existing `origin` blocks initialization. The initializer adds the new
+`origin` and pushes only `main` and the selected tag atomically. If the
+server rejects either reference or lacks atomic push support, both remain
+local.
+
+`fast` checks managed core behavior. Full/readonly audits
 plan application checks; `project-checks` executes explicit commands and blocks
 on failure. Empty checks warn. Release preparation writes artifact metadata;
 `--help` is read-only. Backup creates a local archive. Merge execution can write

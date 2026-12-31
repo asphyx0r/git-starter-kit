@@ -354,7 +354,7 @@ if [ "$dry_run" -eq 1 ]; then
   require_commit_validation
   printf 'Dry run: initialize main; prepare system CHANGELOG and staged release artifacts; validate; create the first commit and annotated %s tag.\n' "$tag"
   if [ -n "$remote" ]; then
-    printf 'Dry run: add origin and push main and tags to %s.\n' "$remote"
+    printf 'Dry run: add origin and atomically push main and tag %s to %s.\n' "$tag" "$remote"
   fi
   exit 0
 fi
@@ -443,7 +443,12 @@ run_git -C "$target_path" tag -a "$tag" -m "$tag_message"
 
 if [ -n "$remote" ]; then
   run_git -C "$target_path" remote add origin "$remote"
-  run_git -C "$target_path" push -u origin main --tags
+  run_git -C "$target_path" push --atomic --no-follow-tags -u origin \
+    refs/heads/main:refs/heads/main "refs/tags/${tag}:refs/tags/${tag}" || {
+    push_status=$?
+    printf 'Initial push failed. Local main and %s retained. Check remote refs before retrying.\n' "$tag" >&2
+    exit "$push_status"
+  }
 fi
 
 printf 'Git repository initialized: %s\n' "$target_path"
