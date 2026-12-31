@@ -47,33 +47,127 @@ class ReleaseArtifactTests(unittest.TestCase):
                 os.kill(process_id, 0)
             except ProcessLookupError:
                 return
-            # An orphan can briefly await init reaping after group termination.
-            try:
-                status = Path(f"/proc/{process_id}/stat").read_text()
-            except FileNotFoundError:
-                return
-            self.assertEqual(status.rsplit(")", 1)[1].split()[0], "Z")
+            # Group termination can reach the parent before the last child.
+            # Observe exit for the same bounded interval as on Windows.
+            deadline = time.monotonic() + 1
+            while True:
+                try:
+                    status = Path(f"/proc/{process_id}/stat").read_text()
+                except (FileNotFoundError, ProcessLookupError):
+                    return
+                state = status.rsplit(")", 1)[1].split()[0]
+                if state == "Z":
+                    return
+                if time.monotonic() >= deadline:
+                    self.fail(f"descendant {process_id} still in state {state}")
+                time.sleep(0.01)
+
+    def test_timer_failure_releases_resources_and_keeps_primary_error(self):
+        runner = ARTIFACTS.git_objects.process_runner
+        for phase in ("assignment", "construction", "start"):
+            with (
+                self.subTest(phase=phase),
+                patch.object(runner.sys, "platform", "win32"),
+                patch.object(runner, "_WindowsJob", create=True) as job,
+                patch.object(runner.subprocess, "Popen") as popen,
+                patch.object(runner.threading, "Timer") as timer,
+            ):
+                failure = RuntimeError(f"{phase} failed")
+                if phase == "assignment":
+                    job.return_value.assign_and_resume.side_effect = failure
+                elif phase == "construction":
+                    timer.side_effect = failure
+                else:
+                    timer.return_value.start.side_effect = failure
+                    timer.return_value.cancel.side_effect = OSError("cancel failed")
+                    timer.return_value.ident = None
+                process = popen.return_value
+                process.stdin.close.side_effect = OSError("stdin close failed")
+                with self.assertRaises(RuntimeError) as raised:
+                    with runner.ProcessScope(["fixture"], timeout=5):
+                        self.fail("A failed timer must prevent entering the scope")
+                self.assertIs(raised.exception, failure)
+                if phase == "assignment":
+                    process.kill.assert_called_once()
+                    job.return_value.terminate.assert_not_called()
+                else:
+                    job.return_value.terminate.assert_called_once()
+                job.return_value.close.assert_called_once()
+                process.wait.assert_called_once()
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    stream.close.assert_called_once()
+                notes = "\n".join(failure.__notes__)
+                self.assertIn("stdin close failed", notes)
+                if phase == "start":
+                    timer.return_value.cancel.assert_called_once()
+                    timer.return_value.join.assert_not_called()
+                    self.assertIn("cancel failed", notes)
+
+    def test_timer_start_failure_stops_a_real_descendant_and_closes_pipes(self):
+        runner = ARTIFACTS.git_objects.process_runner
+        marker = Path(self.temporary.name) / "timer-descendant.pid"
+        parent = (
+            "import pathlib,subprocess,sys,time; "
+            "child=subprocess.Popen([sys.executable,'-B','-S','-c','import time; time.sleep(20)']); "
+            f"pathlib.Path({str(marker)!r}).write_text(str(child.pid)); "
+            "time.sleep(20)"
+        )
+        scope = runner.ProcessScope(
+            [sys.executable, "-B", "-S", "-c", parent],
+            timeout=15,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        failure = RuntimeError("timer unavailable")
+        start = runner.threading.Timer.start
+
+        def fail_start():
+            while not (marker.exists() and marker.stat().st_size):
+                if scope.work_remaining() <= 0:
+                    self.fail("descendant did not start")
+                time.sleep(0.01)
+            start(scope.timer)
+            raise failure
+
+        with (
+            patch.object(runner.threading.Timer, "start", side_effect=fail_start),
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            with scope:
+                self.fail("timer failure ignored")
+        self.assertIs(raised.exception, failure)
+        self.assertFalse(scope.timer.is_alive())
+        self.assertIsNotNone(scope.process.poll())
+        self.assert_process_stopped(int(marker.read_text()))
+        for stream in (scope.process.stdin, scope.process.stdout, scope.process.stderr):
+            self.assertTrue(stream.closed)
+
+    @staticmethod
+    def parent_with_attested_descendant(marker, delay):
+        descendant = (
+            "import os,time\n"
+            f"with open({str(marker)!r},'w') as stream: stream.write(str(os.getpid()))\n"
+            f"time.sleep({delay})"
+        )
+        return (
+            "import os,subprocess,sys,time\n"
+            f"subprocess.Popen([sys.executable,'-B','-S','-c',{descendant!r}])\n"
+            f"marker={str(marker)!r}\n"
+            "while not (os.path.exists(marker) and os.path.getsize(marker)): time.sleep(0.01)\n"
+        )
 
     def test_interrupt_before_batch_eof_cleans_an_attested_descendant(self):
         native_popen = subprocess.Popen
         marker = Path(self.temporary.name) / "interrupted-descendant.pid"
-        descendant = (
-            "import os,pathlib,time; "
-            f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid())); "
-            "time.sleep(4)"
-        )
-        parent = (
-            "import pathlib,subprocess,sys,time; "
-            f"subprocess.Popen([sys.executable,'-B','-c',{descendant!r}]); "
-            f"marker=pathlib.Path({str(marker)!r}); "
-            "exec('while not (marker.exists() and marker.stat().st_size): time.sleep(0.01)'); "
+        parent = self.parent_with_attested_descendant(marker, 4) + (
             "sys.stdout.buffer.write(b'abc blob 1\\nx\\n'); sys.stdout.buffer.flush()"
         )
         with patch.object(
             ARTIFACTS.subprocess,
             "Popen",
             side_effect=lambda *args, **kwargs: native_popen(
-                [sys.executable, "-B", "-c", parent], **kwargs
+                [sys.executable, "-B", "-S", "-c", parent], **kwargs
             ),
         ):
             with self.assertRaises(KeyboardInterrupt):
@@ -91,17 +185,7 @@ class ReleaseArtifactTests(unittest.TestCase):
     def test_deadline_cleans_up_a_started_descendant_holding_pipes(self):
         native_popen = subprocess.Popen
         marker = Path(self.temporary.name) / "descendant.pid"
-        child_code = (
-            "import os,pathlib,time; "
-            f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid())); "
-            "time.sleep(6)"
-        )
-        parent_code = (
-            "import pathlib,subprocess,sys,time; "
-            f"subprocess.Popen([sys.executable,'-B','-c',{child_code!r}]); "
-            f"marker=pathlib.Path({str(marker)!r}); "
-            "exec('while not (marker.exists() and marker.stat().st_size): time.sleep(0.01)')"
-        )
+        parent_code = self.parent_with_attested_descendant(marker, 6)
         for operation in (
             lambda: ARTIFACTS.read_blobs(self.root, [("file", "100644", "abc")]),
             lambda: ARTIFACTS.run_git(self.root, "rev-parse", "HEAD"),
@@ -112,7 +196,7 @@ class ReleaseArtifactTests(unittest.TestCase):
 
             def start_parent(*args, **kwargs):
                 child = native_popen(
-                    [sys.executable, "-B", "-c", parent_code], **kwargs
+                    [sys.executable, "-B", "-S", "-c", parent_code], **kwargs
                 )
                 children.append(child)
                 return child
@@ -165,7 +249,7 @@ class ReleaseArtifactTests(unittest.TestCase):
             if Path(args[0][0]).stem != "git":
                 return native_popen(*args, **kwargs)
             child = native_popen(
-                [sys.executable, "-B", "-c", "import time; time.sleep(60)"],
+                [sys.executable, "-B", "-S", "-c", "import time; time.sleep(60)"],
                 **kwargs,
             )
             child_processes.append(child)

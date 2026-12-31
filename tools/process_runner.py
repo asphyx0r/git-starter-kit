@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from ctypes import wintypes
 from typing import Any
 
@@ -142,36 +143,55 @@ class ProcessScope:
             self.options["creationflags"] = 4  # CREATE_SUSPENDED
         else:
             self.options["start_new_session"] = True
+        stop: Callable[[], None] | None = None
+        timer = None
         try:
             self.process = subprocess.Popen(self.command, **self.options)
-            try:
-                if self.job is not None:
-                    self.job.assign_and_resume(self.process)
-            except BaseException:
-                self.process.kill()
-                try:
-                    self.process.wait(timeout=self.timeout)
-                finally:
-                    for stream in (
-                        self.process.stdin,
-                        self.process.stdout,
-                        self.process.stderr,
-                    ):
-                        if stream is not None:
-                            stream.close()
-                raise
-        except BaseException:
+            # A suspended Windows child may still be outside its job.
+            stop = self.process.kill
             if self.job is not None:
-                self.job.close()
+                self.job.assign_and_resume(self.process)
+            stop = self.terminate
+            # The execution budget begins once containment is ready.
+            self.deadline = time.monotonic() + self.timeout
+            self.work_deadline = self.deadline - min(1.0, self.timeout / 2)
+            timer = threading.Timer(self.work_remaining(), self._expire)
+            self.timer = timer
+            timer.daemon = True
+            timer.start()
+        except BaseException as error:
+            self._cleanup_failed_start(error, stop, timer)
             raise
-        # Native process creation is synchronous, as with subprocess.run(timeout).
-        # Start the execution/collection/cleanup budget once containment is ready.
-        self.deadline = time.monotonic() + self.timeout
-        self.work_deadline = self.deadline - min(1.0, self.timeout / 2)
-        self.timer = threading.Timer(self.work_remaining(), self._expire)
-        self.timer.daemon = True
-        self.timer.start()
         return self
+
+    def _cleanup_failed_start(
+        self,
+        error: BaseException,
+        stop: Callable[[], None] | None,
+        timer: threading.Timer | None,
+    ) -> None:
+        def cleanup(action: Callable[[], object]) -> None:
+            try:
+                action()
+            except BaseException as failure:
+                error.add_note(f"Process startup cleanup failed: {failure}")
+
+        if timer is not None:
+            cleanup(timer.cancel)
+        if stop is not None:
+            cleanup(stop)
+            cleanup(lambda: self.process.wait(timeout=self.remaining()))
+            if timer is not None and timer.ident is not None:
+                cleanup(lambda: timer.join(timeout=self.remaining()))
+            for stream in (
+                self.process.stdin,
+                self.process.stdout,
+                self.process.stderr,
+            ):
+                if stream is not None:
+                    cleanup(stream.close)
+        if self.job is not None:
+            cleanup(self.job.close)
 
     def terminate(self) -> None:
         with self.lock:
