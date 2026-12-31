@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import stat
 import subprocess
 import tempfile
@@ -81,6 +82,17 @@ def _git_timeout_error(
     )
 
 
+def _is_adoption_commit(root: Path, evidence: object) -> bool:
+    if not isinstance(evidence, str) or not re.fullmatch(
+        r"[0-9a-f]{40}|[0-9a-f]{64}", evidence
+    ):
+        return False
+    # An ancestor is its own merge base. Git returns the full commit ID,
+    # so neither an abbreviated SHA-256 ID nor a tag object can qualify.
+    result = run_git(root, "merge-base", evidence, "HEAD")
+    return result.returncode == 0 and result.stdout.strip() == evidence
+
+
 def validate_adoption(
     root: Path, manifest: dict[str, Any], adoption_path: Path
 ) -> dict[str, Any] | None:
@@ -106,11 +118,9 @@ def validate_adoption(
             break
     if not matches_known_release:
         return None
-    evidence_commit = adoption.get("repositoryCommit")
-    if not isinstance(evidence_commit, str) or not evidence_commit:
+    if not _is_adoption_commit(root, adoption.get("repositoryCommit")):
         return None
-    result = run_git(root, "merge-base", "--is-ancestor", evidence_commit, "HEAD")
-    return adoption if result.returncode == 0 else None
+    return adoption
 
 
 def merge_text_payload(local: bytes, base: bytes, new: bytes) -> bytes | None:
@@ -548,7 +558,6 @@ def target_adoption_is_current(
         return False
     starter = adoption.get("starterKit")
     target_starter = manifest["target"]["provenance"].get("starterKit")
-    evidence_commit = adoption.get("repositoryCommit")
     current = (
         type(adoption.get("schemaVersion")) is int
         and adoption["schemaVersion"] == 2
@@ -557,12 +566,7 @@ def target_adoption_is_current(
         and isinstance(target_starter, dict)
         and starter == target_starter
         and isinstance(adoption.get("acceptedFiles"), dict)
-        and isinstance(evidence_commit, str)
-        and bool(evidence_commit)
-        and run_git(
-            root, "merge-base", "--is-ancestor", evidence_commit, "HEAD"
-        ).returncode
-        == 0
+        and _is_adoption_commit(root, adoption.get("repositoryCommit"))
     )
     expected_accepted_files: dict[str, str] = {}
     if current:

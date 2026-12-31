@@ -1660,7 +1660,7 @@ print(upgrade.VERSION)
             "COMPLIANT_WITH_FOLLOW_UP",
         )
 
-    def test_current_adoption_rejects_unrelated_evidence_commit(self):
+    def test_adoption_requires_full_commit_ids_at_both_validation_steps(self):
         target = self.create_target()
         manifest, files, plan = self.load_plan(target)
         UPGRADE.apply_upgrade(manifest, files, target, plan, self.backup_directory)
@@ -1678,12 +1678,37 @@ print(upgrade.VERSION)
             capture_output=True,
             text=True,
         ).stdout.strip()
-        adoption_path = target / ".starter-kit-adoption.json"
+        adoption_path = target / UPGRADE.ADOPTION_PATH
         adoption = json.loads(adoption_path.read_text(encoding="utf-8"))
-        adoption["repositoryCommit"] = unrelated_commit
-        adoption_path.write_bytes(json_bytes(adoption))
-
-        self.assertFalse(UPGRADE.target_adoption_is_current(manifest, target))
+        commit = adoption["repositoryCommit"]
+        self.assertEqual(
+            UPGRADE.validate_adoption(target, manifest, adoption_path), adoption
+        )
+        self.assertTrue(UPGRADE.target_adoption_is_current(manifest, target))
+        tag = (
+            f"object {commit}\ntype commit\ntag evidence\n"
+            "tagger Test <test@example.com> 1700000000 +0000\n\nevidence\n"
+        )
+        tag_id = subprocess.check_output(
+            ["git", "-C", str(target), "mktag"], input=tag.encode("ascii")
+        )
+        for evidence in (
+            "HEAD",
+            "HEAD^{commit}",
+            commit[:12],
+            commit[:40] if len(commit) == 64 else commit[:-1],
+            "x" * len(commit),
+            tag_id.decode("ascii").strip(),
+            unrelated_commit,
+        ):
+            adoption["repositoryCommit"] = evidence
+            adoption_path.write_bytes(json_bytes(adoption))
+            with self.subTest(evidence=evidence, phase="plan"):
+                self.assertIsNone(
+                    UPGRADE.validate_adoption(target, manifest, adoption_path)
+                )
+            with self.subTest(evidence=evidence, phase="post-verification"):
+                self.assertFalse(UPGRADE.target_adoption_is_current(manifest, target))
 
     def test_invalid_provenance_blocks_application(self):
         target = self.create_target()
