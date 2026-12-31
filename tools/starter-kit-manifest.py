@@ -119,7 +119,6 @@ INITIALIZE_ONLY_PATHS = frozenset(
     }
 )
 INITIALIZE_ONLY_PREFIXES = ("tools/repository-audit/",)
-REPLACE_PREFIXES = ("tools/quality/",)
 MERGE_PATHS = frozenset(
     {
         ".betterleaks.toml",
@@ -248,8 +247,6 @@ def strategy_for(path: str, *, audit_runtime_managed: bool = False) -> str:
         return "initialize-only"
     if path in MERGE_PATHS:
         return "merge"
-    if path.startswith(REPLACE_PREFIXES):
-        return "replace"
     return "replace"
 
 

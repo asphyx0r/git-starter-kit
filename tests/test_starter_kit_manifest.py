@@ -23,6 +23,23 @@ MANIFEST = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MANIFEST)
 
 
+class ManifestStrategyTests(unittest.TestCase):
+    def test_quality_files_use_the_default_replace_strategy(self):
+        for path in ("tools/quality/versions.json", "tools/quality/nested/tool.py"):
+            with self.subTest(path=path):
+                self.assertEqual(MANIFEST.strategy_for(path), "replace")
+
+    def test_explicit_strategies_take_precedence_over_default_replace(self):
+        for path, strategy in (
+            ("README.md", "initialize-only"),
+            ("tools/repository-audit/check.sh", "initialize-only"),
+            (".github/dependabot.yml", "merge"),
+            ("tools/other.py", "replace"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(MANIFEST.strategy_for(path), strategy)
+
+
 class StarterKitManifestTests(unittest.TestCase):
     def test_package_and_manifest_source_filters_have_exact_parity(self):
         import re
@@ -849,7 +866,6 @@ class StarterKitManifestTests(unittest.TestCase):
             MANIFEST.INITIALIZE_ONLY_PREFIXES,
             ("tools/repository-audit/",),
         )
-        self.assertEqual(MANIFEST.REPLACE_PREFIXES, ("tools/quality/",))
 
     def test_version_is_exact(self):
         with (
