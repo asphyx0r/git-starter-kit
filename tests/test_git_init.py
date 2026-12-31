@@ -6,6 +6,7 @@ the full composed package and its production hooks.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -27,6 +28,8 @@ class InitializerTests(unittest.TestCase):
         self.root = Path(self.temporary.name) / "package with spaces"
         self.root.mkdir()
         self.env = os.environ.copy()
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+            self.env.pop(key, None)
         self.env.update(
             GIT_AUTHOR_NAME="Initializer Test",
             GIT_AUTHOR_EMAIL="init@example.test",
@@ -100,6 +103,7 @@ class InitializerTests(unittest.TestCase):
                 entries.append(
                     {
                         "path": name,
+                        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                         "mode": "100755"
                         if name in {"runner", ".githooks/commit-msg"}
                         else "100644",
@@ -147,13 +151,39 @@ class InitializerTests(unittest.TestCase):
             if executable
         ]
 
-    def snapshot(self):
+    def snapshot(self, root=None):
+        root = self.root if root is None else root
         return {
-            path.relative_to(self.root).as_posix(): ("file", path.read_bytes())
+            path.relative_to(root).as_posix(): ("file", path.read_bytes())
             if path.is_file()
             else ("directory", None)
-            for path in self.root.rglob("*")
+            for path in root.rglob("*")
         }
+
+    def redirected_git_paths(self):
+        other = self.root.parent / "other repository"
+        self.git("init", "--initial-branch=main", str(other))
+        return {
+            "GIT_DIR": other / ".git",
+            "GIT_WORK_TREE": other,
+            "GIT_INDEX_FILE": other / ".git/index",
+            "GIT_COMMON_DIR": other / ".git",
+        }
+
+    def test_inherited_git_paths_block_launchers_before_preview(self):
+        redirects = self.redirected_git_paths()
+        before = self.snapshot(self.root.parent)
+        for key, path in redirects.items():
+            self.env[key] = str(path)
+            for shell in self.shells():
+                for options in (("--dry-run",), ()):
+                    with self.subTest(key=key, shell=shell, options=options):
+                        result = self.run_initializer(shell, *options)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(key, result.stderr)
+                        self.assertNotIn("Initialize Git using", result.stdout)
+                        self.assertEqual(self.snapshot(self.root.parent), before)
+            del self.env[key]
 
     @unittest.skipUnless(POWERSHELL, "PowerShell is required")
     def test_powershell_rejects_uppercase_tag_prefix_before_confirmation(self):
@@ -231,6 +261,7 @@ class InitializerTests(unittest.TestCase):
         )
         self.assertEqual(version.returncode, 0, version.stderr)
         self.assertTrue(version.stdout.strip())
+        self.git("init", "--initial-branch=main")
         before = self.snapshot()
         preview = subprocess.run(
             [
@@ -250,6 +281,72 @@ class InitializerTests(unittest.TestCase):
         )
         self.assertEqual(preview.returncode, 0, preview.stderr)
         self.assertEqual(self.snapshot(), before)
+
+    def test_prepare_preview_checks_the_same_initial_state_as_execution(self):
+        helper = SOURCE / "tools/initialize-repository.py"
+        for state, expected in (
+            ("uninitialized", "root of a Git repository"),
+            ("other branch", "main branch"),
+            ("history", "without commits"),
+        ):
+            if state == "other branch":
+                self.git("init", "--initial-branch=other")
+            elif state == "history":
+                self.git("symbolic-ref", "HEAD", "refs/heads/main")
+                self.git("add", "README.md")
+                self.git("commit", "-m", "test: existing history")
+            before = self.snapshot()
+            for options in (("--dry-run",), ()):
+                with self.subTest(state=state, options=options):
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            "-B",
+                            str(helper),
+                            "prepare",
+                            "--path",
+                            str(self.root),
+                            *options,
+                        ],
+                        env=self.env,
+                        capture_output=True,
+                        text=True,
+                        timeout=90,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn(expected, result.stderr)
+                    self.assertEqual(self.snapshot(), before)
+
+    def test_existing_origin_blocks_preview_and_execution_before_mutation(self):
+        self.git("init", "--initial-branch=legacy")
+        self.git("remote", "add", "origin", str(self.root.parent / "existing.git"))
+        self.git("add", "README.md")
+        before = self.snapshot()
+        for shell in self.shells():
+            for options in (("--dry-run",), ()):
+                with self.subTest(shell=shell, options=options):
+                    result = self.run_initializer(
+                        shell, "--remote", str(self.root.parent / "new.git"), *options
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("origin already exists", result.stderr)
+                    self.assertEqual(self.snapshot(), before)
+
+    def test_custom_tag_collision_is_refused_without_writing(self):
+        self.git("init", "--initial-branch=main")
+        tag = "v2.3.4-beta.1+build.5"
+        blob = self.git("hash-object", "-w", "README.md")
+        self.git("update-ref", f"refs/tags/{tag}", blob)
+        before = self.snapshot()
+        for shell in self.shells():
+            for options in (("--dry-run",), ()):
+                with self.subTest(shell=shell, options=options):
+                    result = self.run_initializer(shell, "--tag", tag, *options)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(
+                        f"Tag already exists in target repository: {tag}", result.stderr
+                    )
+                    self.assertEqual(self.snapshot(), before)
 
     def test_dry_run_interfaces_never_attempt_external_temporary_writes(self):
         observer = Path(self.temporary.name) / "observer"
@@ -521,12 +618,16 @@ class InitializerTests(unittest.TestCase):
                         self.git("config", "core.hooksPath", "preserve-existing-hooks")
                         self.git("add", "README.md")
                     before = self.snapshot()
-                    result = self.run_initializer(shell, "--dry-run", answers="")
+                    tag = "v1.4.0-rc.2+preview"
+                    result = self.run_initializer(
+                        shell, "--dry-run", "--tag", tag, answers=""
+                    )
                     self.assertEqual(
                         result.returncode, 0, result.stdout + result.stderr
                     )
                     self.assertEqual(self.snapshot(), before)
                     self.assertIn("main", result.stdout)
+                    self.assertIn(tag, result.stdout)
                 self.reset_fixture()
 
     def test_unknown_application_file_is_refused_without_mutation(self):
@@ -598,6 +699,7 @@ class InitializerTests(unittest.TestCase):
                         self.write(
                             "tools/release-artifacts.py", "raise SystemExit(39)\n"
                         )
+                    self.inventory()
                     result = self.run_initializer(shell)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(self.git("tag"), "")

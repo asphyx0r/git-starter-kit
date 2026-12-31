@@ -35,7 +35,7 @@ class PackageInitializerTests(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
         self.root = self.fixture.root
-        self.environment = patch.dict(os.environ, self.fixture.env)
+        self.environment = patch.dict(os.environ, self.fixture.env, clear=True)
         self.environment.start()
         self.addCleanup(self.environment.stop)
         self.inventory = json.loads((self.root / "_starter-kit-files.json").read_text())
@@ -397,6 +397,32 @@ class PackageInitializerTests(unittest.TestCase):
         self.assertEqual(
             {name: (self.root / name).stat().st_mode for name in before}, modes
         )
+
+    def test_prepare_refuses_inherited_git_paths_without_mutation(self):
+        self.fixture.git("init", "--initial-branch=main")
+        redirects = self.fixture.redirected_git_paths()
+        before = self.fixture.snapshot(self.root.parent)
+        for key, path in redirects.items():
+            with patch.dict(os.environ, {key: str(path)}):
+                for options in (("--dry-run",), ()):
+                    with self.subTest(key=key, options=options):
+                        code, _, error = self.cli("prepare", *options)
+                        self.assertEqual(code, 1, error)
+                        self.assertIn(key, error)
+                        self.assertEqual(
+                            self.fixture.snapshot(self.root.parent), before
+                        )
+
+    def test_validate_accepts_an_isolated_index_without_writing(self):
+        self.fixture.git("init", "--initial-branch=main")
+        index = str(self.root.parent / "isolated index")
+        self.fixture.env["GIT_INDEX_FILE"] = index
+        self.fixture.git("add", "README.md")
+        before = self.fixture.snapshot(self.root.parent)
+        with patch.dict(os.environ, {"GIT_INDEX_FILE": index}):
+            code, _, error = self.cli("validate")
+        self.assertEqual(code, 0, error)
+        self.assertEqual(self.fixture.snapshot(self.root.parent), before)
 
     def test_prepare_rejects_uninitialized_package(self):
         self.assert_prepare_rejected_without_writes()

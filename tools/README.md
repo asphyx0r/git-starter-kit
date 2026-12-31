@@ -255,11 +255,21 @@ interactive confirmations and Git initialization around these operations.
 
 ```text
 usage: python tools/initialize-repository.py [-h] [--version] [--dry-run] [-v] \
-  {validate,prepare} --path PATH [--tag TAG]
+  {validate,prepare} --path PATH [--tag TAG] [--require-new-origin]
 ```
 
-`validate` reads the package inventory, paths, modes and repository schema.
-`prepare` requires an initialized Git repository, writes the initial changelog,
+`validate` checks the package inventory, paths, modes and repository schema.
+It accepts a fresh ZIP extraction or an existing repository without commits.
+The launchers select `main` before calling `prepare`. Both operations reject
+an existing tag matching `--tag`. The launchers pass `--require-new-origin`
+when given `--remote` to reject a conflicting remote before changing the target.
+
+Run the launchers and `prepare` with `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`
+and `GIT_COMMON_DIR` unset. They reject nonempty overrides even in a dry run to
+avoid writing to another repository. Read-only `validate` accepts an isolated index.
+
+`prepare` requires the root of a Git repository on an unborn `main` branch,
+including during `--dry-run`. A real run writes the initial changelog,
 sets declared modes, stages the exact system inventory and prepares/checks release
 artifacts from that index. It does not create a commit or tag. `--tag` defaults to
 `v1.0.0`; prepare validates the shared release tool's strict v-prefixed SemVer
@@ -910,6 +920,7 @@ usage: powershell -NoProfile -File tools\git-init.ps1 [options]
 options:
   -h, --help       show version and help
       --version    show version only
+      --dry-run    validate and preview without changing the target
   -v, --verbose    show additional execution traces
   -p, --path PATH  target repository root, required
   -r, --remote URL optional origin remote URL
@@ -924,11 +935,11 @@ exist and contain files. If `.git` metadata already exists, it must be readable
 and the repository must not already have commits.
 
 The script asks for confirmation, previews files Git can commit, asks for a
-second confirmation, warns on risky paths when needed, then creates the initial
-commit from the exact temporary file accepted by `commitlint --edit` and the
-forced `.githooks/commit-msg` hook. It compares the recorded message with that
-file before renaming the branch to `main` and creating an annotated tag. It
-pushes only when `--remote` is provided.
+second confirmation and warns on risky paths when needed. It selects `main`
+before preparing the initial commit. It uses the exact temporary message
+file accepted by `commitlint --edit` and the forced `.githooks/commit-msg`
+hook. It checks the recorded message against that file before creating an
+annotated tag. It pushes only when `--remote` is provided.
 
 ### Usage/Examples
 
@@ -960,6 +971,8 @@ powershell -NoProfile -File tools\git-init.ps1 --version
 
 - `-h`, `--help`: prints the version and usage information, then exits.
 - `--version`: prints the script version, then exits.
+- `--dry-run` checks the package, selected tag and local Git state without
+  changing the target or contacting the remote.
 - `-v`, `--verbose`: prints Git commands before running them.
 - `-p PATH`, `--path PATH`: target repository root. This option is required.
   The path must be an existing non-empty directory.
@@ -1046,6 +1059,7 @@ usage: bash tools/git-init.sh [options]
 options:
   -h, --help       show version and help
       --version    show version only
+      --dry-run    validate and preview without changing the target
   -v, --verbose    show additional execution traces
   -p, --path PATH  target repository root, required
   -r, --remote URL optional origin remote URL
@@ -1060,11 +1074,11 @@ target directory, and readable `.git` metadata if `.git` already exists. The
 target repository must not already have commits.
 
 The script asks for confirmation, previews files Git can commit, asks for a
-second confirmation, warns on risky paths when needed, then creates the initial
-commit from the exact temporary file accepted by `commitlint --edit` and the
-forced `.githooks/commit-msg` hook. It compares the recorded message with that
-file before renaming the branch to `main` and creating an annotated tag. It
-pushes only when `--remote` is provided.
+second confirmation and warns on risky paths when needed. It selects `main`
+before preparing the initial commit. It uses the exact temporary message
+file accepted by `commitlint --edit` and the forced `.githooks/commit-msg`
+hook. It checks the recorded message against that file before creating an
+annotated tag. It pushes only when `--remote` is provided.
 
 ### Usage/Examples
 
@@ -1094,6 +1108,8 @@ bash tools/git-init.sh --version
 
 - `-h`, `--help`: prints the version and usage information, then exits.
 - `--version`: prints the script version, then exits.
+- `--dry-run` checks the package, selected tag and local Git state without
+  changing the target or contacting the remote.
 - `-v`, `--verbose`: prints Git commands before running them.
 - `-p PATH`, `--path PATH`: target repository root. This option is required.
   The path must be an existing non-empty directory.

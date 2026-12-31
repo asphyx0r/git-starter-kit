@@ -78,10 +78,6 @@ absolute_path() {
   esac
 }
 
-git_success() {
-  git "$@" >/dev/null 2>&1
-}
-
 run_git() {
   trace "git $*"
   git "$@"
@@ -115,7 +111,7 @@ require_initializer() {
     ! python_command="$(command -v python3)"; then
     fail "Python is required to initialize a composed release ZIP."
   fi
-  "$python_command" -B "$initializer_helper" validate --path "$target_path" "${initializer_flags[@]}"
+  "$python_command" -B "$initializer_helper" validate --path "$target_path" --tag "$tag" "${initializer_flags[@]}"
 }
 
 validate_commit_message() {
@@ -165,6 +161,7 @@ git_status_files() {
   status_file="$(mktemp)"
   status_args=(
     -C "$target_path"
+    --no-optional-locks
     status
     --porcelain=v1
     -z
@@ -311,6 +308,12 @@ if [[ "$remote" =~ ://.*[?#] || ("$remote" =~ ://[^/]*@ && ! "${remote,,}" =~ $s
   fail "--remote must not contain credentials, a query or a fragment."
 fi
 
+for git_variable in GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR; do
+  if [[ -n "${!git_variable:-}" ]]; then
+    fail "Unset $git_variable before initializing a Git repository."
+  fi
+done
+
 target_path="$(absolute_path "$target_path")"
 
 if [ ! -d "$target_path" ]; then
@@ -337,20 +340,13 @@ fi
 
 if [ -e "$target_path/.git" ]; then
   assert_readable_git_metadata "$target_path" "$target_path/.git"
-
-  reachable_commit="$(run_git -C "$target_path" rev-list --all --max-count=1)"
-  if [ -n "$reachable_commit" ]; then
-    fail "Target repository already has commits: $target_path"
-  fi
-
-  if git_success -C "$target_path" rev-parse --verify "refs/tags/$tag"; then
-    fail "Tag already exists in target repository: $tag"
-  fi
 fi
 
 remote_display="$remote"
 if [ -z "$remote_display" ]; then
   remote_display="(none)"
+else
+  initializer_flags+=(--require-new-origin)
 fi
 
 if [ "$dry_run" -eq 1 ]; then
@@ -427,10 +423,6 @@ printf '%s\n' "$commit_message" >"$commit_message_file"
 run_git init --initial-branch=main "$target_path" >/dev/null
 run_git -C "$target_path" symbolic-ref HEAD refs/heads/main
 run_git -C "$target_path" config core.hooksPath .githooks
-
-if git_success -C "$target_path" rev-parse --verify "refs/tags/$tag"; then
-  fail "Tag already exists in target repository: $tag"
-fi
 
 "$python_command" -B "$initializer_helper" prepare --path "$target_path" --tag "$tag" "${initializer_flags[@]}"
 validate_commit_message

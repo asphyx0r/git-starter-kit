@@ -254,22 +254,38 @@ def prepare_text(root: Path, tag: str, release_date: str) -> None:
     )
 
 
-def require_unborn_main(root: Path) -> None:
+def require_initial_state(
+    root: Path, tag: str, *, prepare: bool, require_new_origin: bool
+) -> None:
     git = ["git", "-C", str(root)]
-    if not (root / ".git").exists() or not root.samefile(
-        os.fsdecode(run([*git, "rev-parse", "--show-toplevel"]).removesuffix(b"\n"))
-    ):
-        raise InitializationError("prepare requires the root of a Git repository.")
-    if run([*git, "symbolic-ref", "HEAD"]).strip() != b"refs/heads/main":
-        raise InitializationError("prepare requires the main branch.")
-    if run([*git, "rev-list", "--all", "--max-count=1"]):
-        raise InitializationError("prepare requires a repository without commits.")
+    if not (root / ".git").exists():
+        if prepare:
+            raise InitializationError("prepare requires the root of a Git repository.")
+        # A fresh ZIP inherits global remotes, but never a parent repository.
+        git.extend([f"--git-dir={root / CONTEXT}", f"--work-tree={root}"])
+    else:
+        top = run([*git, "rev-parse", "--show-toplevel"]).removesuffix(b"\n")
+        if not root.samefile(os.fsdecode(top)):
+            raise InitializationError("prepare requires the root of a Git repository.")
+        if run([*git, "for-each-ref", "--format=%(refname)", f"refs/tags/{tag}"]):
+            raise InitializationError(f"Tag already exists in target repository: {tag}")
+        if run([*git, "rev-list", "--all", "--max-count=1"]):
+            if prepare:
+                raise InitializationError(
+                    "prepare requires a repository without commits."
+                )
+            raise InitializationError("Target repository already has commits.")
+        branch = run([*git, "symbolic-ref", "HEAD"]).strip()
+        if not branch.startswith(b"refs/heads/"):
+            raise InitializationError("Target HEAD must reference an unborn branch.")
+        if prepare and branch != b"refs/heads/main":
+            raise InitializationError("prepare requires the main branch.")
+    if require_new_origin and b"origin" in run([*git, "remote"]).splitlines():
+        raise InitializationError("Remote origin already exists in target repository.")
 
 
-def prepare_index(root: Path, tag: str, release_date: str) -> None:
-    validate_tag(tag)
-    require_unborn_main(root)
-    modes = validate(root)
+def prepare_index(root: Path, tag: str, modes: dict[str, str]) -> None:
+    release_date = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     prepare_text(root, tag, release_date)
     # Exact inventory paths prevent application files from being added implicitly.
     paths = sorted(name for name in modes if (root / name).is_file())
@@ -326,22 +342,42 @@ def main() -> int:
     parser.add_argument("operation", choices=("validate", "prepare"))
     parser.add_argument("--path", required=True, type=Path)
     parser.add_argument("--tag", default="v1.0.0")
+    parser.add_argument(
+        "--require-new-origin",
+        action="store_true",
+        help="reject an existing origin before the initializer adds a remote",
+    )
     args = parser.parse_args()
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.WARNING, format="%(message)s"
     )
     try:
+        if args.operation == "prepare":
+            for name in (
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_COMMON_DIR",
+            ):
+                if os.environ.get(name):
+                    raise InitializationError(
+                        f"Unset {name} before initializing a Git repository."
+                    )
         root = args.path.resolve()
-        if args.dry_run or args.operation == "validate":
-            validate_tag(args.tag)
-            validate(root)
-            if args.dry_run:
-                print(
-                    f"Dry run: prepare system text and release artifacts from the main index for {args.tag}."
-                )
-        else:
-            release_date = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            prepare_index(root, args.tag, release_date)
+        modes = validate(root)
+        validate_tag(args.tag)
+        require_initial_state(
+            root,
+            args.tag,
+            prepare=args.operation == "prepare",
+            require_new_origin=args.require_new_origin,
+        )
+        if args.dry_run:
+            print(
+                f"Dry run: prepare system text and release artifacts from the main index for {args.tag}."
+            )
+        elif args.operation == "prepare":
+            prepare_index(root, args.tag, modes)
         return 0
     except (
         InitializationError,
