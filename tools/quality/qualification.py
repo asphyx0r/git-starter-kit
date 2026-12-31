@@ -374,7 +374,12 @@ def validate_pair(
             shell.get("platform") != platform
             or len(shell["suites"]) != suites
             or [s["command"] for s in shell["suites"]] != expected_suites
-            or any(s["returncode"] != 0 or s["seconds"] < 0 for s in shell["suites"])
+            or any(
+                s["returncode"] != 0
+                or s["seconds"] < 0
+                or s.get("timed_out", False) is not False
+                for s in shell["suites"]
+            )
         ):
             raise ValueError("shell suites are incomplete or failed")
     combined = artifacts.combine(root, directory, expected_identity=expected)

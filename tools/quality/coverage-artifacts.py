@@ -25,6 +25,9 @@ from coverage.exceptions import CoverageException
 from coverage.files import canonical_filename
 
 
+SHELL_SUITE_TIMEOUT_SECONDS = 900
+
+
 def digest(path: Path) -> str:
     if not path.is_file() or any(
         parent.is_symlink() for parent in (path, *path.parents)
@@ -234,8 +237,21 @@ def bash_executable() -> str:
     return "bash"
 
 
+def shell_runner() -> Any:
+    """Load the bounded runner shared by discovery and execution."""
+    spec = importlib.util.spec_from_file_location(
+        "coverage_process_runner",
+        Path(__file__).resolve().parents[1] / "process_runner.py",
+    )
+    assert spec is not None and spec.loader is not None
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    return runner
+
+
 def run_shell(output: Path, platform: str) -> int:
     """Retain per-suite outcomes and logs; do not invent internal shell case counts."""
+    runner = shell_runner()
     output.mkdir(parents=True, exist_ok=True)
     results = []
     environment = os.environ.copy()
@@ -246,23 +262,37 @@ def run_shell(output: Path, platform: str) -> int:
             invocation = (
                 [bash_executable(), *command[1:]] if command[0] == "bash" else command
             )
-            result = subprocess.run(
-                invocation,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                check=False,
-                env=environment,
-            )
-            results.append(
-                {
-                    "command": command,
-                    "returncode": result.returncode,
-                    "seconds": time.monotonic() - started,
-                }
-            )
+            try:
+                with runner.ProcessScope(
+                    invocation,
+                    timeout=SHELL_SUITE_TIMEOUT_SECONDS,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    env=environment,
+                ) as scope:
+                    status = scope.process.wait(timeout=scope.work_remaining())
+                timed_out = scope.expired.is_set()
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            result: dict[str, Any] = {
+                "command": command,
+                "seconds": time.monotonic() - started,
+            }
+            if timed_out:
+                status = 124
+                result.update(
+                    timed_out=True, timeout_seconds=SHELL_SUITE_TIMEOUT_SECONDS
+                )
+                print(
+                    f"Shell suite timed out after {SHELL_SUITE_TIMEOUT_SECONDS}s: "
+                    f"{' '.join(command)}",
+                    file=sys.stderr,
+                )
+            result["returncode"] = status
+            results.append(result)
             write_json(output / "shell.json", {"platform": platform, "suites": results})
-            if result.returncode:
-                return result.returncode
+            if status:
+                return status
     return 0
 
 

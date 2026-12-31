@@ -716,6 +716,14 @@ class QualificationPacketTests(unittest.TestCase):
                 self.assertEqual(self.verify()["decision"], "full")
                 path.write_bytes(content)
 
+    def test_rejects_timeout_even_when_shell_exit_code_is_zero(self):
+        path = self.packet / "linux/shell.json"
+        report = json.loads(path.read_bytes())
+        report["suites"][-1].update(timed_out=True, timeout_seconds=30)
+        path.write_text(json.dumps(report))
+        self.archive(rehash=True)
+        self.assertEqual(self.verify()["decision"], "full")
+
     def test_changed_locks_policy_registry_workflow_or_validator_is_full(self):
         for relative in self.q.INPUTS:
             with self.subTest(path=relative):

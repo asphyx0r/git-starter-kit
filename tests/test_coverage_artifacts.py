@@ -12,6 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import warnings
 from unittest import mock
@@ -341,6 +342,67 @@ class CoverageArtifactsTests(unittest.TestCase):
                 ),
                 0,
             )
+
+    def test_shell_timeout_stops_the_suite_and_records_the_deadline(self):
+        commands = [
+            [sys.executable, "-S", "-c", "import time; time.sleep(10)"],
+            [sys.executable, "-S", "-c", "print('must not run')"],
+        ]
+        errors = io.StringIO()
+        with (
+            mock.patch.object(self.artifacts, "shell_suites", return_value=commands),
+            mock.patch.object(self.artifacts, "SHELL_SUITE_TIMEOUT_SECONDS", 1),
+            redirect_stderr(errors),
+        ):
+            status = self.artifacts.run_shell(self.output, "linux")
+        self.assertEqual(status, 124)
+        self.assertIn("timed out", errors.getvalue())
+        report = json.loads((self.output / "shell.json").read_text())
+        (result,) = report["suites"]
+        self.assertEqual(result["command"], commands[0])
+        self.assertEqual(result["returncode"], 124)
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["timeout_seconds"], 1)
+        self.assertLess(result["seconds"], 5)
+
+    def test_shell_timeout_stops_started_descendants_and_keeps_partial_log(self):
+        release = self.root / "release-child"
+        log = self.output / "shell.log"
+        child = (
+            "import os, sys, time\n"
+            "print('child started', file=sys.stderr, flush=True)\n"
+            "for _ in range(500):\n"
+            f"    if os.path.exists({str(release)!r}): break\n"
+            "    time.sleep(0.01)\n"
+            "print('child survived', flush=True)\n"
+        )
+        suite = (
+            "import subprocess, sys; print('suite started', flush=True); "
+            f"subprocess.run([sys.executable, '-S', '-c', {child!r}], check=True)"
+        )
+        command = [sys.executable, "-S", "-c", suite]
+        native_wait = subprocess.Popen.wait
+
+        def expire_after_child_starts(process, timeout=None):
+            # Do not let interpreter startup time decide whether the child is tested.
+            process.wait = native_wait.__get__(process)
+            while process.poll() is None and b"child started" not in log.read_bytes():
+                time.sleep(0.01)
+            raise subprocess.TimeoutExpired(process.args, timeout)
+
+        with (
+            mock.patch.object(self.artifacts, "shell_suites", return_value=[command]),
+            mock.patch.object(subprocess.Popen, "wait", expire_after_child_starts),
+            redirect_stderr(io.StringIO()),
+        ):
+            status = self.artifacts.run_shell(self.output, "linux")
+        release.touch()
+        self.assertEqual(status, 124)
+        time.sleep(0.25)
+        self.assertEqual(
+            log.read_text().splitlines(),
+            ["suite started", "child started"],
+        )
 
     def test_environment_records_selected_versions_and_hosted_image(self):
         from types import SimpleNamespace

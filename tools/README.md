@@ -1417,9 +1417,12 @@ python tools/quality/check-coverage.py /path/to/coverage/linux-rechecked.json
 These examples show the command interfaces; raw Coverage data must already
 exist for `export`. `tests` runs the complete Python discovery and records
 counts, outcome and duration; run it under Coverage for the measured suite.
-`shell` runs the six
-Linux behavior suites or the two focused Windows hook suites, writing
-`shell.json` and `shell.log`. `environment` records the selected Python,
+`shell` runs the six Linux behavior suites or the two focused Windows hook
+suites. Each suite has a 900-second budget including process cleanup. On a
+timeout, the runner stops the process tree, preserves partial output in
+`shell.log`, records `timed_out` and exit code 124 in `shell.json`, and skips
+the remaining suites. A timed-out result cannot qualify for reuse.
+`environment` records the selected Python,
 platform, runner image and actual toolchain versions. These commands do not
 install dependencies or create a reusable qualification by themselves. Use
 separate environment output paths before and after the heavy suites.
