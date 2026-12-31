@@ -64,6 +64,41 @@ _RESERVED_STRATEGIES = {
 }
 _RESERVED_PATHS = {path.casefold(): path for path in _RESERVED_STRATEGIES}
 
+# Match only codecs loaded by zipfile. LZMA and Zstandard can be absent.
+_ZIP_DATA_ERRORS: tuple[type[Exception], ...] = (
+    zipfile.BadZipFile,
+    EOFError,
+    UnicodeDecodeError,
+)
+for _module, _name in (("zlib", "error"), ("lzma", "LZMAError"), ("zstd", "ZstdError")):
+    _codec = getattr(zipfile, _module, None)
+    if _codec is not None:
+        _ZIP_DATA_ERRORS += (getattr(_codec, _name),)
+
+
+def _read_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
+    try:
+        return archive.read(info)
+    except RuntimeError as error:
+        if info.flag_bits & 1:
+            reason = "Encrypted ZIP member"
+        elif isinstance(error, NotImplementedError) or str(error).startswith(
+            "Compression requires the (missing)"
+        ):
+            reason = "Unsupported ZIP compression or member format"
+        else:
+            raise
+        raise UpgradeError(
+            f"{reason}: {archive.filename} ({info.filename!r})"
+        ) from error
+    except OSError as error:
+        # BZ2 reports invalid compressed data as an OSError with no errno.
+        if info.compress_type != zipfile.ZIP_BZIP2 or error.errno is not None:
+            raise
+        raise UpgradeError(
+            f"Invalid ZIP member: {archive.filename} ({info.filename!r})"
+        ) from error
+
 
 def read_archive(path: Path) -> dict[str, bytes]:
     if not path.is_file():
@@ -102,8 +137,10 @@ def read_archive(path: Path) -> dict[str, bytes]:
                     )
             for info in members:
                 if not info.is_dir():
-                    files[info.filename] = archive.read(info)
-    except zipfile.BadZipFile as error:
+                    files[info.filename] = _read_member(archive, info)
+    except NotImplementedError as error:
+        raise UpgradeError(f"Unsupported ZIP format: {path}") from error
+    except _ZIP_DATA_ERRORS as error:
         raise UpgradeError(f"Invalid ZIP archive: {path}") from error
     return files
 

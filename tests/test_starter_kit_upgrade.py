@@ -17,6 +17,7 @@ import time
 import unittest
 from unittest import mock
 import zipfile
+import zlib
 
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "tools" / "starter-kit-upgrade.py"
@@ -1997,6 +1998,81 @@ print(upgrade.VERSION)
                     ),
                     "conflict-modified",
                 )
+
+    def test_archive_read_failures_are_concise_and_preserve_verbose_cause(self):
+        member = "file.txt"
+        self.write_zip(self.upgrade_package, {member: b"content"})
+        original = self.upgrade_package.read_bytes()
+        directory = original.index(b"PK\x01\x02")
+        # Set the flags and method in both the local and central headers.
+        encrypted = bytearray(original)
+        encrypted[6] |= 1
+        encrypted[directory + 8] |= 1
+        unsupported = bytearray(original)
+        unsupported[8] = unsupported[directory + 10] = 99
+        unsupported_version = bytearray(original)
+        unsupported_version[directory + 6] = 255
+        damaged = bytearray(original)
+        damaged[30 + len(member)] = 7  # Reserved DEFLATE block type.
+        arguments = [
+            "--dry-run",
+            "plan",
+            "--upgrade-package",
+            str(self.upgrade_package),
+            "--target",
+            str(self.root),
+        ]
+        for data, message, cause in (
+            (encrypted, "Encrypted ZIP", RuntimeError),
+            (unsupported, "Unsupported ZIP", NotImplementedError),
+            (unsupported_version, "Unsupported ZIP", NotImplementedError),
+            (damaged, "Invalid ZIP", zlib.error),
+            (original[:-22], "Invalid ZIP", zipfile.BadZipFile),
+        ):
+            with self.subTest(cause=cause):
+                self.upgrade_package.write_bytes(data)
+                code, stdout, stderr = self.run_main(arguments)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn(f"Error: {message}", stderr)
+                self.assertIn(str(self.upgrade_package.resolve()), stderr)
+                self.assertNotIn("Traceback", stderr)
+                with self.assertRaises(UPGRADE.UpgradeError) as raised:
+                    self.run_main(["--verbose", *arguments])
+                self.assertIsInstance(raised.exception.__cause__, cause)
+                self.assertEqual(self.upgrade_package.read_bytes(), data)
+                self.assertFalse((self.root / "logs").exists())
+
+    def test_archive_read_reports_corrupt_optional_codec_streams(self):
+        for codec, method, offset in (
+            ("bz2", zipfile.ZIP_BZIP2, 0),
+            ("lzma", zipfile.ZIP_LZMA, 4),  # Skip ZIP's LZMA properties header.
+            ("zstd", getattr(zipfile, "ZIP_ZSTANDARD", None), 0),
+        ):
+            if getattr(zipfile, codec, None) is None:
+                continue
+            with self.subTest(codec=codec):
+                with zipfile.ZipFile(self.upgrade_package, "w", method) as archive:
+                    archive.writestr("a", b"sample")
+                damaged = bytearray(self.upgrade_package.read_bytes())
+                damaged[31 + offset] = 255
+                self.upgrade_package.write_bytes(damaged)
+                with self.assertRaisesRegex(UPGRADE.UpgradeError, "Invalid ZIP"):
+                    UPGRADE.read_archive(self.upgrade_package)
+
+    def test_archive_read_reports_missing_codec_and_preserves_unexpected_errors(self):
+        with (
+            mock.patch.object(zipfile, "zlib", None),
+            self.assertRaisesRegex(UPGRADE.UpgradeError, "Unsupported ZIP"),
+        ):
+            UPGRADE.read_archive(self.upgrade_package)
+        for failure in (RuntimeError("unexpected reader failure"), PermissionError()):
+            with (
+                self.subTest(failure=failure),
+                mock.patch.object(zipfile.ZipFile, "read", side_effect=failure),
+                self.assertRaises(type(failure)) as raised,
+            ):
+                UPGRADE.read_archive(self.upgrade_package)
+            self.assertIs(raised.exception, failure)
 
     def test_archive_rejects_canonical_duplicates_and_special_members(self):
         for index, names in enumerate((("A.txt", "a.txt"), ("a/", "A/"), ("a/", "a"))):
