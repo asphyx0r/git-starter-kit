@@ -206,6 +206,22 @@ class WorkflowContractTests(unittest.TestCase):
     def validate(self, name, workflow):
         self.validator.validate_workflow(name, workflow, self.registry)
 
+    def test_audit_contracts_have_independent_jobs_and_inputs(self):
+        make = self.validator.repository_audit_contract
+        first = make("20.0.0")
+        second = make("24.0.0")
+        self.assertEqual(first["env"]["NODE_VERSION"], "20.0.0")
+        self.assertEqual(second["env"]["NODE_VERSION"], "24.0.0")
+        expected = copy.deepcopy(first)
+        steps = first["jobs"]["quality-linux"]["steps"]
+        steps[0]["with"]["persist-credentials"] = True
+        next(step for step in steps if "run" in step)["run"] = "exit 0"
+        for job, contract in first["jobs"].items():
+            if job != "quality-linux":
+                self.assertEqual(contract, expected["jobs"][job])
+            self.assertEqual(second["jobs"][job], expected["jobs"][job])
+        self.assertEqual(make("20.0.0"), expected)
+
     def test_repeated_validation_checks_the_actual_coverage_command(self):
         workflow = self.read_workflow("repository-audit")
         self.validate("repository-audit", workflow)

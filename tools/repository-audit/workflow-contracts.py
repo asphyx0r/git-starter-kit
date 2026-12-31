@@ -15,7 +15,7 @@ import importlib
 import json
 import re
 import sys
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -141,6 +141,7 @@ def normalize_shell(script: str, shell: str) -> str:
     return "".join(output).strip()
 
 
+@lru_cache(maxsize=128)
 def normalize_script(script: str, shell: str) -> str:
     """Normalize shell formatting and compare embedded Python by syntax tree."""
     if "${{" in script:
@@ -180,6 +181,7 @@ def normalize_script(script: str, shell: str) -> str:
     return normalize_shell(script.replace("\r\n", "\n"), shell)
 
 
+@lru_cache(maxsize=128)
 def normalize_expression(value: str, *, bare: bool = False) -> str:
     def whitespace(expression: str) -> str:
         return re.sub(
@@ -814,20 +816,752 @@ def agent_rules_update_contract(node_version: str) -> dict:
     }
 
 
+_AUDIT_SHA = "${{ github.event.pull_request.head.sha || github.sha }}"
+_AUDIT_ENABLED = "needs.activation.outputs.enabled == 'true'"
+_AUDIT_SOURCE = "needs.quality-linux.outputs.scope == 'source'"
+_AUDIT_FULL = _AUDIT_SOURCE + " && needs.qualification.outputs.decision == 'full'"
+_SOURCE_SCOPE = "steps.scope.outputs.scope == 'source'"
+_EXPERIMENT_INPUT = (
+    "github.repository == 'asphyx0r/git-starter-kit' && "
+    "github.event_name == 'workflow_dispatch' && inputs.qualification_experiment"
+)
+_EXPERIMENT_ENABLED = (
+    _EXPERIMENT_INPUT + " && " + _AUDIT_ENABLED + " && " + _AUDIT_SOURCE
+)
+_AUDIT_LOCK = "tools/quality/requirements.lock"
+_AUDIT_ATTEMPT = "${{ github.run_id }}-${{ github.run_attempt }}"
+_AUDIT_TEMP = "${{ runner.temp }}"
+_AUDIT_PLATFORMS = ("linux", "windows")
+
+
+def _audit_checkout(depth: int, ref: str = _AUDIT_SHA) -> dict:
+    return action(
+        "checkout", {"ref": ref, "fetch-depth": depth, "persist-credentials": False}
+    )
+
+
+def _verified_checkout(depth: int, ref: str = _AUDIT_SHA) -> list[dict]:
+    return [
+        _audit_checkout(depth, ref),
+        {
+            "shell": "bash",
+            "env": {"AUDIT_COMMIT_SHA": ref},
+            "run": "sha256:07e874a372fb20ac4337d8333f223c2b351b46193b92201c7c74a6b549b4ad8c",
+        },
+    ]
+
+
+def _audit_node() -> dict:
+    step = setup_node()
+    # The audit uses a YAML literal block with a final newline.
+    step["with"]["cache-dependency-path"] += "\n"
+    return step
+
+
+def _check_declarations() -> dict:
+    return {
+        "shell": "bash",
+        "run": "sha256:2da8204e0669a737bffd04a39f20890e89535bbc4ca44496cbdd6a7bd5852e08",
+    }
+
+
+def _install_toolchains(platform: str) -> dict:
+    if platform == "windows":
+        return {
+            "shell": "pwsh",
+            "run": "sha256:13a578bedcab1c4fbc15d4107903217306fe62de00526478783a681a97c13ecd",
+        }
+    return {
+        "shell": "bash",
+        "run": "sha256:d82e511dad71a513d6cedbcde046282a2d957d5108574988ab31753c7c999bb1",
+    }
+
+
+def _coverage_runtime(condition: str) -> list[dict]:
+    return [
+        {"if": condition, **setup_python(cache=_AUDIT_LOCK)},
+        {
+            "if": condition,
+            "shell": "bash",
+            "run": "sha256:b85ad18c0d0dd05b6d519291c2790bce423bc5528181d2621865987d89f55981",
+        },
+    ]
+
+
+def _audit_upload(name: str, path: str) -> dict:
+    return action(
+        "upload-artifact",
+        {
+            "name": name + "-" + _AUDIT_ATTEMPT,
+            "path": _AUDIT_TEMP + path,
+            "include-hidden-files": True,
+            "if-no-files-found": "error",
+            "retention-days": 7,
+        },
+    )
+
+
+def _audit_download(name: str, path: str) -> dict:
+    return action(
+        "download-artifact",
+        {"name": name + "-" + _AUDIT_ATTEMPT, "path": _AUDIT_TEMP + path},
+    )
+
+
+def _archive_inputs(platform: str) -> dict:
+    return {
+        "name": f"quality-archives-{platform}-"
+        "${{ hashFiles('tools/quality/versions.json') }}-" + _AUDIT_ATTEMPT,
+        "path": _AUDIT_TEMP + "/quality-archives",
+    }
+
+
+def _git_identity() -> dict:
+    return {
+        "GIT_AUTHOR_NAME": "Codex",
+        "GIT_AUTHOR_EMAIL": "codex@example.com",
+        "GIT_COMMITTER_NAME": "Codex",
+        "GIT_COMMITTER_EMAIL": "codex@example.com",
+    }
+
+
+def _linux_audit_env() -> dict:
+    return {
+        "AUDIT_COMMIT_SHA": _AUDIT_SHA,
+        "BEFORE_SHA": "${{ github.event_name == 'release' && "
+        "'0000000000000000000000000000000000000000' || github.event.before }}",
+        "GITHUB_TOKEN": "${{ github.token }}",
+        **_git_identity(),
+    }
+
+
+def _audit_activation_job() -> dict:
+    trusted = "steps.resolve.outputs.trusted_sha != ''"
+    candidate = (
+        "github.repository == 'asphyx0r/git-starter-kit' && "
+        "steps.resolve.outputs.enabled != 'false' && "
+        "(github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag'))"
+    )
+    return {
+        "name": "Read trusted automation configuration",
+        "runs-on": "ubuntu-24.04",
+        "timeout-minutes": 5,
+        "permissions": {
+            "contents": "read",
+            "actions": "read",
+            "pull-requests": "read",
+        },
+        "outputs": {
+            "enabled": "${{ steps.resolve.outputs.enabled || "
+            "steps.activation.outputs.enabled }}",
+            "trusted_sha": "${{ steps.resolve.outputs.trusted_sha }}",
+            "producer": "${{ github.repository == 'asphyx0r/git-starter-kit' && "
+            "((github.event_name == 'push' && github.ref_type == 'branch' && "
+            "github.ref_name == github.event.repository.default_branch && !github.event.deleted) || "
+            "(github.event_name == 'pull_request' && github.event.pull_request.state == 'open' && "
+            "github.event.pull_request.head.repo.id == github.event.repository.id && "
+            "github.event.pull_request.base.repo.id == github.event.repository.id && "
+            "github.base_ref == github.event.repository.default_branch && "
+            "github.head_ref != github.event.repository.default_branch && "
+            "!startsWith(github.head_ref, 'codex/release-preflight-') && "
+            "github.event.pull_request.head.sha != '')) }}",
+            "consumer": "${{ steps.candidate.outputs.decision == 'candidate' || "
+            "steps.matching_pr.outputs.number != '' }}",
+            "pull_number": "${{ steps.matching_pr.outputs.number }}",
+        },
+        "steps": [
+            {
+                "id": "resolve",
+                "shell": "bash",
+                "env": {
+                    "GH_TOKEN": "${{ github.token }}",
+                    "GH_REPO": "${{ github.repository }}",
+                    "EVENT_NAME": "${{ github.event_name }}",
+                    "EVENT_DELETED": "${{ github.event.deleted }}",
+                    "REF_NAME": "${{ github.ref_name }}",
+                    "REF_TYPE": "${{ github.ref_type }}",
+                },
+                "run": "sha256:1116d9de267a68cef6c2ee1e2935be6ab250739384141c93d3f2d57bb218ee31",
+            },
+            {
+                **checkout(
+                    **{
+                        "fetch-depth": 1,
+                        "ref": "${{ steps.resolve.outputs.trusted_sha }}",
+                    }
+                ),
+                "if": trusted,
+            },
+            {
+                "id": "activation",
+                "shell": "bash",
+                "env": {"EVENT_NAME": "${{ github.event_name }}"},
+                "run": "sha256:bfde8d77e709627edd96a2a0452d069e083bc08d7fe3990bd3d441de6c862e94",
+                "if": trusted,
+            },
+            {
+                "id": "matching_pr",
+                "if": "github.repository == 'asphyx0r/git-starter-kit' && "
+                "steps.resolve.outputs.enabled == 'true' && "
+                "github.event_name == 'push' && github.ref_type == 'branch' && "
+                "github.ref_name != github.event.repository.default_branch && "
+                "!startsWith(github.ref_name, 'codex/release-preflight-')",
+                "shell": "bash",
+                "env": {
+                    "GH_TOKEN": "${{ github.token }}",
+                    "AFTER": "${{ github.event.after }}",
+                    "BASE": "${{ github.event.repository.default_branch }}",
+                },
+                "run": "sha256:de2189d3e329ba304a9359fedad9f06705c51392892881a5ed642dbf9794e844",
+            },
+            {
+                **checkout(**{"fetch-depth": 1, "ref": _AUDIT_SHA}),
+                "id": "dependency_source",
+                "if": "github.repository == 'asphyx0r/git-starter-kit' && "
+                "steps.resolve.outputs.enabled == 'true' && "
+                "((github.event_name == 'push' && github.ref_type == 'branch' && "
+                "startsWith(github.ref_name, 'dependabot/')) || "
+                "(github.event_name == 'pull_request' && "
+                "github.event.pull_request.head.repo.full_name == github.repository && "
+                "startsWith(github.head_ref, 'dependabot/')))",
+            },
+            {
+                "if": "steps.dependency_source.outcome == 'success'",
+                "shell": "bash",
+                "env": {"AUDIT_COMMIT_SHA": _AUDIT_SHA},
+                "run": "sha256:2b5c64b228fc873f30cc7f01760282ce6502b09202a43c3b057fcbb539c121cf",
+            },
+            {**_audit_checkout(1), "if": candidate},
+            {
+                "shell": "bash",
+                "id": "candidate",
+                "run": "sha256:18b177a89d8f8384ce9f90fbc99f040f5a420c6efb808989ee939e35372dda76",
+                "if": candidate,
+                "env": {
+                    "AUDIT_COMMIT_SHA": _AUDIT_SHA,
+                    "GH_TOKEN": "${{ github.token }}",
+                },
+            },
+            {
+                **_audit_upload("qualification-candidate", "/candidate.json"),
+                "if": "steps.candidate.outputs.decision == 'candidate'",
+                "continue-on-error": True,
+            },
+        ],
+    }
+
+
+def _scope_step() -> dict:
+    return {
+        "id": "scope",
+        "shell": "bash",
+        "run": "sha256:0cbf4de9b6d95efb15fcef6bac5d89cadcc6bb988415b6422f8ec0b23ac7fd40",
+    }
+
+
+def _fresh_environment(platform: str) -> list[dict]:
+    record = {
+        "linux": "sha256:372f46142d813e61f4fbfa9648d290bb01a5a476cc4c2d2b4bb26221c438359d",
+        "windows": "sha256:a2927d21c91fc48178e3e7d61ae4fe5f049dd3641a76a1a830a17b8ee05c3077",
+    }
+    return [
+        {
+            "shell": "bash",
+            "run": "sha256:ddfd5c91a81bd1f1c6f158867b3624e10efb3cbbde4fa8ecbf1d4238b8b98b56",
+        },
+        {
+            "shell": "bash",
+            "run": record[platform],
+            "if": _SOURCE_SCOPE,
+            "env": {"AUDIT_COMMIT_SHA": _AUDIT_SHA},
+        },
+        {
+            **_audit_upload(
+                f"qualification-fresh-{platform}", f"/fresh/{platform}.json"
+            ),
+            "if": _SOURCE_SCOPE + " && (needs.activation.outputs.producer == 'true' || "
+            "needs.activation.outputs.consumer == 'true' || env.QUALIFICATION_EXPERIMENT == 'true')",
+            "continue-on-error": True,
+        },
+    ]
+
+
+def _audit_linux_job() -> dict:
+    return {
+        "needs": "activation",
+        "if": _AUDIT_ENABLED,
+        "name": "Quality - Ubuntu 24.04 / Python 3.11",
+        "runs-on": "ubuntu-24.04",
+        "timeout-minutes": 45,
+        "outputs": {"scope": "${{ steps.scope.outputs.scope }}"},
+        "steps": [
+            *_verified_checkout(0),
+            {
+                "shell": "bash",
+                "timeout-minutes": 2,
+                "env": {
+                    "EVENT_NAME": "${{ github.event_name }}",
+                    "BEFORE_SHA": "${{ github.event.before }}",
+                    "GH_TOKEN": "${{ github.token }}",
+                    "GIT_TERMINAL_PROMPT": "0",
+                    "GH_PROMPT_DISABLED": "1",
+                },
+                "run": "sha256:c634a7018a81908b746389cbfba183e998c2aadac8e32fcdbec167e0efb79c38",
+            },
+            setup_python(cache=_AUDIT_LOCK),
+            _audit_node(),
+            _scope_step(),
+            _check_declarations(),
+            _install_toolchains("linux"),
+            {
+                "shell": "bash",
+                "run": "sha256:d324e2e10899f448aba26c2500a06737256b38215fb83c0b9429347756c02e65",
+            },
+            {
+                "shell": "bash",
+                "run": "sha256:734ab6d73d005c92cd408a1a5bb6b7bac54d7c872060b00d2fb8c932abc01f0f",
+            },
+            {
+                "shell": "bash",
+                "env": _linux_audit_env(),
+                "run": "sha256:3e5c018e34689322a156534f00a9634b41ffb81ba6d4bf33b8297e6e99f8045f",
+            },
+            *_fresh_environment("linux"),
+        ],
+    }
+
+
+def _audit_windows_job() -> dict:
+    return {
+        "needs": "activation",
+        "if": _AUDIT_ENABLED,
+        "name": "Compatibility - Windows 2025 / Python 3.14",
+        "runs-on": "windows-2025",
+        "timeout-minutes": 45,
+        "steps": [
+            *_verified_checkout(0),
+            setup_python("3.14", cache=_AUDIT_LOCK),
+            _scope_step(),
+            _audit_node(),
+            _check_declarations(),
+            _install_toolchains("windows"),
+            {
+                "shell": "pwsh",
+                "run": "sha256:dd0f5ee141930a13f99b52ef6f6984e66aaf9b7ccc7cb170258f55395c1d1fdd",
+            },
+            {
+                "shell": "bash",
+                "run": "sha256:072fc07820540ec821834c712d23affc7d258008a43a08b1aeada0b69015e479",
+            },
+            {
+                "shell": "bash",
+                "run": "sha256:ea7625b2558eb3a6a01170181e9ec5f0439887175427665494a1f8b39db1eeb2",
+            },
+            *_fresh_environment("windows"),
+            {
+                "if": _SOURCE_SCOPE,
+                "id": "python315",
+                **action(
+                    "setup-python",
+                    {"python-version": "3.15", "update-environment": False},
+                ),
+            },
+            {
+                "if": _SOURCE_SCOPE,
+                "shell": "pwsh",
+                "env": {"PYTHON315": "${{ steps.python315.outputs.python-path }}"},
+                "run": "sha256:a7c5e301b480b20d65ffe6869f4506114024fc380d4b5387b7f971abe9198034",
+            },
+        ],
+        "outputs": {"scope": "${{ steps.scope.outputs.scope }}"},
+    }
+
+
+def _qualification_job() -> dict:
+    verify = "env.VERIFY_REUSE == 'true'"
+    return {
+        "name": "Choose common qualification",
+        "runs-on": "ubuntu-24.04",
+        "timeout-minutes": 20,
+        "permissions": {"contents": "read", "actions": "read", "pull-requests": "read"},
+        "needs": ["activation", "quality-linux", "compatibility-windows"],
+        "if": _AUDIT_ENABLED,
+        "outputs": {
+            "decision": "${{ steps.decision.outputs.decision }}",
+            "attempt": "${{ github.run_attempt }}",
+        },
+        "env": {
+            "VERIFY_REUSE": "${{ github.repository == 'asphyx0r/git-starter-kit' && "
+            "needs.quality-linux.outputs.scope == 'source' && needs.activation.outputs.consumer == 'true' && "
+            "(github.event_name == 'release' || (github.event_name == 'push' && "
+            "(github.ref_type == 'tag' || (github.ref_type == 'branch' && "
+            "needs.activation.outputs.pull_number != '')))) }}"
+        },
+        "steps": [
+            *({"if": verify, **step} for step in _verified_checkout(1)),
+            *_coverage_runtime(verify),
+            {
+                **_audit_download("qualification-candidate", ""),
+                "if": verify + " && needs.activation.outputs.pull_number == ''",
+                "continue-on-error": True,
+            },
+            *(
+                {
+                    **_audit_download(f"qualification-fresh-{platform}", "/fresh"),
+                    "if": verify,
+                    "continue-on-error": True,
+                }
+                for platform in _AUDIT_PLATFORMS
+            ),
+            {
+                "shell": "bash",
+                "run": "sha256:de95aead43574e95b53875f52097cdc941020196a60e14be78dfc65e3d549747",
+                "env": {
+                    "SCOPE": "${{ needs.quality-linux.outputs.scope }}",
+                    "WINDOWS_SCOPE": "${{ needs.compatibility-windows.outputs.scope }}",
+                    "AUDIT_COMMIT_SHA": _AUDIT_SHA,
+                    "GH_TOKEN": "${{ github.token }}",
+                    "QUALIFICATION_PR_NUMBER": "${{ needs.activation.outputs.pull_number }}",
+                },
+                "id": "decision",
+            },
+            {
+                **_audit_upload("qualification-verified", "/verified"),
+                "if": "steps.decision.outputs.decision == 'reuse'",
+            },
+        ],
+    }
+
+
+def _heavy_measurements(platform: str) -> list[dict]:
+    if platform == "windows":
+        return [
+            {
+                "shell": "bash",
+                "run": "sha256:07e6c1917faeb721c4da862ccc5ba5fa2232951844944cb751692f111b7494dc",
+                "env": {"AUDIT_COMMIT_SHA": _AUDIT_SHA},
+            },
+            {
+                "shell": "pwsh",
+                "env": {"AUDIT_COMMIT_SHA": _AUDIT_SHA},
+                "run": "sha256:6a63c37d1fd4c82fbba6323114ffd6a6cff3e3174e4d4ec64d50525355a8e75f",
+            },
+            {
+                "shell": "bash",
+                "run": "sha256:5f4cb527ac9858d457c3afbf86352300f2b2d36ac461a81b62ecac0c2b75e4f5",
+            },
+            {
+                "shell": "bash",
+                "run": "sha256:febb2a39bc22b13fb02fbfea282ae5d6c147d15aa446f6b7a14116cfdbf4d548",
+                "env": {"AUDIT_COMMIT_SHA": _AUDIT_SHA},
+            },
+        ]
+    return [
+        {
+            "shell": "bash",
+            "run": "sha256:166ee0560625251c05616eed57e1a6ec74964842e995fd2654d377e316990635",
+            "env": {"AUDIT_COMMIT_SHA": _AUDIT_SHA},
+        },
+        {
+            "shell": "bash",
+            "env": {
+                "AUDIT_COVERAGE_DIR": _AUDIT_TEMP + "/coverage/linux",
+                **_linux_audit_env(),
+            },
+            "run": "sha256:aba2e93f91be4efc757d41bfcd7f7d7ad015888262ef8cbb906cec9e5d3c9227",
+        },
+        {
+            "shell": "bash",
+            "run": "sha256:67294089bc1942559bcccd67075045bd267fd7fd2bd7cdd415808e2b2eb6a36a",
+            "env": {"AUDIT_COMMIT_SHA": _AUDIT_SHA},
+        },
+    ]
+
+
+def _heavy_job(platform: str) -> dict:
+    windows = platform == "windows"
+    return {
+        "name": f"Measured qualification - {platform}",
+        "runs-on": "windows-2025" if windows else "ubuntu-24.04",
+        "timeout-minutes": 45,
+        "outputs": {"attempt": "${{ github.run_attempt }}"},
+        "needs": [
+            "activation",
+            "quality-linux",
+            "compatibility-windows",
+            "qualification",
+        ],
+        "if": _AUDIT_ENABLED + " && " + _AUDIT_FULL,
+        "steps": [
+            *_verified_checkout(0),
+            setup_python("3.14" if windows else "3.11", cache=_AUDIT_LOCK),
+            _audit_node(),
+            _check_declarations(),
+            _install_toolchains(platform),
+            {
+                "shell": "pwsh" if windows else "bash",
+                "run": "sha256:23b0fdd640e3c46b0c12dd36c5db3e7a1598f2d115c14fe9e2c09c4eca12131e"
+                if windows
+                else "sha256:a39256518ff39638a4506e389b10c8116772db73703a12bbf4059d94bcfddc4f",
+            },
+            {
+                "if": "env.QUALIFICATION_EXPERIMENT == 'true'",
+                "continue-on-error": True,
+                **action(
+                    "upload-artifact",
+                    {
+                        **_archive_inputs(platform),
+                        "compression-level": 0,
+                        "retention-days": 1,
+                        "if-no-files-found": "warn",
+                    },
+                ),
+            },
+            *_heavy_measurements(platform),
+            _audit_upload(f"coverage-{platform}-{_AUDIT_SHA}", f"/coverage/{platform}"),
+        ],
+    }
+
+
+def _coverage_downloads(ref: str) -> list[dict]:
+    return [
+        _audit_download(f"coverage-{platform}-{ref}", f"/coverage/{platform}")
+        for platform in _AUDIT_PLATFORMS
+    ]
+
+
+def _audit_aggregate_job() -> dict:
+    reuse = "needs.qualification.outputs.decision == 'reuse'"
+    return {
+        "name": "${{ github.event_name == 'workflow_dispatch' && "
+        "'Repository audit (manual)' || 'Repository audit' }}",
+        "needs": [
+            "activation",
+            "quality-linux",
+            "compatibility-windows",
+            "qualification",
+            "quality-linux-heavy",
+            "compatibility-windows-heavy",
+        ],
+        "if": "${{ always() && needs.activation.outputs.enabled != 'false' }}",
+        "runs-on": "ubuntu-24.04",
+        "timeout-minutes": 10,
+        "steps": [
+            {
+                "env": {
+                    "LINUX_RESULT": "${{ needs.quality-linux.result }}",
+                    "WINDOWS_RESULT": "${{ needs.compatibility-windows.result }}",
+                    "ACTIVATION_RESULT": "${{ needs.activation.result }}",
+                    "DECISION_RESULT": "${{ needs.qualification.result }}",
+                    "DECISION": "${{ needs.qualification.outputs.decision }}",
+                    "SCOPE": "${{ needs.quality-linux.outputs.scope }}",
+                    "WINDOWS_SCOPE": "${{ needs.compatibility-windows.outputs.scope }}",
+                    "HEAVY_LINUX_RESULT": "${{ needs.quality-linux-heavy.result }}",
+                    "HEAVY_WINDOWS_RESULT": "${{ needs.compatibility-windows-heavy.result }}",
+                },
+                "run": "sha256:9601ddaf0bfb39156f8064bb255fafb370d99aa6bb049a0ba70b7c7d8063b015",
+            },
+            {
+                "if": _AUDIT_SOURCE,
+                "shell": "bash",
+                "env": {
+                    "DECISION": "${{ needs.qualification.outputs.decision }}",
+                    "DECISION_ATTEMPT": "${{ needs.qualification.outputs.attempt }}",
+                    "LINUX_ATTEMPT": "${{ needs.quality-linux-heavy.outputs.attempt }}",
+                    "WINDOWS_ATTEMPT": "${{ needs.compatibility-windows-heavy.outputs.attempt }}",
+                },
+                "run": "sha256:1de91cf34c63d07616e1199c39c0d2d029c9e73e5e5a6c46583341532d4341ad",
+            },
+            *_verified_checkout(1),
+            *_coverage_runtime(_AUDIT_SOURCE),
+            *({"if": _AUDIT_FULL, **step} for step in _coverage_downloads(_AUDIT_SHA)),
+            {
+                "if": _AUDIT_FULL,
+                "shell": "bash",
+                "env": {"AUDIT_COMMIT_SHA": _AUDIT_SHA},
+                "run": "sha256:665aa1c1eafe042ce4b66db4ef0c1affad80bc3816fbc0644f325f1cd54b6e81",
+            },
+            *(
+                {
+                    **_audit_download(f"qualification-fresh-{platform}", "/fresh"),
+                    "if": _AUDIT_SOURCE
+                    + " && (needs.activation.outputs.producer == 'true' || "
+                    + reuse
+                    + ")",
+                    "continue-on-error": "${{ needs.qualification.outputs.decision == 'full' }}",
+                }
+                for platform in _AUDIT_PLATFORMS
+            ),
+            {**_audit_download("qualification-verified", "/verified"), "if": reuse},
+            {
+                "shell": "bash",
+                "run": "sha256:d076e3de6654544996eef152030e3fb280ceac0cf7e28f9242db497a562be681",
+                "if": reuse,
+                "env": {"AUDIT_COMMIT_SHA": _AUDIT_SHA},
+            },
+            {
+                "shell": "bash",
+                "run": "sha256:3e19b8d77b367ec9f9955f7c782f5186b694bf1d6a7acb69ab6c7e033ac8919e",
+                "if": "needs.activation.outputs.producer == 'true' && " + _AUDIT_FULL,
+                "env": {
+                    "AUDIT_COMMIT_SHA": _AUDIT_SHA,
+                    "GH_TOKEN": "${{ github.token }}",
+                },
+                "id": "seal",
+            },
+            {
+                **_audit_upload("qualification-" + _AUDIT_SHA, "/qualification"),
+                "if": "steps.seal.outputs.sealed == 'true'",
+            },
+        ],
+        "permissions": {"contents": "read", "actions": "read"},
+    }
+
+
+def _qualification_experiment_job() -> dict:
+    platform = "${{ matrix.platform }}"
+    ref = "${{ github.sha }}"
+    return {
+        "name": "Qualification experiment - ${{ matrix.platform }} / sample ${{ matrix.sample }}",
+        "needs": ["activation", "quality-linux", "repository-audit"],
+        "if": _EXPERIMENT_ENABLED,
+        "runs-on": "${{ matrix.runner }}",
+        "timeout-minutes": 60,
+        "permissions": {"contents": "read", "actions": "read"},
+        "strategy": {
+            "fail-fast": False,
+            "matrix": {
+                "platform": list(_AUDIT_PLATFORMS),
+                "sample": [1, 2, 3],
+                "include": [
+                    {"platform": "linux", "runner": "ubuntu-24.04", "python": "3.11"},
+                    {"platform": "windows", "runner": "windows-2025", "python": "3.14"},
+                ],
+            },
+        },
+        "steps": [
+            *_verified_checkout(0, ref),
+            {
+                "id": "python-runtime",
+                **setup_python("${{ matrix.python }}", cache=_AUDIT_LOCK),
+            },
+            {"id": "node-runtime", **_audit_node()},
+            _check_declarations(),
+            {
+                "shell": "bash",
+                "run": "sha256:f6ad64b84fa532d9c21ac2e01fcb1e436f9b96db90d57e60b523816c54d9d62a",
+            },
+            {
+                "continue-on-error": True,
+                **action("download-artifact", _archive_inputs(platform)),
+            },
+            {
+                "if": "matrix.platform == 'linux'",
+                "shell": "bash",
+                "run": "sha256:8112c004fd10aa09dd46c7499f62a8070fd9ca107d2801b8ccfb132bd9a05ddf",
+            },
+            {
+                "if": "matrix.platform == 'windows'",
+                "shell": "pwsh",
+                "run": "sha256:a5ed8f2a29e3b605d916c64c7c4bc12a413ff0139db43a37d5677c7e89f691d5",
+            },
+            *_coverage_downloads(ref),
+            *(
+                _audit_download(f"qualification-fresh-{os_name}", "/fresh")
+                for os_name in _AUDIT_PLATFORMS
+            ),
+            {
+                "shell": "bash",
+                "env": {
+                    "EXPERIMENT_PLATFORM": platform,
+                    "PYTHON_CACHE_HIT": "${{ steps.python-runtime.outputs.cache-hit }}",
+                    "NPM_CACHE_HIT": "${{ steps.node-runtime.outputs.cache-hit }}",
+                    "EXPERIMENT_SAMPLE": "${{ matrix.sample }}",
+                    "AUDIT_COMMIT_SHA": ref,
+                    "GH_TOKEN": "${{ github.token }}",
+                    **_git_identity(),
+                },
+                "run": "sha256:3f71c873c34e0675633415cd620a680a237f9ff9514b941d62cdc328ac2581c4",
+            },
+            {
+                "if": "always()",
+                **_audit_upload(
+                    "experiment-${{ matrix.platform }}-${{ matrix.sample }}",
+                    "/experiment",
+                ),
+            },
+        ],
+    }
+
+
+def _experiment_aggregate_job() -> dict:
+    ref = "${{ github.sha }}"
+    return {
+        "name": "Qualification experiment results",
+        "needs": [
+            "activation",
+            "quality-linux",
+            "repository-audit",
+            "qualification-experiment",
+        ],
+        "if": _EXPERIMENT_ENABLED,
+        "runs-on": "ubuntu-24.04",
+        "timeout-minutes": 10,
+        "permissions": {"contents": "read", "actions": "read"},
+        "steps": [
+            *_verified_checkout(0, ref),
+            setup_python(cache=_AUDIT_LOCK),
+            {
+                "shell": "bash",
+                "run": "sha256:c497417714f0346ffb8c6159765bc5a6c3869f94940f5a88eb3760ef662261e2",
+            },
+            action(
+                "download-artifact",
+                {
+                    "pattern": "experiment-*-" + _AUDIT_ATTEMPT,
+                    "path": _AUDIT_TEMP + "/experiment-input",
+                    "merge-multiple": True,
+                },
+            ),
+            {
+                "shell": "bash",
+                "env": {"AUDIT_COMMIT_SHA": ref, "GH_TOKEN": "${{ github.token }}"},
+                "run": "sha256:5f83579811367cd565c4281f12910b5aa6eecf7bac9138b82606ba49e84d5e03",
+            },
+            {
+                "if": "always()",
+                "shell": "bash",
+                "run": "sha256:c8cef46594ea73ab48d9d9df9b9149cb85169cd4567e9b621f4274ba2dcdfc17",
+            },
+            {
+                "if": "always()",
+                **_audit_upload("experiment-results", "/experiment-results"),
+            },
+        ],
+    }
+
+
 def repository_audit_contract(node_version: str) -> dict:
-    contract: dict = {
+    return {
         "name": "Repository audit",
         "on": {
             "release": {"types": ["published"]},
             "push": None,
             "pull_request": {"branches": ["main", "master"]},
-            "workflow_dispatch": None,
+            "workflow_dispatch": {
+                "inputs": {
+                    "qualification_experiment": {
+                        "type": "boolean",
+                        "required": False,
+                        "default": False,
+                    }
+                }
+            },
         },
         "permissions": {"contents": "read"},
         "env": {
-            "NODE_VERSION": "24.20.0",
-            "QUALIFICATION_EXPERIMENT": "${{ github.repository == 'asphyx0r/git-starter-kit' "
-            "&& github.event_name == 'workflow_dispatch' && inputs.qualification_experiment }}",
+            "NODE_VERSION": node_version,
+            "QUALIFICATION_EXPERIMENT": "${{ " + _EXPERIMENT_INPUT + " }}",
         },
         "concurrency": {
             "group": "repository-audit-${{ github.event_name }}-${{ "
@@ -840,1211 +1574,17 @@ def repository_audit_contract(node_version: str) -> dict:
             "'codex/release-preflight-')) }}",
         },
         "jobs": {
-            "activation": {
-                "name": "Read trusted automation configuration",
-                "runs-on": "ubuntu-24.04",
-                "timeout-minutes": 5,
-                "permissions": {
-                    "contents": "read",
-                    "actions": "read",
-                    "pull-requests": "read",
-                },
-                "outputs": {
-                    "enabled": "${{ steps.resolve.outputs.enabled || "
-                    "steps.activation.outputs.enabled }}",
-                    "trusted_sha": "${{ steps.resolve.outputs.trusted_sha }}",
-                    "producer": "${{ github.repository == 'asphyx0r/git-starter-kit' && "
-                    "((github.event_name == 'push' && github.ref_type == 'branch' && "
-                    "github.ref_name == github.event.repository.default_branch && !github.event.deleted) || "
-                    "(github.event_name == 'pull_request' && github.event.pull_request.state == 'open' && "
-                    "github.event.pull_request.head.repo.id == github.event.repository.id && "
-                    "github.event.pull_request.base.repo.id == github.event.repository.id && "
-                    "github.base_ref == github.event.repository.default_branch && github.head_ref != github.event.repository.default_branch && "
-                    "!startsWith(github.head_ref, 'codex/release-preflight-') && github.event.pull_request.head.sha != '')) }}",
-                    "consumer": "${{ steps.candidate.outputs.decision == 'candidate' || "
-                    "steps.matching_pr.outputs.number != '' }}",
-                    "pull_number": "${{ steps.matching_pr.outputs.number }}",
-                },
-                "steps": [
-                    {
-                        "id": "resolve",
-                        "shell": "bash",
-                        "env": {
-                            "GH_TOKEN": "${{ github.token }}",
-                            "GH_REPO": "${{ github.repository }}",
-                            "EVENT_NAME": "${{ github.event_name }}",
-                            "EVENT_DELETED": "${{ github.event.deleted }}",
-                            "REF_NAME": "${{ github.ref_name }}",
-                            "REF_TYPE": "${{ github.ref_type }}",
-                        },
-                        "run": "sha256:1116d9de267a68cef6c2ee1e2935be6ab250739384141c93d3f2d57bb218ee31",
-                    },
-                    {
-                        "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-                        "with": {
-                            "fetch-depth": 1,
-                            "persist-credentials": False,
-                            "ref": "${{ steps.resolve.outputs.trusted_sha }}",
-                        },
-                        "if": "steps.resolve.outputs.trusted_sha != ''",
-                    },
-                    {
-                        "id": "activation",
-                        "shell": "bash",
-                        "env": {"EVENT_NAME": "${{ github.event_name }}"},
-                        "run": "sha256:bfde8d77e709627edd96a2a0452d069e083bc08d7fe3990bd3d441de6c862e94",
-                        "if": "steps.resolve.outputs.trusted_sha != ''",
-                    },
-                    {
-                        "id": "matching_pr",
-                        "if": "github.repository == 'asphyx0r/git-starter-kit' && "
-                        "steps.resolve.outputs.enabled == 'true' && "
-                        "github.event_name == 'push' && github.ref_type == 'branch' && "
-                        "github.ref_name != github.event.repository.default_branch && "
-                        "!startsWith(github.ref_name, 'codex/release-preflight-')",
-                        "shell": "bash",
-                        "env": {
-                            "GH_TOKEN": "${{ github.token }}",
-                            "AFTER": "${{ github.event.after }}",
-                            "BASE": "${{ github.event.repository.default_branch }}",
-                        },
-                        "run": "sha256:de2189d3e329ba304a9359fedad9f06705c51392892881a5ed642dbf9794e844",
-                    },
-                    {
-                        **checkout(
-                            **{
-                                "fetch-depth": 1,
-                                "ref": "${{ github.event.pull_request.head.sha || github.sha }}",
-                            }
-                        ),
-                        "id": "dependency_source",
-                        "if": "github.repository == 'asphyx0r/git-starter-kit' && "
-                        "steps.resolve.outputs.enabled == 'true' && "
-                        "((github.event_name == 'push' && github.ref_type == 'branch' && "
-                        "startsWith(github.ref_name, 'dependabot/')) || "
-                        "(github.event_name == 'pull_request' && "
-                        "github.event.pull_request.head.repo.full_name == github.repository && "
-                        "startsWith(github.head_ref, 'dependabot/')))",
-                    },
-                    {
-                        "if": "steps.dependency_source.outcome == 'success'",
-                        "shell": "bash",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ github.event.pull_request.head.sha || github.sha }}"
-                        },
-                        "run": "sha256:2b5c64b228fc873f30cc7f01760282ce6502b09202a43c3b057fcbb539c121cf",
-                    },
-                    {
-                        "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-                        "with": {
-                            "ref": "${{ github.event.pull_request.head.sha || "
-                            "github.sha }}",
-                            "fetch-depth": 1,
-                            "persist-credentials": False,
-                        },
-                        "if": "github.repository == 'asphyx0r/git-starter-kit' && "
-                        "steps.resolve.outputs.enabled != 'false' && "
-                        "(github.event_name == 'release' || (github.event_name "
-                        "== 'push' && github.ref_type == 'tag'))",
-                    },
-                    {
-                        "shell": "bash",
-                        "id": "candidate",
-                        "run": "sha256:18b177a89d8f8384ce9f90fbc99f040f5a420c6efb808989ee939e35372dda76",
-                        "if": "github.repository == 'asphyx0r/git-starter-kit' && "
-                        "steps.resolve.outputs.enabled != 'false' && "
-                        "(github.event_name == 'release' || (github.event_name "
-                        "== 'push' && github.ref_type == 'tag'))",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}",
-                            "GH_TOKEN": "${{ github.token }}",
-                        },
-                    },
-                    {
-                        "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-                        "with": {
-                            "name": "qualification-candidate-${{ github.run_id "
-                            "}}-${{ github.run_attempt }}",
-                            "path": "${{ runner.temp }}/candidate.json",
-                            "include-hidden-files": True,
-                            "if-no-files-found": "error",
-                            "retention-days": 7,
-                        },
-                        "if": "steps.candidate.outputs.decision == 'candidate'",
-                        "continue-on-error": True,
-                    },
-                ],
-            },
-            "quality-linux": {
-                "needs": "activation",
-                "if": "needs.activation.outputs.enabled == 'true'",
-                "name": "Quality - Ubuntu 24.04 / Python 3.11",
-                "runs-on": "ubuntu-24.04",
-                "timeout-minutes": 45,
-                "outputs": {"scope": "${{ steps.scope.outputs.scope }}"},
-                "steps": [
-                    {
-                        "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-                        "with": {
-                            "ref": "${{ github.event.pull_request.head.sha || "
-                            "github.sha }}",
-                            "fetch-depth": 0,
-                            "persist-credentials": False,
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}"
-                        },
-                        "run": "sha256:07e874a372fb20ac4337d8333f223c2b351b46193b92201c7c74a6b549b4ad8c",
-                    },
-                    {
-                        "shell": "bash",
-                        "timeout-minutes": 2,
-                        "env": {
-                            "EVENT_NAME": "${{ github.event_name }}",
-                            "BEFORE_SHA": "${{ github.event.before }}",
-                            "GH_TOKEN": "${{ github.token }}",
-                            "GIT_TERMINAL_PROMPT": "0",
-                            "GH_PROMPT_DISABLED": "1",
-                        },
-                        "run": "sha256:c634a7018a81908b746389cbfba183e998c2aadac8e32fcdbec167e0efb79c38",
-                    },
-                    {
-                        "uses": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
-                        "with": {
-                            "python-version": "3.11",
-                            "cache": "pip",
-                            "cache-dependency-path": "tools/quality/requirements.lock",
-                        },
-                    },
-                    {
-                        "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
-                        "with": {
-                            "node-version": "${{ env.NODE_VERSION }}",
-                            "cache": "npm",
-                            "cache-dependency-path": "tools/quality/package-lock.json\n"
-                            "tools/quality/versions.json\n",
-                        },
-                    },
-                    {
-                        "id": "scope",
-                        "shell": "bash",
-                        "run": "sha256:0cbf4de9b6d95efb15fcef6bac5d89cadcc6bb988415b6422f8ec0b23ac7fd40",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:2da8204e0669a737bffd04a39f20890e89535bbc4ca44496cbdd6a7bd5852e08",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:d82e511dad71a513d6cedbcde046282a2d957d5108574988ab31753c7c999bb1",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:d324e2e10899f448aba26c2500a06737256b38215fb83c0b9429347756c02e65",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:734ab6d73d005c92cd408a1a5bb6b7bac54d7c872060b00d2fb8c932abc01f0f",
-                    },
-                    {
-                        "shell": "bash",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}",
-                            "BEFORE_SHA": "${{ github.event_name == 'release' "
-                            "&& "
-                            "'0000000000000000000000000000000000000000' "
-                            "|| github.event.before }}",
-                            "GITHUB_TOKEN": "${{ github.token }}",
-                            "GIT_AUTHOR_NAME": "Codex",
-                            "GIT_AUTHOR_EMAIL": "codex@example.com",
-                            "GIT_COMMITTER_NAME": "Codex",
-                            "GIT_COMMITTER_EMAIL": "codex@example.com",
-                        },
-                        "run": "sha256:3e5c018e34689322a156534f00a9634b41ffb81ba6d4bf33b8297e6e99f8045f",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:ddfd5c91a81bd1f1c6f158867b3624e10efb3cbbde4fa8ecbf1d4238b8b98b56",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:372f46142d813e61f4fbfa9648d290bb01a5a476cc4c2d2b4bb26221c438359d",
-                        "if": "steps.scope.outputs.scope == 'source'",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}"
-                        },
-                    },
-                    {
-                        "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-                        "with": {
-                            "name": "qualification-fresh-linux-${{ "
-                            "github.run_id }}-${{ github.run_attempt "
-                            "}}",
-                            "path": "${{ runner.temp }}/fresh/linux.json",
-                            "include-hidden-files": True,
-                            "if-no-files-found": "error",
-                            "retention-days": 7,
-                        },
-                        "if": "steps.scope.outputs.scope == 'source' && "
-                        "(needs.activation.outputs.producer == 'true' || "
-                        "needs.activation.outputs.consumer == 'true' || "
-                        "env.QUALIFICATION_EXPERIMENT == 'true')",
-                        "continue-on-error": True,
-                    },
-                ],
-            },
-            "compatibility-windows": {
-                "needs": "activation",
-                "if": "needs.activation.outputs.enabled == 'true'",
-                "name": "Compatibility - Windows 2025 / Python 3.14",
-                "runs-on": "windows-2025",
-                "timeout-minutes": 45,
-                "steps": [
-                    {
-                        "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-                        "with": {
-                            "ref": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}",
-                            "fetch-depth": 0,
-                            "persist-credentials": False,
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}"
-                        },
-                        "run": "sha256:07e874a372fb20ac4337d8333f223c2b351b46193b92201c7c74a6b549b4ad8c",
-                    },
-                    {
-                        "uses": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
-                        "with": {
-                            "python-version": "3.14",
-                            "cache": "pip",
-                            "cache-dependency-path": "tools/quality/requirements.lock",
-                        },
-                    },
-                    {
-                        "id": "scope",
-                        "shell": "bash",
-                        "run": "sha256:0cbf4de9b6d95efb15fcef6bac5d89cadcc6bb988415b6422f8ec0b23ac7fd40",
-                    },
-                    {
-                        "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
-                        "with": {
-                            "node-version": "${{ env.NODE_VERSION }}",
-                            "cache": "npm",
-                            "cache-dependency-path": "tools/quality/package-lock.json\n"
-                            "tools/quality/versions.json\n",
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:2da8204e0669a737bffd04a39f20890e89535bbc4ca44496cbdd6a7bd5852e08",
-                    },
-                    {
-                        "shell": "pwsh",
-                        "run": "sha256:13a578bedcab1c4fbc15d4107903217306fe62de00526478783a681a97c13ecd",
-                    },
-                    {
-                        "shell": "pwsh",
-                        "run": "sha256:dd0f5ee141930a13f99b52ef6f6984e66aaf9b7ccc7cb170258f55395c1d1fdd",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:072fc07820540ec821834c712d23affc7d258008a43a08b1aeada0b69015e479",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:ea7625b2558eb3a6a01170181e9ec5f0439887175427665494a1f8b39db1eeb2",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:ddfd5c91a81bd1f1c6f158867b3624e10efb3cbbde4fa8ecbf1d4238b8b98b56",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:a2927d21c91fc48178e3e7d61ae4fe5f049dd3641a76a1a830a17b8ee05c3077",
-                        "if": "steps.scope.outputs.scope == 'source'",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}"
-                        },
-                    },
-                    {
-                        "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-                        "with": {
-                            "name": "qualification-fresh-windows-${{ "
-                            "github.run_id }}-${{ "
-                            "github.run_attempt }}",
-                            "path": "${{ runner.temp }}/fresh/windows.json",
-                            "include-hidden-files": True,
-                            "if-no-files-found": "error",
-                            "retention-days": 7,
-                        },
-                        "if": "steps.scope.outputs.scope == 'source' && "
-                        "(needs.activation.outputs.producer == 'true' || "
-                        "needs.activation.outputs.consumer == 'true' || "
-                        "env.QUALIFICATION_EXPERIMENT == 'true')",
-                        "continue-on-error": True,
-                    },
-                    {
-                        "if": "steps.scope.outputs.scope == 'source'",
-                        "id": "python315",
-                        "uses": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
-                        "with": {"python-version": "3.15", "update-environment": False},
-                    },
-                    {
-                        "if": "steps.scope.outputs.scope == 'source'",
-                        "shell": "pwsh",
-                        "env": {
-                            "PYTHON315": "${{ steps.python315.outputs.python-path }}"
-                        },
-                        "run": "sha256:a7c5e301b480b20d65ffe6869f4506114024fc380d4b5387b7f971abe9198034",
-                    },
-                ],
-                "outputs": {"scope": "${{ steps.scope.outputs.scope }}"},
-            },
-            "qualification": {
-                "name": "Choose common qualification",
-                "runs-on": "ubuntu-24.04",
-                "timeout-minutes": 20,
-                "permissions": {
-                    "contents": "read",
-                    "actions": "read",
-                    "pull-requests": "read",
-                },
-                "needs": ["activation", "quality-linux", "compatibility-windows"],
-                "if": "needs.activation.outputs.enabled == 'true'",
-                "outputs": {
-                    "decision": "${{ steps.decision.outputs.decision }}",
-                    "attempt": "${{ github.run_attempt }}",
-                },
-                "env": {
-                    "VERIFY_REUSE": "${{ github.repository == 'asphyx0r/git-starter-kit' && needs.quality-linux.outputs.scope == 'source' "
-                    "&& needs.activation.outputs.consumer == 'true' && (github.event_name == 'release' || (github.event_name "
-                    "== 'push' && (github.ref_type == 'tag' || (github.ref_type == 'branch' && needs.activation.outputs.pull_number != '')))) }}",
-                },
-                "steps": [
-                    {
-                        "if": "env.VERIFY_REUSE == 'true'",
-                        "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-                        "with": {
-                            "ref": "${{ github.event.pull_request.head.sha || "
-                            "github.sha }}",
-                            "fetch-depth": 1,
-                            "persist-credentials": False,
-                        },
-                    },
-                    {
-                        "if": "env.VERIFY_REUSE == 'true'",
-                        "shell": "bash",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}"
-                        },
-                        "run": "sha256:07e874a372fb20ac4337d8333f223c2b351b46193b92201c7c74a6b549b4ad8c",
-                    },
-                    {
-                        "if": "env.VERIFY_REUSE == 'true'",
-                        "uses": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
-                        "with": {
-                            "python-version": "3.11",
-                            "cache": "pip",
-                            "cache-dependency-path": "tools/quality/requirements.lock",
-                        },
-                    },
-                    {
-                        "if": "env.VERIFY_REUSE == 'true'",
-                        "shell": "bash",
-                        "run": "sha256:b85ad18c0d0dd05b6d519291c2790bce423bc5528181d2621865987d89f55981",
-                    },
-                    {
-                        "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-                        "with": {
-                            "name": "qualification-candidate-${{ github.run_id "
-                            "}}-${{ github.run_attempt }}",
-                            "path": "${{ runner.temp }}",
-                        },
-                        "if": "env.VERIFY_REUSE == 'true' && "
-                        "needs.activation.outputs.pull_number == ''",
-                        "continue-on-error": True,
-                    },
-                    {
-                        "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-                        "with": {
-                            "name": "qualification-fresh-linux-${{ "
-                            "github.run_id }}-${{ github.run_attempt "
-                            "}}",
-                            "path": "${{ runner.temp }}/fresh",
-                        },
-                        "if": "env.VERIFY_REUSE == 'true'",
-                        "continue-on-error": True,
-                    },
-                    {
-                        "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-                        "with": {
-                            "name": "qualification-fresh-windows-${{ "
-                            "github.run_id }}-${{ github.run_attempt "
-                            "}}",
-                            "path": "${{ runner.temp }}/fresh",
-                        },
-                        "if": "env.VERIFY_REUSE == 'true'",
-                        "continue-on-error": True,
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:de95aead43574e95b53875f52097cdc941020196a60e14be78dfc65e3d549747",
-                        "env": {
-                            "SCOPE": "${{ needs.quality-linux.outputs.scope }}",
-                            "WINDOWS_SCOPE": "${{ needs.compatibility-windows.outputs.scope }}",
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}",
-                            "GH_TOKEN": "${{ github.token }}",
-                            "QUALIFICATION_PR_NUMBER": "${{ needs.activation.outputs.pull_number }}",
-                        },
-                        "id": "decision",
-                    },
-                    {
-                        "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-                        "with": {
-                            "name": "qualification-verified-${{ github.run_id "
-                            "}}-${{ github.run_attempt }}",
-                            "path": "${{ runner.temp }}/verified",
-                            "include-hidden-files": True,
-                            "if-no-files-found": "error",
-                            "retention-days": 7,
-                        },
-                        "if": "steps.decision.outputs.decision == 'reuse'",
-                    },
-                ],
-            },
-            "quality-linux-heavy": {
-                "name": "Measured qualification - linux",
-                "runs-on": "ubuntu-24.04",
-                "timeout-minutes": 45,
-                "outputs": {"attempt": "${{ github.run_attempt }}"},
-                "needs": [
-                    "activation",
-                    "quality-linux",
-                    "compatibility-windows",
-                    "qualification",
-                ],
-                "if": "needs.activation.outputs.enabled == 'true' && "
-                "needs.quality-linux.outputs.scope == 'source' && "
-                "needs.qualification.outputs.decision == 'full'",
-                "steps": [
-                    {
-                        "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-                        "with": {
-                            "ref": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}",
-                            "fetch-depth": 0,
-                            "persist-credentials": False,
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}"
-                        },
-                        "run": "sha256:07e874a372fb20ac4337d8333f223c2b351b46193b92201c7c74a6b549b4ad8c",
-                    },
-                    {
-                        "uses": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
-                        "with": {
-                            "python-version": "3.11",
-                            "cache": "pip",
-                            "cache-dependency-path": "tools/quality/requirements.lock",
-                        },
-                    },
-                    {
-                        "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
-                        "with": {
-                            "node-version": "${{ env.NODE_VERSION }}",
-                            "cache": "npm",
-                            "cache-dependency-path": "tools/quality/package-lock.json\n"
-                            "tools/quality/versions.json\n",
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:2da8204e0669a737bffd04a39f20890e89535bbc4ca44496cbdd6a7bd5852e08",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:d82e511dad71a513d6cedbcde046282a2d957d5108574988ab31753c7c999bb1",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:a39256518ff39638a4506e389b10c8116772db73703a12bbf4059d94bcfddc4f",
-                    },
-                    {
-                        "if": "env.QUALIFICATION_EXPERIMENT == 'true'",
-                        "continue-on-error": True,
-                        "uses": ACTION_REFS["upload-artifact"],
-                        "with": {
-                            "name": "quality-archives-linux-"
-                            "${{ hashFiles('tools/quality/versions.json') }}-"
-                            "${{ github.run_id }}-${{ github.run_attempt }}",
-                            "path": "${{ runner.temp }}/quality-archives",
-                            "compression-level": 0,
-                            "retention-days": 1,
-                            "if-no-files-found": "warn",
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:166ee0560625251c05616eed57e1a6ec74964842e995fd2654d377e316990635",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}"
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "env": {
-                            "AUDIT_COVERAGE_DIR": "${{ runner.temp }}/coverage/linux",
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}",
-                            "BEFORE_SHA": "${{ github.event_name == "
-                            "'release' && "
-                            "'0000000000000000000000000000000000000000' "
-                            "|| github.event.before }}",
-                            "GITHUB_TOKEN": "${{ github.token }}",
-                            "GIT_AUTHOR_NAME": "Codex",
-                            "GIT_AUTHOR_EMAIL": "codex@example.com",
-                            "GIT_COMMITTER_NAME": "Codex",
-                            "GIT_COMMITTER_EMAIL": "codex@example.com",
-                        },
-                        "run": "sha256:aba2e93f91be4efc757d41bfcd7f7d7ad015888262ef8cbb906cec9e5d3c9227",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:67294089bc1942559bcccd67075045bd267fd7fd2bd7cdd415808e2b2eb6a36a",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}"
-                        },
-                    },
-                    {
-                        "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-                        "with": {
-                            "name": "coverage-linux-${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}-${{ github.run_id "
-                            "}}-${{ github.run_attempt }}",
-                            "path": "${{ runner.temp }}/coverage/linux",
-                            "include-hidden-files": True,
-                            "if-no-files-found": "error",
-                            "retention-days": 7,
-                        },
-                    },
-                ],
-            },
-            "compatibility-windows-heavy": {
-                "name": "Measured qualification - windows",
-                "runs-on": "windows-2025",
-                "timeout-minutes": 45,
-                "outputs": {"attempt": "${{ github.run_attempt }}"},
-                "needs": [
-                    "activation",
-                    "quality-linux",
-                    "compatibility-windows",
-                    "qualification",
-                ],
-                "if": "needs.activation.outputs.enabled == 'true' && "
-                "needs.quality-linux.outputs.scope == 'source' && "
-                "needs.qualification.outputs.decision == 'full'",
-                "steps": [
-                    {
-                        "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-                        "with": {
-                            "ref": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}",
-                            "fetch-depth": 0,
-                            "persist-credentials": False,
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha "
-                            "}}"
-                        },
-                        "run": "sha256:07e874a372fb20ac4337d8333f223c2b351b46193b92201c7c74a6b549b4ad8c",
-                    },
-                    {
-                        "uses": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
-                        "with": {
-                            "python-version": "3.14",
-                            "cache": "pip",
-                            "cache-dependency-path": "tools/quality/requirements.lock",
-                        },
-                    },
-                    {
-                        "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
-                        "with": {
-                            "node-version": "${{ env.NODE_VERSION }}",
-                            "cache": "npm",
-                            "cache-dependency-path": "tools/quality/package-lock.json\n"
-                            "tools/quality/versions.json\n",
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:2da8204e0669a737bffd04a39f20890e89535bbc4ca44496cbdd6a7bd5852e08",
-                    },
-                    {
-                        "shell": "pwsh",
-                        "run": "sha256:13a578bedcab1c4fbc15d4107903217306fe62de00526478783a681a97c13ecd",
-                    },
-                    {
-                        "shell": "pwsh",
-                        "run": "sha256:23b0fdd640e3c46b0c12dd36c5db3e7a1598f2d115c14fe9e2c09c4eca12131e",
-                    },
-                    {
-                        "if": "env.QUALIFICATION_EXPERIMENT == 'true'",
-                        "continue-on-error": True,
-                        "uses": ACTION_REFS["upload-artifact"],
-                        "with": {
-                            "name": "quality-archives-windows-"
-                            "${{ hashFiles('tools/quality/versions.json') }}-"
-                            "${{ github.run_id }}-${{ github.run_attempt }}",
-                            "path": "${{ runner.temp }}/quality-archives",
-                            "compression-level": 0,
-                            "retention-days": 1,
-                            "if-no-files-found": "warn",
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:07e6c1917faeb721c4da862ccc5ba5fa2232951844944cb751692f111b7494dc",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha "
-                            "}}"
-                        },
-                    },
-                    {
-                        "shell": "pwsh",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha "
-                            "}}"
-                        },
-                        "run": "sha256:6a63c37d1fd4c82fbba6323114ffd6a6cff3e3174e4d4ec64d50525355a8e75f",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:5f4cb527ac9858d457c3afbf86352300f2b2d36ac461a81b62ecac0c2b75e4f5",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:febb2a39bc22b13fb02fbfea282ae5d6c147d15aa446f6b7a14116cfdbf4d548",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha "
-                            "}}"
-                        },
-                    },
-                    {
-                        "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-                        "with": {
-                            "name": "coverage-windows-${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}-${{ "
-                            "github.run_id }}-${{ "
-                            "github.run_attempt }}",
-                            "path": "${{ runner.temp }}/coverage/windows",
-                            "include-hidden-files": True,
-                            "if-no-files-found": "error",
-                            "retention-days": 7,
-                        },
-                    },
-                ],
-            },
-            "repository-audit": {
-                "name": "${{ github.event_name == 'workflow_dispatch' && "
-                "'Repository audit (manual)' || 'Repository audit' }}",
-                "needs": [
-                    "activation",
-                    "quality-linux",
-                    "compatibility-windows",
-                    "qualification",
-                    "quality-linux-heavy",
-                    "compatibility-windows-heavy",
-                ],
-                "if": "${{ always() && needs.activation.outputs.enabled != 'false' }}",
-                "runs-on": "ubuntu-24.04",
-                "timeout-minutes": 10,
-                "steps": [
-                    {
-                        "env": {
-                            "LINUX_RESULT": "${{ needs.quality-linux.result }}",
-                            "WINDOWS_RESULT": "${{ "
-                            "needs.compatibility-windows.result "
-                            "}}",
-                            "ACTIVATION_RESULT": "${{ needs.activation.result }}",
-                            "DECISION_RESULT": "${{ needs.qualification.result }}",
-                            "DECISION": "${{ needs.qualification.outputs.decision }}",
-                            "SCOPE": "${{ needs.quality-linux.outputs.scope }}",
-                            "WINDOWS_SCOPE": "${{ needs.compatibility-windows.outputs.scope }}",
-                            "HEAVY_LINUX_RESULT": "${{ "
-                            "needs.quality-linux-heavy.result "
-                            "}}",
-                            "HEAVY_WINDOWS_RESULT": "${{ "
-                            "needs.compatibility-windows-heavy.result "
-                            "}}",
-                        },
-                        "run": "sha256:9601ddaf0bfb39156f8064bb255fafb370d99aa6bb049a0ba70b7c7d8063b015",
-                    },
-                    {
-                        "if": "needs.quality-linux.outputs.scope == 'source'",
-                        "shell": "bash",
-                        "env": {
-                            "DECISION": "${{ needs.qualification.outputs.decision }}",
-                            "DECISION_ATTEMPT": "${{ needs.qualification.outputs.attempt }}",
-                            "LINUX_ATTEMPT": "${{ needs.quality-linux-heavy.outputs.attempt }}",
-                            "WINDOWS_ATTEMPT": "${{ needs.compatibility-windows-heavy.outputs.attempt }}",
-                        },
-                        "run": "sha256:1de91cf34c63d07616e1199c39c0d2d029c9e73e5e5a6c46583341532d4341ad",
-                    },
-                    {
-                        "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-                        "with": {
-                            "ref": "${{ github.event.pull_request.head.sha "
-                            "|| github.sha }}",
-                            "fetch-depth": 1,
-                            "persist-credentials": False,
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}"
-                        },
-                        "run": "sha256:07e874a372fb20ac4337d8333f223c2b351b46193b92201c7c74a6b549b4ad8c",
-                    },
-                    {
-                        "if": "needs.quality-linux.outputs.scope == 'source'",
-                        "uses": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
-                        "with": {
-                            "python-version": "3.11",
-                            "cache": "pip",
-                            "cache-dependency-path": "tools/quality/requirements.lock",
-                        },
-                    },
-                    {
-                        "if": "needs.quality-linux.outputs.scope == 'source'",
-                        "shell": "bash",
-                        "run": "sha256:b85ad18c0d0dd05b6d519291c2790bce423bc5528181d2621865987d89f55981",
-                    },
-                    {
-                        "if": "needs.quality-linux.outputs.scope == 'source' && "
-                        "needs.qualification.outputs.decision == 'full'",
-                        "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-                        "with": {
-                            "name": "coverage-linux-${{ "
-                            "github.event.pull_request.head.sha || "
-                            "github.sha }}-${{ github.run_id }}-${{ "
-                            "github.run_attempt }}",
-                            "path": "${{ runner.temp }}/coverage/linux",
-                        },
-                    },
-                    {
-                        "if": "needs.quality-linux.outputs.scope == 'source' && "
-                        "needs.qualification.outputs.decision == 'full'",
-                        "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-                        "with": {
-                            "name": "coverage-windows-${{ "
-                            "github.event.pull_request.head.sha || "
-                            "github.sha }}-${{ github.run_id }}-${{ "
-                            "github.run_attempt }}",
-                            "path": "${{ runner.temp }}/coverage/windows",
-                        },
-                    },
-                    {
-                        "if": "needs.quality-linux.outputs.scope == 'source' && "
-                        "needs.qualification.outputs.decision == 'full'",
-                        "shell": "bash",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}"
-                        },
-                        "run": "sha256:665aa1c1eafe042ce4b66db4ef0c1affad80bc3816fbc0644f325f1cd54b6e81",
-                    },
-                    {
-                        "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-                        "with": {
-                            "name": "qualification-fresh-linux-${{ "
-                            "github.run_id }}-${{ "
-                            "github.run_attempt }}",
-                            "path": "${{ runner.temp }}/fresh",
-                        },
-                        "if": "needs.quality-linux.outputs.scope == 'source' && "
-                        "(needs.activation.outputs.producer == 'true' || "
-                        "needs.qualification.outputs.decision == 'reuse')",
-                        "continue-on-error": "${{ "
-                        "needs.qualification.outputs.decision "
-                        "== 'full' }}",
-                    },
-                    {
-                        "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-                        "with": {
-                            "name": "qualification-fresh-windows-${{ "
-                            "github.run_id }}-${{ "
-                            "github.run_attempt }}",
-                            "path": "${{ runner.temp }}/fresh",
-                        },
-                        "if": "needs.quality-linux.outputs.scope == 'source' && "
-                        "(needs.activation.outputs.producer == 'true' || "
-                        "needs.qualification.outputs.decision == 'reuse')",
-                        "continue-on-error": "${{ "
-                        "needs.qualification.outputs.decision "
-                        "== 'full' }}",
-                    },
-                    {
-                        "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-                        "with": {
-                            "name": "qualification-verified-${{ "
-                            "github.run_id }}-${{ "
-                            "github.run_attempt }}",
-                            "path": "${{ runner.temp }}/verified",
-                        },
-                        "if": "needs.qualification.outputs.decision == 'reuse'",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:d076e3de6654544996eef152030e3fb280ceac0cf7e28f9242db497a562be681",
-                        "if": "needs.qualification.outputs.decision == 'reuse'",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}"
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:3e19b8d77b367ec9f9955f7c782f5186b694bf1d6a7acb69ab6c7e033ac8919e",
-                        "if": "needs.activation.outputs.producer == 'true' "
-                        "&& needs.quality-linux.outputs.scope == 'source' "
-                        "&& needs.qualification.outputs.decision == 'full'",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ "
-                            "github.event.pull_request.head.sha "
-                            "|| github.sha }}",
-                            "GH_TOKEN": "${{ github.token }}",
-                        },
-                        "id": "seal",
-                    },
-                    {
-                        "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-                        "with": {
-                            "name": "qualification-${{ "
-                            "github.event.pull_request.head.sha || "
-                            "github.sha }}-${{ github.run_id }}-${{ "
-                            "github.run_attempt }}",
-                            "path": "${{ runner.temp }}/qualification",
-                            "include-hidden-files": True,
-                            "if-no-files-found": "error",
-                            "retention-days": 7,
-                        },
-                        "if": "steps.seal.outputs.sealed == 'true'",
-                    },
-                ],
-                "permissions": {"contents": "read", "actions": "read"},
-            },
+            "activation": _audit_activation_job(),
+            "quality-linux": _audit_linux_job(),
+            "compatibility-windows": _audit_windows_job(),
+            "qualification": _qualification_job(),
+            "quality-linux-heavy": _heavy_job("linux"),
+            "compatibility-windows-heavy": _heavy_job("windows"),
+            "repository-audit": _audit_aggregate_job(),
+            "qualification-experiment": _qualification_experiment_job(),
+            "experiment-aggregate": _experiment_aggregate_job(),
         },
     }
-    contract["on"]["workflow_dispatch"] = {
-        "inputs": {
-            "qualification_experiment": {
-                "type": "boolean",
-                "required": False,
-                "default": False,
-            }
-        }
-    }
-    contract["jobs"].update(
-        {
-            "qualification-experiment": {
-                "name": "Qualification experiment - ${{ matrix.platform }} / sample "
-                "${{ matrix.sample }}",
-                "needs": ["activation", "quality-linux", "repository-audit"],
-                "if": "github.repository == 'asphyx0r/git-starter-kit' && "
-                "github.event_name == 'workflow_dispatch' && "
-                "inputs.qualification_experiment && "
-                "needs.activation.outputs.enabled == 'true' && "
-                "needs.quality-linux.outputs.scope == 'source'",
-                "runs-on": "${{ matrix.runner }}",
-                "timeout-minutes": 60,
-                "permissions": {"contents": "read", "actions": "read"},
-                "strategy": {
-                    "fail-fast": False,
-                    "matrix": {
-                        "platform": ["linux", "windows"],
-                        "sample": [1, 2, 3],
-                        "include": [
-                            {
-                                "platform": "linux",
-                                "runner": "ubuntu-24.04",
-                                "python": "3.11",
-                            },
-                            {
-                                "platform": "windows",
-                                "runner": "windows-2025",
-                                "python": "3.14",
-                            },
-                        ],
-                    },
-                },
-                "steps": [
-                    {
-                        "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-                        "with": {
-                            "ref": "${{ github.sha }}",
-                            "fetch-depth": 0,
-                            "persist-credentials": False,
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "env": {"AUDIT_COMMIT_SHA": "${{ github.sha }}"},
-                        "run": "sha256:07e874a372fb20ac4337d8333f223c2b351b46193b92201c7c74a6b549b4ad8c",
-                    },
-                    {
-                        "id": "python-runtime",
-                        "uses": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
-                        "with": {
-                            "python-version": "${{ matrix.python }}",
-                            "cache": "pip",
-                            "cache-dependency-path": "tools/quality/requirements.lock",
-                        },
-                    },
-                    {
-                        "id": "node-runtime",
-                        "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
-                        "with": {
-                            "node-version": "${{ env.NODE_VERSION }}",
-                            "cache": "npm",
-                            "cache-dependency-path": "tools/quality/package-lock.json\n"
-                            "tools/quality/versions.json\n",
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:2da8204e0669a737bffd04a39f20890e89535bbc4ca44496cbdd6a7bd5852e08",
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:f6ad64b84fa532d9c21ac2e01fcb1e436f9b96db90d57e60b523816c54d9d62a",
-                    },
-                    {
-                        "continue-on-error": True,
-                        "uses": ACTION_REFS["download-artifact"],
-                        "with": {
-                            "name": "quality-archives-${{ matrix.platform }}-"
-                            "${{ hashFiles('tools/quality/versions.json') }}-"
-                            "${{ github.run_id }}-${{ github.run_attempt }}",
-                            "path": "${{ runner.temp }}/quality-archives",
-                        },
-                    },
-                    {
-                        "if": "matrix.platform == 'linux'",
-                        "shell": "bash",
-                        "run": "sha256:8112c004fd10aa09dd46c7499f62a8070fd9ca107d2801b8ccfb132bd9a05ddf",
-                    },
-                    {
-                        "if": "matrix.platform == 'windows'",
-                        "shell": "pwsh",
-                        "run": "sha256:a5ed8f2a29e3b605d916c64c7c4bc12a413ff0139db43a37d5677c7e89f691d5",
-                    },
-                    {
-                        "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-                        "with": {
-                            "name": "coverage-linux-${{ github.sha }}-${{ "
-                            "github.run_id }}-${{ github.run_attempt "
-                            "}}",
-                            "path": "${{ runner.temp }}/coverage/linux",
-                        },
-                    },
-                    {
-                        "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-                        "with": {
-                            "name": "coverage-windows-${{ github.sha }}-${{ "
-                            "github.run_id }}-${{ github.run_attempt "
-                            "}}",
-                            "path": "${{ runner.temp }}/coverage/windows",
-                        },
-                    },
-                    {
-                        "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-                        "with": {
-                            "name": "qualification-fresh-linux-${{ "
-                            "github.run_id }}-${{ github.run_attempt "
-                            "}}",
-                            "path": "${{ runner.temp }}/fresh",
-                        },
-                    },
-                    {
-                        "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-                        "with": {
-                            "name": "qualification-fresh-windows-${{ "
-                            "github.run_id }}-${{ github.run_attempt "
-                            "}}",
-                            "path": "${{ runner.temp }}/fresh",
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "env": {
-                            "EXPERIMENT_PLATFORM": "${{ matrix.platform }}",
-                            "PYTHON_CACHE_HIT": "${{ "
-                            "steps.python-runtime.outputs.cache-hit "
-                            "}}",
-                            "NPM_CACHE_HIT": "${{ "
-                            "steps.node-runtime.outputs.cache-hit "
-                            "}}",
-                            "EXPERIMENT_SAMPLE": "${{ matrix.sample }}",
-                            "AUDIT_COMMIT_SHA": "${{ github.sha }}",
-                            "GH_TOKEN": "${{ github.token }}",
-                            "GIT_AUTHOR_NAME": "Codex",
-                            "GIT_AUTHOR_EMAIL": "codex@example.com",
-                            "GIT_COMMITTER_NAME": "Codex",
-                            "GIT_COMMITTER_EMAIL": "codex@example.com",
-                        },
-                        "run": "sha256:3f71c873c34e0675633415cd620a680a237f9ff9514b941d62cdc328ac2581c4",
-                    },
-                    {
-                        "if": "always()",
-                        "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-                        "with": {
-                            "name": "experiment-${{ matrix.platform }}-${{ "
-                            "matrix.sample }}-${{ github.run_id "
-                            "}}-${{ github.run_attempt }}",
-                            "path": "${{ runner.temp }}/experiment",
-                            "include-hidden-files": True,
-                            "if-no-files-found": "error",
-                            "retention-days": 7,
-                        },
-                    },
-                ],
-            },
-            "experiment-aggregate": {
-                "name": "Qualification experiment results",
-                "needs": [
-                    "activation",
-                    "quality-linux",
-                    "repository-audit",
-                    "qualification-experiment",
-                ],
-                "if": "github.repository == 'asphyx0r/git-starter-kit' && "
-                "github.event_name == 'workflow_dispatch' && "
-                "inputs.qualification_experiment && "
-                "needs.activation.outputs.enabled == 'true' && "
-                "needs.quality-linux.outputs.scope == 'source'",
-                "runs-on": "ubuntu-24.04",
-                "timeout-minutes": 10,
-                "permissions": {"contents": "read", "actions": "read"},
-                "steps": [
-                    {
-                        "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-                        "with": {
-                            "ref": "${{ github.sha }}",
-                            "fetch-depth": 0,
-                            "persist-credentials": False,
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "env": {"AUDIT_COMMIT_SHA": "${{ github.sha }}"},
-                        "run": "sha256:07e874a372fb20ac4337d8333f223c2b351b46193b92201c7c74a6b549b4ad8c",
-                    },
-                    {
-                        "uses": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
-                        "with": {
-                            "python-version": "3.11",
-                            "cache": "pip",
-                            "cache-dependency-path": "tools/quality/requirements.lock",
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "run": "sha256:c497417714f0346ffb8c6159765bc5a6c3869f94940f5a88eb3760ef662261e2",
-                    },
-                    {
-                        "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-                        "with": {
-                            "pattern": "experiment-*-${{ github.run_id }}-${{ "
-                            "github.run_attempt }}",
-                            "path": "${{ runner.temp }}/experiment-input",
-                            "merge-multiple": True,
-                        },
-                    },
-                    {
-                        "shell": "bash",
-                        "env": {
-                            "AUDIT_COMMIT_SHA": "${{ github.sha }}",
-                            "GH_TOKEN": "${{ github.token }}",
-                        },
-                        "run": "sha256:5f83579811367cd565c4281f12910b5aa6eecf7bac9138b82606ba49e84d5e03",
-                    },
-                    {
-                        "if": "always()",
-                        "shell": "bash",
-                        "run": "sha256:c8cef46594ea73ab48d9d9df9b9149cb85169cd4567e9b621f4274ba2dcdfc17",
-                    },
-                    {
-                        "if": "always()",
-                        "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-                        "with": {
-                            "name": "experiment-results-${{ github.run_id }}-${{ "
-                            "github.run_attempt }}",
-                            "path": "${{ runner.temp }}/experiment-results",
-                            "include-hidden-files": True,
-                            "if-no-files-found": "error",
-                            "retention-days": 7,
-                        },
-                    },
-                ],
-            },
-        }
-    )
-    contract["env"]["NODE_VERSION"] = node_version
-    return contract
 
 
 def guarded_pull_request_merge_contract(node_version: str) -> dict:
