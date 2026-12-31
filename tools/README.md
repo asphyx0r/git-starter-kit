@@ -1402,9 +1402,10 @@ report in its temporary directory and removes it during cleanup.
 This CI helper seals successful source-repository coverage measurements and
 combines the Linux and Windows branch data using the installed Coverage.py API.
 It belongs to the source repository and is excluded from consumer packages.
-Run it from the repository root with the locked quality environment. It requires
-`AUDIT_COMMIT_SHA`, `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`; the workflow first
-verifies that the checkout matches that full commit SHA.
+Run it from the repository root with the locked quality environment. The
+standalone `tests` command works without a hosted identity. For CI artifacts,
+the workflow supplies `AUDIT_COMMIT_SHA`, `GITHUB_RUN_ID` and
+`GITHUB_RUN_ATTEMPT` and checks out that exact commit.
 
 ```bash
 python tools/quality/coverage-artifacts.py tests --output /path/to/tests.json
@@ -1417,9 +1418,12 @@ python tools/quality/check-coverage.py /path/to/coverage/combined.json
 python tools/quality/check-coverage.py /path/to/coverage/linux-rechecked.json
 ```
 
-These examples show the command interfaces; raw Coverage data must already
-exist for `export`. `tests` runs the complete Python discovery and records
-counts, outcome and duration; run it under Coverage for the measured suite.
+For each platform, run `tests` under Coverage and save its `tests.json` beside
+the raw data file from the same run. The report records the outcome,
+duration and counts for each discovered suite. The audit checks the inventory
+against tracked Python suites. An entirely skipped suite needs an explicit
+exception for that suite and platform. The local and hosted audits use the
+same test reporter.
 `shell` runs the six Linux behavior suites or the two focused Windows hook
 suites. Each suite has a 900-second budget including process cleanup. On a
 timeout, the runner stops the process tree, preserves partial output in
@@ -1430,12 +1434,13 @@ platform, runner image and actual toolchain versions. These commands do not
 install dependencies or create a reusable qualification by themselves. Use
 separate environment output paths before and after the heavy suites.
 
-`export` requires a new destination directory and writes `.coverage` and
-`metadata.json`. Metadata binds the data and measured source hashes to the
-commit, run, attempt, Coverage version and policy hash. `combine` requires both
-platform subdirectories with matching metadata and unchanged data/source files;
-it rejects absent, linked, unsafe, empty or line-only inputs. It unions normalized
-OS paths in memory and writes `combined.json` and `linux-rechecked.json`.
+`export` requires a new destination directory and writes `.coverage`,
+`tests.json` and `metadata.json`. Metadata binds the raw data, test report and
+measured source hashes to the commit, run, attempt, Coverage version and policy
+hash. `combine` checks the metadata and inputs for both platforms. It rejects
+missing, linked, unsafe, empty or line-only inputs. It combines normalized OS
+paths in memory and writes `combined.json` and `linux-rechecked.json`. Both
+reports must cover the full inventory of tracked Python modules under `tools/`.
 Measurement commands propagate suite failures; successful operations return
 `0`, validation/access errors return `1`, and invalid arguments return `2`.
 Use `--help` or a command's `--help` for its syntax.

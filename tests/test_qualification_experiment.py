@@ -401,6 +401,7 @@ class ExperimentTests(unittest.TestCase):
             self.experiment.write(fresh, value)
         artifacts = self.q.module("coverage-artifacts")
         native_module = self.q.module
+        native_run = self.experiment.subprocess.run
 
         def measured(q, folder, platform):
             folder.mkdir()
@@ -439,7 +440,11 @@ class ExperimentTests(unittest.TestCase):
                 mock.patch.object(
                     self.experiment.subprocess,
                     "run",
-                    return_value=SimpleNamespace(stdout=json.dumps(actual).encode()),
+                    side_effect=lambda command, *args, **kwargs: (
+                        SimpleNamespace(stdout=json.dumps(actual).encode())
+                        if command[0] == "gh"
+                        else native_run(command, *args, **kwargs)
+                    ),
                 ),
                 mock.patch.object(self.experiment, "measured", side_effect=measured),
             ):

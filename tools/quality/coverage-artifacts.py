@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 
 
 SHELL_SUITE_TIMEOUT_SECONDS = 900
+# A whole-suite skip requires a reviewed reason for this exact OS and path.
+PLATFORM_EXCLUSIONS: dict[tuple[str, str], str] = {}
 RERUN_HINT = "Choose Re-run all jobs to regenerate both OS artifacts together."
 
 
@@ -96,19 +98,78 @@ def read_data(path: Path, root: Path) -> tuple[CoverageData, dict[str, str]]:
     return data, sources
 
 
+def check_tests(report: dict, expected: set[str], platform: str) -> None:
+    """Match actual per-suite executions to the checkout and overall counters."""
+    if not isinstance(report, dict):
+        raise ValueError("Invalid Python test report")
+    counters = (
+        "run",
+        "skipped",
+        "failures",
+        "errors",
+        "expected_failures",
+        "unexpected_successes",
+    )
+    if (
+        any(type(report[k]) is not int or report[k] < 0 for k in counters)
+        or report["run"] <= report["skipped"]
+        or any(report[k] for k in ("failures", "errors", "unexpected_successes"))
+    ):
+        raise ValueError("Python tests were not successful")
+    suites = report["suites"]
+    if not expected or not isinstance(suites, dict):
+        raise ValueError("Missing Python suite inventory")
+    if set(suites) != expected:
+        raise ValueError(
+            f"Python suite inventory differs: {sorted(set(suites) ^ expected)}"
+        )
+    for name, counts in suites.items():
+        run, skipped = counts["run"], counts["skipped"]
+        if (
+            type(run) is not int
+            or type(skipped) is not int
+            or run <= 0
+            or not 0 <= skipped <= run
+            or run == skipped
+            and not PLATFORM_EXCLUSIONS.get((platform, name), "").strip()
+        ):
+            raise ValueError(f"Python suite unmeasured or entirely skipped: {name}")
+    for key in ("run", "skipped"):
+        if sum(counts[key] for counts in suites.values()) != report[key]:
+            raise ValueError(f"Python suite total differs: {key}")
+
+
+def check_test_report(path: Path, expected: set[str], platform: str) -> str:
+    checksum = artifact_digest(path)
+    check_tests(json.loads(path.read_bytes()), expected, platform)
+    return checksum
+
+
+def check_raw_sources(sources: dict, modules: set[str], platform: str) -> None:
+    if platform == "linux" and (missing := modules - sources.keys()):
+        raise ValueError(f"Missing raw coverage for: {', '.join(sorted(missing))}")
+
+
 def export(root: Path, data_path: Path, destination: Path, platform: str) -> None:
     expected = identity(root)
     if platform not in {"linux", "windows"}:
         raise ValueError("coverage platform must be linux or windows")
     data, sources = read_data(data_path, root)
     data.close(force=True)
+    policy = quality_module("check-coverage")
+    modules, suites = policy.python_inventory(root)
+    check_raw_sources(sources, modules, platform)
+    tests_path = data_path.with_name("tests.json")
+    tests_digest = check_test_report(tests_path, suites, platform)
     destination.mkdir(parents=True, exist_ok=False)
     shutil.copyfile(data_path, destination / ".coverage")
+    shutil.copyfile(tests_path, destination / "tests.json")
     metadata = {
         **expected,
         "platform": platform,
         "digest": digest(data_path),
         "sources": sources,
+        "tests": tests_digest,
     }
     (destination / "metadata.json").write_text(
         json.dumps(metadata, sort_keys=True) + "\n", encoding="utf-8"
@@ -128,6 +189,8 @@ def combine(
 ) -> dict[str, Any]:
     """Validate both inputs before unioning any line or branch information."""
     expected = identity(root) if expected_identity is None else expected_identity
+    policy = quality_module("check-coverage")
+    modules, suites = policy.python_inventory(root)
     measurements = []
     for platform in ("linux", "windows"):
         source = directory / platform
@@ -149,12 +212,20 @@ def combine(
         data_path = source / ".coverage"
         if artifact_digest(data_path) != metadata.get("digest"):
             raise ValueError(f"coverage data digest mismatch: {platform}")
+        if check_test_report(source / "tests.json", suites, platform) != metadata.get(
+            "tests"
+        ):
+            raise ValueError(f"Python test report digest mismatch: {platform}")
         data, files = read_data(data_path, root)
+        check_raw_sources(files, modules, platform)
         if files != metadata.get("sources"):
             raise ValueError(f"coverage source mismatch: {platform}")
         measurements.append(data)
-    coverage_report(root, measurements[:1], directory / "linux-rechecked.json")
-    return coverage_report(root, measurements, directory / "combined.json")
+    linux = coverage_report(root, measurements[:1], directory / "linux-rechecked.json")
+    policy.require_sources(root, linux["files"], modules)
+    combined = coverage_report(root, measurements, directory / "combined.json")
+    policy.require_sources(root, combined["files"], modules)
+    return combined
 
 
 def coverage_report(
@@ -196,32 +267,69 @@ def write_json(path: Path, value: dict) -> None:
 
 
 def run_tests(output: Path, *, suite: unittest.TestSuite | None = None) -> int:
-    """Run discovery once and retain actual unittest counts and elapsed time."""
+    """Run discovery once and count the cases actually started in each module."""
+    suites: dict[str, dict[str, int]] = {}
+
+    class SuiteResult(unittest.TextTestResult):
+        def __init__(
+            self, stream: Any, descriptions: bool, verbosity: int, **kwargs: Any
+        ) -> None:
+            super().__init__(stream, descriptions, verbosity, **kwargs)
+            self.active: unittest.TestCase | None = None
+
+        def startTest(self, test):
+            super().startTest(test)
+            self.active = test
+            module = type(test).__module__.removeprefix("tests.").replace(".", "/")
+            self.counts = suites.setdefault(
+                f"tests/{module}.py", {"run": 0, "skipped": 0}
+            )
+            self.counts["run"] += 1
+
+        def addSkip(self, test, reason):
+            # A skipped subtest is not a second, entirely skipped test case.
+            if test is self.active:
+                self.counts["skipped"] += 1
+            super().addSkip(test, reason)
+
     started = time.monotonic()
     original_path = sys.path[:]
+    root = Path.cwd()
+    discover = suite is None
     try:
-        sys.path.insert(0, str(Path.cwd()))
+        sys.path.insert(0, str(root))
         if suite is None:
             suite = unittest.defaultTestLoader.discover("tests", pattern="test_*.py")
-        result = unittest.TextTestRunner().run(suite)
+        result = unittest.TextTestRunner(resultclass=SuiteResult).run(suite)
     finally:
         sys.path[:] = original_path
-    write_json(
-        output,
-        {
-            "run": result.testsRun,
-            "skipped": len(result.skipped),
-            "failures": len(result.failures),
-            "errors": len(result.errors),
-            "expected_failures": len(result.expectedFailures),
-            "unexpected_successes": len(result.unexpectedSuccesses),
-            "seconds": time.monotonic() - started,
-        },
-    )
-    if result.testsRun <= len(result.skipped):
+    skipped = sum(counts["skipped"] for counts in suites.values())
+    report = {
+        "run": result.testsRun,
+        "skipped": skipped,
+        "failures": len(result.failures),
+        "errors": len(result.errors),
+        "expected_failures": len(result.expectedFailures),
+        "unexpected_successes": len(result.unexpectedSuccesses),
+        "seconds": time.monotonic() - started,
+        "suites": suites,
+    }
+    write_json(output, report)
+    if result.testsRun <= skipped:
         print("No non-skipped Python tests ran", file=sys.stderr)
         return 1
-    return 0 if result.wasSuccessful() else 1
+    if not result.wasSuccessful():
+        return 1
+    if discover:
+        if (root / ".git").exists():
+            _, expected = quality_module("check-coverage").python_inventory(root)
+        else:
+            # The standalone tests command also runs outside a Git checkout.
+            expected = {
+                p.relative_to(root).as_posix() for p in root.glob("tests/test_*.py")
+            }
+        check_tests(report, expected, "windows" if sys.platform == "win32" else "linux")
+    return 0
 
 
 def shell_suites(platform: str, root: Path = Path(".")) -> list[list[str]]:

@@ -47,6 +47,20 @@ class CoverageArtifactsTests(unittest.TestCase):
             "def classify(value):\n    if value:\n        return 1\n    return 0\n",
             encoding="utf-8",
         )
+        (self.root / "tests").mkdir()
+        (self.root / "tests/test_example.py").touch()
+        for args in (["init", "-q"], ["add", "tools/example.py", "tests"]):
+            subprocess.run(["git", *args], cwd=self.root, check=True, timeout=15)
+        self.report = {
+            "run": 2,
+            "skipped": 1,
+            "failures": 0,
+            "errors": 0,
+            "expected_failures": 0,
+            "unexpected_successes": 0,
+            "suites": {"tests/test_example.py": {"run": 2, "skipped": 1}},
+        }
+        self.artifacts.write_json(self.root / "tests.json", self.report)
         self.environment = mock.patch.dict(
             os.environ,
             {
@@ -70,6 +84,52 @@ class CoverageArtifactsTests(unittest.TestCase):
             self.artifacts.export(
                 self.root, data_path, self.output / platform, platform
             )
+
+    def test_export_and_recheck_reject_missing_nested_production_modules(self):
+        missing = "tools/nested/omitted.py"
+        (self.root / missing).parent.mkdir()
+        (self.root / missing).write_text("value = 1\n")
+        # An untracked local file cannot change the measured production scope.
+        self.artifacts.combine(self.root, self.output)
+        subprocess.run(["git", "add", missing], cwd=self.root, check=True, timeout=15)
+        with self.assertRaisesRegex(ValueError, missing):
+            self.artifacts.export(
+                self.root, self.root / ".coverage.linux", self.root / "bad", "linux"
+            )
+        self.assertFalse((self.root / "bad").exists())
+        with self.assertRaisesRegex(ValueError, missing):
+            self.artifacts.combine(self.root, self.output)
+        (self.root / missing).unlink()
+        with self.assertRaisesRegex(ValueError, missing):
+            self.artifacts.combine(self.root, self.output)
+
+    def test_export_requires_each_tracked_suite_and_records_platform_exceptions(self):
+        extra = "tests/test_native.py"
+        (self.root / extra).touch()
+        subprocess.run(["git", "add", extra], cwd=self.root, check=True, timeout=15)
+
+        def export(platform):
+            self.artifacts.export(
+                self.root,
+                self.root / f".coverage.{platform}",
+                self.root / "new",
+                platform,
+            )
+
+        with self.assertRaisesRegex(ValueError, extra):
+            export("linux")
+        self.report.update(run=3, skipped=2)
+        self.report["suites"][extra] = {"run": 1, "skipped": 1}
+        self.artifacts.write_json(self.root / "tests.json", self.report)
+        with self.assertRaisesRegex(ValueError, extra):
+            export("linux")
+        with mock.patch.dict(
+            self.artifacts.PLATFORM_EXCLUSIONS,
+            {("linux", extra): "Requires a native Windows filesystem"},
+        ):
+            with self.assertRaisesRegex(ValueError, extra):
+                export("windows")
+            export("linux")
 
     def test_requirements_cli_uses_only_locked_coverage_without_site_packages(self):
         destination = self.root / "aggregation requirements.txt"
@@ -334,7 +394,12 @@ class CoverageArtifactsTests(unittest.TestCase):
                 self.assertEqual(status, expected)
 
     def test_coverage_script_runner_imports_root_namespace_without_pythonpath(self):
-        tests = self.root / "tests"
+        standalone = self.root / "standalone"
+        (standalone / "tools").mkdir(parents=True)
+        (standalone / "tools/example.py").write_bytes(
+            (self.root / "tools/example.py").read_bytes()
+        )
+        tests = standalone / "tests"
         tests.mkdir()
         (tests / "test_namespace.py").write_text(
             "import unittest\nfrom tools.example import classify\n"
@@ -367,7 +432,7 @@ class CoverageArtifactsTests(unittest.TestCase):
                 "--output",
                 str(output),
             ],
-            cwd=self.root,
+            cwd=standalone,
             env=environment,
             capture_output=True,
             text=True,
@@ -376,6 +441,9 @@ class CoverageArtifactsTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(
+            report["suites"], {"tests/test_namespace.py": {"run": 1, "skipped": 0}}
+        )
         self.assertEqual(
             (report["run"], report["failures"], report["errors"]), (1, 0, 0)
         )
@@ -608,8 +676,16 @@ class CoverageArtifactsTests(unittest.TestCase):
 
     def test_measurement_commands_retain_discovery_results_and_environment(self):
         output = self.root / "measured.json"
-        suite = unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])
+
+        class Example(unittest.TestCase):
+            __module__ = "test_example"
+
+            def runTest(self):
+                pass
+
+        suite = unittest.TestSuite([Example()])
         with (
+            mock.patch.object(Path, "cwd", return_value=self.root),
             mock.patch.object(
                 unittest.defaultTestLoader, "discover", return_value=suite
             ),

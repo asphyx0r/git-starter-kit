@@ -520,25 +520,6 @@ def validate_pair(
             raise ValueError("heavy environment provenance differs")
         if not mapping(before["facts"], "environment facts").get("image_version"):
             raise ValueError("missing hosted image identity")
-        tests = load(folder / "tests.json")
-        counts = [
-            tests[k]
-            for k in (
-                "run",
-                "skipped",
-                "failures",
-                "errors",
-                "expected_failures",
-                "unexpected_successes",
-            )
-        ]
-        if (
-            any(type(n) is not int or n < 0 for n in counts)
-            or tests["run"] <= 0
-            or tests["run"] <= tests["skipped"]
-            or any(tests[k] for k in ("failures", "errors", "unexpected_successes"))
-        ):
-            raise ValueError("Python tests were not successful")
         shell = load(folder / "shell.json")
         expected_suites = artifacts.shell_suites(platform, root)
         if (
@@ -556,7 +537,7 @@ def validate_pair(
     combined = artifacts.combine(root, directory, expected_identity=expected)
     minimum = load(root / "tools/quality/versions.json")["policy"]["coverageFailUnder"]
     for report in (load(directory / "linux-rechecked.json"), combined):
-        passed, message = policy.evaluate_report(report, minimum)
+        passed, message = policy.evaluate_report(report, minimum, root=root)
         if not passed:
             raise ValueError(message)
 

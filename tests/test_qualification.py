@@ -474,6 +474,13 @@ class QualificationPacketTests(unittest.TestCase):
         (self.root / "tools/quality/pyproject.toml").write_text(
             '[tool.coverage.run]\nbranch = true\nrelative_files = true\nsource = ["tools"]\n'
         )
+        (self.root / "tests/test_example.py").touch()
+        subprocess.run(
+            ["git", "add", "tools", "tests/test_example.py"],
+            cwd=self.root,
+            check=True,
+            timeout=15,
+        )
         self.run = {
             "id": 40,
             "run_attempt": 2,
@@ -502,6 +509,19 @@ class QualificationPacketTests(unittest.TestCase):
         self.environment.start()
         self.addCleanup(self.environment.stop)
         artifacts = self.q.module("coverage-artifacts")
+        artifacts.write_json(
+            self.root / "tests.json",
+            {
+                "run": 6,
+                "skipped": 1,
+                "failures": 0,
+                "errors": 0,
+                "expected_failures": 0,
+                "unexpected_successes": 0,
+                "seconds": 2.0,
+                "suites": {"tests/test_example.py": {"run": 6, "skipped": 1}},
+            },
+        )
         for platform in ("linux", "windows"):
             raw = self.root / ("raw-" + platform)
             data = CoverageData(basename=str(raw))
@@ -533,18 +553,6 @@ class QualificationPacketTests(unittest.TestCase):
             for name in ("environment-before.json", "environment-after.json"):
                 artifacts.write_json(folder / name, facts)
             artifacts.write_json(self.fresh / f"{platform}.json", facts)
-            artifacts.write_json(
-                folder / "tests.json",
-                {
-                    "run": 6,
-                    "skipped": 1,
-                    "failures": 0,
-                    "errors": 0,
-                    "expected_failures": 0,
-                    "unexpected_successes": 0,
-                    "seconds": 2.0,
-                },
-            )
             artifacts.write_json(
                 folder / "shell.json",
                 {
@@ -1178,6 +1186,24 @@ class QualificationPacketTests(unittest.TestCase):
                         now=NOW,
                     )
                     self.assertEqual(result["decision"], "full")
+
+    def test_reuse_rejects_missing_or_skipped_suites_despite_green_totals(self):
+        path = self.packet / "windows/tests.json"
+        metadata_path = path.with_name("metadata.json")
+        report = self.q.load(path)
+        metadata = self.q.load(metadata_path)
+        for suites in (
+            {},
+            {"tests/test_example.py": {"run": 6, "skipped": 6}},
+            {"tests/test_example.py": {"run": 5, "skipped": 1}},
+        ):
+            with self.subTest(suites=suites):
+                path.write_text(json.dumps({**report, "suites": suites}))
+                metadata["tests"] = self.q.digest(path)
+                metadata_path.write_text(json.dumps(metadata))
+                self.archive(rehash=True)
+                self.assertEqual(self.verify()["decision"], "full")
+                self.assertFalse((self.root / "verified").exists())
 
     def test_altered_linux_raw_coverage_cannot_hide_behind_green_combined(self):
         artifacts = self.q.module("coverage-artifacts")

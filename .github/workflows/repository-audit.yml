@@ -784,7 +784,6 @@ jobs:
             -o "$env:RUNNER_TEMP/coverage/windows/coverage.json"
 
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item -LiteralPath "$env:RUNNER_TEMP/tests.json" -Destination "$env:RUNNER_TEMP/coverage/windows/tests.json"
       - name: Verify Git Bash hooks on Windows
         shell: bash
         run: |

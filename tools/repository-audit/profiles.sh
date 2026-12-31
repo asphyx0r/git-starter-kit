@@ -211,18 +211,14 @@ run_python_coverage() {
   local coverage_cmd
   local python_cmd
   local coverage_status=0
-  local -a suite=(-m unittest discover -s tests -p 'test_*.py')
   coverage_cmd="$(resolve_hook_command python coverage coverage.exe)" || return
   python_cmd="$(resolve_hook_python)" || return
   ensure_audit_temp || return
-  if [[ -n "${1:-}" ]]; then
-    suite=(tools/quality/coverage-artifacts.py tests --output "${audit_temp}/tests.json")
-  fi
 
   COVERAGE_FILE="${audit_temp}/.coverage" \
     "${coverage_cmd}" run \
     --rcfile=tools/quality/pyproject.toml \
-    "${suite[@]}" || coverage_status=$?
+    tools/quality/coverage-artifacts.py tests --output "${audit_temp}/tests.json" || coverage_status=$?
   COVERAGE_FILE="${audit_temp}/.coverage" \
     "${coverage_cmd}" json --rcfile=tools/quality/pyproject.toml \
     --fail-under=0 -o "${audit_temp}/coverage.json" || return $?
@@ -234,7 +230,6 @@ run_python_coverage() {
     "${python_cmd}" tools/quality/coverage-artifacts.py export \
       "${audit_temp}/.coverage" "$1" --platform linux || return
     cp "${audit_temp}/coverage.json" "$1/coverage.json" || return
-    cp "${audit_temp}/tests.json" "$1/tests.json" || return
   fi
   return "${coverage_status}"
 }

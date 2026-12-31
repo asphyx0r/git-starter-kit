@@ -1062,6 +1062,12 @@ tests/test_quality_pre_commit.sh
 tests/test_commit_message_validation.sh
 tests/test_quality_pre_push.sh
 SHELL_BEHAVIOR
+git -C "${source_root}" ls-files -- ':(glob)tests/test_*.sh' >"${test_temp}/tracked-suites"
+while IFS= read -r suite; do
+  if ! grep -Fxq -- "${suite}" "${test_temp}/shell-behavior.expected"; then
+    printf '%s\n' "${suite}" >>"${test_temp}/shell-behavior.expected"
+  fi
+done <"${test_temp}/tracked-suites"
 if ! cmp -s \
   "${test_temp}/shell-behavior.expected" "${shell_behavior_trace}"; then
   diff -u \
@@ -1281,7 +1287,31 @@ set -euo pipefail
 
 printf '%s|%s\n' "${COVERAGE_FILE}" "$*" >>"${QUALITY_COVERAGE_TRACE}"
 if [[ "$1" == json ]]; then
-  printf '%s\n' '{"meta":{"branch_coverage":true},"totals":{"num_statements":100,"covered_lines":100,"num_branches":20,"covered_branches":20}}' >"${COVERAGE_FILE%/.coverage}/coverage.json"
+  "${QUALITY_PROFILE_REAL_PYTHON}" -B - "${COVERAGE_FILE%/.coverage}/coverage.json" <<'PY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+sources = subprocess.check_output(["git", "ls-files", "-z", "--", "tools/*.py"])
+files = {
+    name: {
+        "summary": {"num_statements": 1, "covered_lines": 1},
+        "executed_lines": [1],
+        "missing_lines": [],
+    }
+    for name in sources.decode().split("\0") if name
+}
+report = {
+    "meta": {"branch_coverage": True},
+    "files": files,
+    "totals": {
+        "num_statements": len(files), "covered_lines": len(files),
+        "num_branches": 20, "covered_branches": 20,
+    },
+}
+Path(sys.argv[1]).write_text(json.dumps(report), encoding="utf-8")
+PY
 fi
 if [[ "$1" == run ]]; then
   exit "${QUALITY_COVERAGE_RUN_STATUS:-0}"
@@ -1306,7 +1336,7 @@ run_with_fixture_path() {
     run_with_fixture_path "${coverage_bin}:${PATH}" run_python_coverage
 )
 assert_file_contains "${coverage_trace}" \
-  "${coverage_data}/.coverage|run --rcfile=tools/quality/pyproject.toml"
+  "${coverage_data}/.coverage|run --rcfile=tools/quality/pyproject.toml tools/quality/coverage-artifacts.py tests --output ${coverage_data}/tests.json"
 assert_file_contains "${coverage_trace}" \
   "${coverage_data}/.coverage|report --rcfile=tools/quality/pyproject.toml"
 assert_file_contains "${coverage_trace}" \

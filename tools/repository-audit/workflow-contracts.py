@@ -1244,7 +1244,7 @@ def _heavy_measurements(platform: str) -> list[dict]:
             {
                 "shell": "pwsh",
                 "env": {"AUDIT_COMMIT_SHA": _AUDIT_SHA},
-                "run": "sha256:6a63c37d1fd4c82fbba6323114ffd6a6cff3e3174e4d4ec64d50525355a8e75f",
+                "run": "sha256:f8cb99dc7a373fcf80e8b90ecc0799ba0780700bfb7667a8105cb13b8dabd468",
             },
             {
                 "shell": "bash",
