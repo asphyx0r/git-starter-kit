@@ -39,6 +39,27 @@ def load_script_module():
     return module
 
 
+def create_junction(link: Path, destination: Path) -> None:
+    subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-Command",
+            "New-Item -ItemType Junction -Path $env:BACKUP_TEST_LINK "
+            "-Target $env:BACKUP_TEST_TARGET -ErrorAction Stop | Out-Null",
+        ],
+        env={
+            **os.environ,
+            "BACKUP_TEST_LINK": str(link),
+            "BACKUP_TEST_TARGET": str(destination),
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
 class BackupTargetDirectoryTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -620,24 +641,7 @@ class BackupTargetDirectoryTest(unittest.TestCase):
                 (external / "private.txt").write_text("external data", encoding="utf-8")
                 link = fixture / "root-link" if location == "root" else source / "link"
                 destination = source if location in ("root", "cyclic") else external
-                subprocess.run(
-                    [
-                        "pwsh",
-                        "-NoProfile",
-                        "-Command",
-                        "New-Item -ItemType Junction -Path $env:BACKUP_TEST_LINK "
-                        "-Target $env:BACKUP_TEST_TARGET -ErrorAction Stop | Out-Null",
-                    ],
-                    env={
-                        **os.environ,
-                        "BACKUP_TEST_LINK": str(link),
-                        "BACKUP_TEST_TARGET": str(destination),
-                    },
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
+                create_junction(link, destination)
                 selected_source = link if location == "root" else source
                 for dry_run in (False, True):
                     arguments = [
@@ -650,7 +654,7 @@ class BackupTargetDirectoryTest(unittest.TestCase):
                     ]
                     if dry_run:
                         arguments.append("--dry-run")
-                    with mock.patch.object(self.script.shutil, "copytree") as copy:
+                    with mock.patch.object(self.script, "_stage_source_tree") as copy:
                         code, output = self.run_cli(*arguments)
                     self.assertEqual(code, 1, output)
                     self.assertIn("junction", output)
@@ -758,45 +762,44 @@ class BackupTargetDirectoryTest(unittest.TestCase):
                     self.assertEqual(list(target.iterdir()), [])
 
     def test_backup_creates_archive_with_git_identity_in_name(self) -> None:
-        with TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-            source = temp_path / "Source Project"
-            target = temp_path / "target"
-            buffer_directory = temp_path / "buffer"
-            source.mkdir()
-            target.mkdir()
-            buffer_directory.mkdir()
-            (source / "data.txt").write_text("data\n", encoding="utf-8")
+        temporary = TemporaryDirectory()
+        self.addCleanup(cleanup_temporary_directory, temporary)
+        temp_path = Path(temporary.name)
+        source = temp_path / "Source Project"
+        target = temp_path / "target"
+        buffer_directory = temp_path / "buffer"
+        source.mkdir()
+        target.mkdir()
+        buffer_directory.mkdir()
+        (source / "data.txt").write_text("data\n", encoding="utf-8")
 
+        with mock.patch.object(
+            self.script,
+            "_is_linux_root",
+            return_value=False,
+        ):
             with mock.patch.object(
                 self.script,
-                "_is_linux_root",
-                return_value=False,
+                "resolve_git_identity",
+                return_value=("ac42ebea5d4a", "v1.0.0"),
             ):
                 with mock.patch.object(
                     self.script,
-                    "resolve_git_identity",
-                    return_value=("ac42ebea5d4a", "v1.0.0"),
+                    "current_timestamp",
+                    return_value="20260718-125229",
                 ):
-                    with mock.patch.object(
-                        self.script,
-                        "current_timestamp",
-                        return_value="20260718-125229",
-                    ):
-                        self.script.run_backup(
-                            source,
-                            target,
-                            buffer_directory,
-                            False,
-                            self.script.Logger(False, io.StringIO()),
-                        )
+                    self.script.run_backup(
+                        source,
+                        target,
+                        buffer_directory,
+                        False,
+                        self.script.Logger(False, io.StringIO()),
+                    )
 
-            archive_path = (
-                target / "source-project-20260718-125229-ac42ebea5d4a-v1.0.0.zip"
-            )
-            self.assertTrue(archive_path.is_file())
-            with zipfile.ZipFile(archive_path) as archive:
-                self.assertIn("Source Project/data.txt", archive.namelist())
+        archive_path = target / "source-project-20260718-125229-ac42ebea5d4a-v1.0.0.zip"
+        self.assertTrue(archive_path.is_file())
+        with zipfile.ZipFile(archive_path) as archive:
+            self.assertIn("Source Project/data.txt", archive.namelist())
 
     def test_archive_writer_traverses_staging_tree_once_with_stable_contents(
         self,
@@ -1123,11 +1126,127 @@ class LocalBackupPublicationTest(unittest.TestCase):
         self.assertEqual(list(self.target.iterdir()), [])
         self.assert_no_archive_temporaries()
 
+    def assert_rejected_after_inventory(self, change) -> None:
+        def after_inventory(source):
+            if identity.call_count == 1:
+                change()
+            return self.script.DEFAULT_HEAD, self.script.DEFAULT_SEMVER_TAG
+
+        with (
+            mock.patch.object(self.script, "_is_linux_root", return_value=False),
+            mock.patch.object(self.script, "_is_local_directory", return_value=True),
+            mock.patch.object(
+                self.script, "resolve_git_identity", side_effect=after_inventory
+            ) as identity,
+            self.assertRaisesRegex(
+                self.script.BackupError, "changed|junction|symbolic link"
+            ),
+        ):
+            self.script.run_backup(
+                self.source, self.target, self.buffer, False, self.logger
+            )
+        identity.assert_called_once_with(self.source)
+        self.assertEqual(list(self.target.iterdir()), [])
+        self.assertEqual(list(self.buffer.iterdir()), [])
+
+    def test_source_file_replaced_after_inventory(self) -> None:
+        path = self.source / "data.txt"
+        replacement = self.root / "replacement"
+        shutil.copy2(path, replacement)
+        before = self.source.stat()
+
+        def replace():
+            replacement.replace(path)
+            os.utime(self.source, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+        self.assert_rejected_after_inventory(replace)
+
+    def test_source_permissions_restricted_after_inventory(self) -> None:
+        path = self.source / "data.txt"
+        original_mode = path.stat().st_mode
+        path.chmod(0o644)
+        try:
+            restricted_mode = 0o444 if os.name == "nt" else 0o600
+            self.assert_rejected_after_inventory(lambda: path.chmod(restricted_mode))
+        finally:
+            path.chmod(original_mode)
+
+    def test_source_handle_differs_from_path_after_inventory(self) -> None:
+        path = self.source / "data.txt"
+        other = self.root / "other"
+        shutil.copy2(path, other)
+        original_open = os.open
+
+        def redirect_open(name, flags, *args, **kwargs):
+            return original_open(
+                other if Path(name) == path else name, flags, *args, **kwargs
+            )
+
+        def redirect():
+            self.enterContext(mock.patch.object(os, "open", redirect_open))
+
+        self.assert_rejected_after_inventory(redirect)
+
+    def test_source_same_size_edit_after_inventory_with_original_timestamp(
+        self,
+    ) -> None:
+        path = self.source / "data.txt"
+        before = path.stat()
+
+        def modify():
+            path.write_bytes(b"x" * before.st_size)
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+        self.assert_rejected_after_inventory(modify)
+
+    def test_source_symlink_after_inventory(self) -> None:
+        path = self.source / "data.txt"
+        external = self.root / "outside"
+        external.write_bytes(b"x" * path.stat().st_size)
+        link = self.root / "link"
+        try:
+            link.symlink_to(external)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            # Windows without symlink privileges still exercises reparse detection.
+            original = Path.lstat
+
+            def simulate_link():
+                def link_stat(entry):
+                    if entry == path:
+                        return SimpleNamespace(st_mode=stat.S_IFLNK)
+                    return original(entry)
+
+                self.enterContext(mock.patch.object(Path, "lstat", link_stat))
+
+            self.assert_rejected_after_inventory(simulate_link)
+        else:
+            self.assert_rejected_after_inventory(lambda: link.replace(path))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows junction test")
+    def test_source_junction_after_inventory(self) -> None:
+        nested = self.source / "nested"
+        outside = self.root / "outside"
+        nested.mkdir()
+        outside.mkdir()
+        (nested / "child.txt").write_bytes(b"inside")
+        (outside / "child.txt").write_bytes(b"secret")
+        before = self.source.stat()
+
+        def redirect():
+            nested.rename(self.root / "original")
+            create_junction(nested, outside)
+            os.utime(self.source, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+        self.assert_rejected_after_inventory(redirect)
+        self.assertEqual((outside / "child.txt").read_bytes(), b"secret")
+
     def test_missing_or_truncated_staged_file_blocks_transfer(self) -> None:
         for missing in (True, False):
             with self.subTest(missing=missing):
 
-                def incomplete_copy(source, destination, **kwargs):
+                def incomplete_copy(source, destination, inventory):
                     destination.mkdir()
                     if not missing:
                         (destination / "data.txt").write_bytes(b"")
@@ -1139,7 +1258,9 @@ class LocalBackupPublicationTest(unittest.TestCase):
                     mock.patch.object(
                         self.script, "_is_local_directory", return_value=True
                     ),
-                    mock.patch.object(shutil, "copytree", incomplete_copy),
+                    mock.patch.object(
+                        self.script, "_stage_source_tree", incomplete_copy
+                    ),
                     mock.patch.object(self.script, "_transfer_archive") as transfer,
                     self.assertRaisesRegex(self.script.BackupError, "inventory"),
                 ):

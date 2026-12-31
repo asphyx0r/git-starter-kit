@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import os
 import re
 import shutil
@@ -20,7 +21,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Never, Optional, TextIO
+from typing import BinaryIO, Never, Optional, TextIO
 
 SCRIPT_NAME = "backup-target-directory.py"
 VERSION = "0.1.0"
@@ -28,6 +29,7 @@ DESCRIPTION = "Back up a source directory tree into a staged Zip archive."
 DEFAULT_HEAD = "000000000000"
 DEFAULT_SEMVER_TAG = "v0.0.0"
 MAX_COMPRESSION = 9
+COPY_CHUNK_SIZE = 1024 * 1024
 HELP_WIDTH = 120
 HELP_MAX_POSITION = 25
 KNOWN_OPTION_STRINGS = frozenset(
@@ -304,7 +306,7 @@ def run_backup(
         reject_symlink=True,
     )
     target = resolve_directory(target_directory, "Target directory")
-    source_inventory = validate_source_tree(source)
+    source_inventory = validate_source_tree(source, hash_files=not dry_run)
     validate_target_location(source, target)
 
     backup_head, backup_tag = resolve_git_identity(source)
@@ -340,7 +342,7 @@ def run_backup(
         staging_parent = Path(staging_parent_name)
         staged_source = staging_parent / source.name
         logger.debug(f"Copying source tree to staging directory: {staged_source}")
-        shutil.copytree(source, staged_source, copy_function=shutil.copy2)
+        _stage_source_tree(source, staged_source, source_inventory)
         logger.info(f"Staged source directory: {staged_source}")
 
         if resolve_git_identity(source) != (backup_head, backup_tag):
@@ -349,7 +351,11 @@ def run_backup(
             )
 
         logger.debug("Creating Zip archive from staged data.")
-        create_archive(staged_source, archive_path, source_inventory)
+        sizes = {
+            name: 0 if name.endswith("/") else entry.info.st_size
+            for name, entry in source_inventory.items()
+        }
+        create_archive(staged_source, archive_path, sizes)
     logger.info(f"Created Zip archive: {archive_path}")
 
 
@@ -383,16 +389,68 @@ def source_link_kind(entry_stat: os.stat_result) -> Optional[str]:
     return None
 
 
-def validate_source_tree(source: Path) -> dict[str, int]:
-    """Collect ZIP member names and sizes without suppressing scan or stat errors."""
-    link_kind = source_link_kind(source.lstat())
+@dataclass(frozen=True, slots=True)
+class SourceEntry:
+    info: os.stat_result
+    digest: bytes | None = None
+
+
+def _check_entry(path: Path, expected: os.stat_result, actual: os.stat_result) -> None:
+    # Windows infers execute bits from a path extension, unavailable to fstat.
+    mode_mask = ~0o111 if os.name == "nt" else -1
+    if (
+        source_link_kind(actual)
+        or not os.path.samestat(expected, actual)
+        or expected.st_mode & mode_mask != actual.st_mode & mode_mask
+        or expected.st_size != actual.st_size
+        or expected.st_mtime_ns != actual.st_mtime_ns
+    ):
+        raise BackupError(f"Source entry changed during backup: {path}")
+
+
+def _open_source(path: str, flags: int) -> int:
+    # Do not follow a replacement link or block on a FIFO where supported.
+    return os.open(
+        path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    )
+
+
+def _read_source(
+    path: Path, expected: os.stat_result, destination: BinaryIO | None = None
+) -> bytes:
+    _check_entry(path, expected, path.lstat())
+    with open(path, "rb", opener=_open_source) as stream:
+        _check_entry(path, expected, os.fstat(stream.fileno()))
+        _check_entry(path, expected, path.lstat())
+        digest = hashlib.sha256()
+        remaining = expected.st_size
+        while chunk := stream.read(min(remaining + 1, COPY_CHUNK_SIZE)):
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise BackupError(f"Source file changed during backup: {path}")
+            digest.update(chunk)
+            if destination is not None:
+                destination.write(chunk)
+        _check_entry(path, expected, os.fstat(stream.fileno()))
+        if remaining:
+            raise BackupError(f"Source file changed during backup: {path}")
+    return digest.digest()
+
+
+def validate_source_tree(
+    source: Path, *, hash_files: bool = False
+) -> dict[str, SourceEntry]:
+    """Collect ZIP members and their identities without suppressing scan errors."""
+    root = source.lstat()
+    link_kind = source_link_kind(root)
     if link_kind:
         raise BackupError(f"Source directory must not be a {link_kind}: {source}")
 
-    inventory = {source.name + "/": 0}
-    pending = [source]
+    inventory = {source.name + "/": SourceEntry(root)}
+    pending = [(source, root)]
     while pending:
-        directory = pending.pop()
+        directory, expected = pending.pop()
+        _check_entry(directory, expected, directory.lstat())
         with os.scandir(directory) as entries:
             for entry in entries:
                 path = directory / entry.name
@@ -402,13 +460,35 @@ def validate_source_tree(source: Path) -> dict[str, int]:
                     raise BackupError(f"Source tree contains a {link_kind}: {path}")
                 name = path.relative_to(source.parent).as_posix()
                 if stat.S_ISDIR(info.st_mode):
-                    pending.append(path)
-                    inventory[name + "/"] = 0
+                    pending.append((path, info))
+                    inventory[name + "/"] = SourceEntry(info)
                 elif stat.S_ISREG(info.st_mode):
-                    inventory[name] = info.st_size
+                    digest = _read_source(path, info) if hash_files else None
+                    inventory[name] = SourceEntry(info, digest)
                 else:
                     raise BackupError(f"Unsupported source entry: {path}")
     return inventory
+
+
+def _stage_source_tree(
+    source: Path, staged_source: Path, inventory: dict[str, SourceEntry]
+) -> None:
+    # Inventory order always puts a directory before its children.
+    for name, entry in inventory.items():
+        path = source.parent / name
+        target = staged_source.parent / name
+        if name.endswith("/"):
+            _check_entry(path, entry.info, path.lstat())
+            target.mkdir()
+            continue
+        with target.open("xb") as destination:
+            if _read_source(path, entry.info, destination) != entry.digest:
+                raise BackupError(f"Source contents changed during backup: {path}")
+        os.utime(target, ns=(entry.info.st_atime_ns, entry.info.st_mtime_ns))
+        target.chmod(stat.S_IMODE(entry.info.st_mode))
+    for name, entry in inventory.items():
+        path = source.parent / name
+        _check_entry(path, entry.info, path.lstat())
 
 
 def validate_target_location(source: Path, target: Path) -> None:
