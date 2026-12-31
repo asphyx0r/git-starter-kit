@@ -344,6 +344,8 @@ def log_archive_contents(
     label: str,
     path: Path,
     files: dict[str, bytes],
+    *,
+    archive_sha256: str | None = None,
 ) -> None:
     if journal is None:
         return
@@ -352,7 +354,7 @@ def log_archive_contents(
         "archive-validation",
         (
             f"ARCHIVE label={label} path={path} members={len(files)} "
-            f"sha256={sha256_file(path)}"
+            f"sha256={archive_sha256 or sha256_file(path)}"
         ),
     )
     for relative, content in sorted(files.items()):

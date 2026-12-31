@@ -164,12 +164,13 @@ def _validate_content(
     path: str,
     digest_field: str,
     kind_field: str = "contentKind",
-) -> None:
+) -> tuple[str, str]:
     kind, digest = content_metadata(content)
     if entry.get(kind_field) != kind:
         raise UpgradeError(f"Content kind mismatch: {path}")
     if entry.get(digest_field) != digest:
         raise UpgradeError(f"Canonical digest mismatch: {path}")
+    return kind, digest
 
 
 def validate_new_package(
@@ -203,9 +204,12 @@ def validate_new_package(
             raise UpgradeError(f"Managed-file digest mismatch: {path}")
         strategy = _validate_entry_policy(raw_entry, path, schema_version)
         mode = raw_entry.get("mode", "100644")
-        content_kind, canonical_digest = content_metadata(files[path])
         if schema_version >= 2:
-            _validate_content(files[path], raw_entry, path, "canonicalSha256")
+            content_kind, canonical_digest = _validate_content(
+                files[path], raw_entry, path, "canonicalSha256"
+            )
+        else:
+            content_kind, canonical_digest = content_metadata(files[path])
         if strategy == "starter-kit-state":
             parse_starter_manifest(files[path], "new starter-kit manifest")
         managed.append(
@@ -264,8 +268,14 @@ def build_upgrade(args: argparse.Namespace, journal: RunJournal | None = None) -
         journal.phase("archive-validation", "START")
     base_files = read_archive(base_path)
     new_files = read_archive(new_path)
-    log_archive_contents(journal, "base-package", base_path, base_files)
-    log_archive_contents(journal, "new-package", new_path, new_files)
+    base_digest = sha256_file(base_path)
+    new_digest = sha256_file(new_path)
+    log_archive_contents(
+        journal, "base-package", base_path, base_files, archive_sha256=base_digest
+    )
+    log_archive_contents(
+        journal, "new-package", new_path, new_files, archive_sha256=new_digest
+    )
     base_provenance = require_package_provenance(base_files, "base package")
     new_provenance, managed = validate_new_package(new_files)
     target_release = starter_release_tag(new_provenance, "New package")
@@ -300,12 +310,13 @@ def build_upgrade(args: argparse.Namespace, journal: RunJournal | None = None) -
     entries: list[dict[str, Any]] = []
     payload: dict[str, bytes] = {}
     managed_paths = {entry["path"] for entry in managed}
+    inventory_kind, inventory_digest = content_metadata(new_files[FILES_MANIFEST_PATH])
     managed.append(
         {
             "path": FILES_MANIFEST_PATH,
             "sha256": sha256_bytes(new_files[FILES_MANIFEST_PATH]),
-            "canonicalSha256": content_metadata(new_files[FILES_MANIFEST_PATH])[1],
-            "contentKind": content_metadata(new_files[FILES_MANIFEST_PATH])[0],
+            "canonicalSha256": inventory_digest,
+            "contentKind": inventory_kind,
             "strategy": "replace",
             "mode": "100644",
         }
@@ -370,18 +381,20 @@ def build_upgrade(args: argparse.Namespace, journal: RunJournal | None = None) -
     manifest = {
         "schemaVersion": 4,
         "base": {
-            "archiveSha256": sha256_file(base_path),
+            "archiveSha256": base_digest,
             "provenanceSha256": sha256_bytes(base_files[PROVENANCE_PATH]),
             "provenance": base_provenance,
         },
         "target": {
-            "archiveSha256": sha256_file(new_path),
+            "archiveSha256": new_digest,
             "provenanceSha256": sha256_bytes(new_files[PROVENANCE_PATH]),
             "provenance": new_provenance,
         },
         "entries": entries,
         "obsoletePaths": obsolete,
     }
+    # Keep only the payload until it has been written, then verify from disk.
+    del base_files, new_files, base_content
     if journal is not None:
         journal.write(
             "INFO",
@@ -425,8 +438,8 @@ def build_upgrade(args: argparse.Namespace, journal: RunJournal | None = None) -
             temporary_path, "w", compression=zipfile.ZIP_DEFLATED
         ) as archive:
             archive.writestr(UPGRADE_MANIFEST_PATH, write_json(manifest))
-            for path, content in sorted(payload.items()):
-                archive.writestr(path, content)
+            for path in sorted(payload):
+                archive.writestr(path, payload.pop(path))
         if journal is not None:
             journal.phase("post-verification", "START")
         verified_manifest, verified_files = load_upgrade(temporary_path)
@@ -465,6 +478,7 @@ def build_toolkit(args: argparse.Namespace, journal: RunJournal | None = None) -
     package_files = read_archive(package_path)
     log_archive_contents(journal, "new-package", package_path, package_files)
     new_provenance, managed = validate_new_package(package_files)
+    del package_files
     target_release = starter_release_tag(new_provenance, "New package")
     if journal is not None:
         journal.bind_target_release(target_release)

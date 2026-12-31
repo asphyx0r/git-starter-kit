@@ -996,6 +996,71 @@ print(upgrade.VERSION)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.startswith("git version "))
 
+    def test_upgrade_hashes_each_input_archive_once_when_logging(self):
+        archive = importlib.import_module("starter_kit_upgrade.archive")
+        common = importlib.import_module("starter_kit_upgrade.common")
+        arguments = argparse.Namespace(
+            base_package=self.base_package,
+            new_package=self.new_package,
+            output=self.root / "logged.zip",
+            dry_run=False,
+        )
+        digest = mock.Mock(wraps=common.sha256_file)
+        with (
+            mock.patch.object(common, "sha256_file", digest),
+            mock.patch.object(archive, "sha256_file", digest),
+            redirect_stdout(io.StringIO()),
+        ):
+            UPGRADE.build_upgrade(arguments, mock.Mock())
+        self.assertCountEqual(
+            [call.args[0] for call in digest.call_args_list],
+            [self.base_package, self.new_package, arguments.output],
+        )
+        self.assertEqual(
+            UPGRADE.read_archive(arguments.output),
+            UPGRADE.read_archive(self.upgrade_package),
+        )
+
+    def test_upgrade_computes_each_managed_canonical_digest_once(self):
+        archive = importlib.import_module("starter_kit_upgrade.archive")
+        with mock.patch.object(
+            archive, "content_metadata", wraps=archive.content_metadata
+        ) as metadata:
+            _, managed = UPGRADE.validate_new_package(self.new_files)
+        self.assertEqual(metadata.call_count, len(managed))
+
+    def test_upgrade_minimal_archive_at_exact_uncompressed_limit(self):
+        archive = importlib.import_module("starter_kit_upgrade.archive")
+        inventory = json.loads(self.new_files[UPGRADE.FILES_MANIFEST_PATH])
+        inventory["files"] = [
+            e for e in inventory["files"] if e["path"] == UPGRADE.PROVENANCE_PATH
+        ]
+        self.write_zip(
+            self.base_package, {UPGRADE.PROVENANCE_PATH: self.base_provenance}
+        )
+        self.write_zip(
+            self.new_package,
+            {
+                UPGRADE.PROVENANCE_PATH: self.new_provenance,
+                UPGRADE.FILES_MANIFEST_PATH: json_bytes(inventory),
+            },
+        )
+        self.upgrade_package.unlink()
+        self.build_upgrade()
+        expected = UPGRADE.read_archive(self.upgrade_package)
+        limit = sum(map(len, expected.values()))
+        self.upgrade_package.unlink()
+        with mock.patch.object(archive, "MAX_ARCHIVE_SIZE", limit):
+            self.build_upgrade()
+            self.assertEqual(UPGRADE.read_archive(self.upgrade_package), expected)
+        self.upgrade_package.unlink()
+        with (
+            mock.patch.object(archive, "MAX_ARCHIVE_SIZE", limit - 1),
+            self.assertRaisesRegex(UPGRADE.UpgradeError, "expands beyond"),
+        ):
+            self.build_upgrade()
+        self.assertFalse(self.upgrade_package.exists())
+
     def test_toolkit_rebuild_ignores_clock_and_package_mtime(self):
         outputs = []
         for timestamp in (1609459200, 1704067200):
