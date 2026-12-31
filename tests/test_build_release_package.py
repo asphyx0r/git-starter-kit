@@ -659,23 +659,51 @@ function Remove-Item {
                 self.assertIsNone(archive.testzip())
 
     @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 is required.")
+    def test_noncanonical_owner_rejected_before_repository_access(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "dist"
+            result = self.run_package(
+                SCRIPT_PATH,
+                output,
+                repository_root=root,
+                repository_slug="example/git-starter-kit",
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(
+                "RepositorySlug must be exactly asphyx0r/git-starter-kit.",
+                result.stderr,
+            )
+            self.assertFalse(any(output.glob("*.zip")))
+
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 is required.")
     def test_tag_package_rebuild_preserves_sealed_bytes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             repository = self.create_package_repository(root)
             self.prepare_tagged_package_repository(repository)
             digests = []
-            for year in (2024, 2025):
+            for year, name in ((2024, "existing.zip"), (2025, None)):
                 output = root / str(year)
                 result = self.run_package(
                     SCRIPT_PATH,
                     output,
                     repository_root=repository,
                     repository_ref="v9.0.0",
+                    package_name=name,
                     upstream_override=f"\nfunction Get-Date {{ [datetime]'{year}-01-01' }}",
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                package = output / "existing.zip"
+                package = output / (
+                    name or "git-starter-kit-v9.0.0-with-agent-rules.zip"
+                )
+                with zipfile.ZipFile(package) as archive:
+                    source = json.loads(archive.read("_agent-rules-source.json"))
+                metadata = source["repository"]
+                self.assertEqual(metadata["name"], "git-starter-kit")
+                self.assertEqual(metadata["slug"], "asphyx0r/git-starter-kit")
+                self.assertEqual(source["starterKit"]["ref"], "v9.0.0")
+                self.assertEqual(source["starterKit"]["commit"], metadata["commit"])
                 digests.append(hashlib.sha256(package.read_bytes()).digest())
             self.assertEqual(digests[0], digests[1])
 
@@ -1120,6 +1148,8 @@ if (Test-Path -LiteralPath {literal(marker)}) {{ throw 'child survived deadline'
         upstream_override: str = "",
         starter_ref: str = "",
         repository_ref: str = "audit-remediation",
+        repository_slug: str = "asphyx0r/git-starter-kit",
+        package_name: str | None = "existing.zip",
     ) -> subprocess.CompletedProcess[str]:
         output_directory.mkdir(parents=True, exist_ok=True)
         if repository_root == SOURCE_ROOT:
@@ -1184,10 +1214,9 @@ if (Test-Path -LiteralPath {literal(marker)}) {{ throw 'child survived deadline'
                 str(repository_root),
                 "-OutputDirectory",
                 str(output_directory),
-                "-PackageName",
-                "existing.zip",
+                *(["-PackageName", package_name] if package_name is not None else []),
                 "-RepositorySlug",
-                "asphyx0r/git-starter-kit",
+                repository_slug,
                 "-RepositoryRef",
                 repository_ref,
                 "-AgentRulesRef",

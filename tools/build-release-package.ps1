@@ -833,25 +833,6 @@ function Get-UpgradeStrategy {
     return "replace"
 }
 
-function Get-RepositoryName {
-    param(
-        [string]$Slug,
-        [Parameter(Mandatory = $true)][string]$Root
-    )
-    if (-not [string]::IsNullOrWhiteSpace($Slug)) {
-        $parts = $Slug.Trim().Split("/")
-        if ($parts.Count -eq 2 -and
-            -not [string]::IsNullOrWhiteSpace($parts[0]) -and
-            -not [string]::IsNullOrWhiteSpace($parts[1])) {
-            return $parts[1]
-        }
-
-        throw "RepositorySlug must use the owner/name format."
-    }
-
-    return (Split-Path -Leaf $Root)
-}
-
 function ConvertTo-GitHubRepositorySlug {
     param([Parameter(Mandatory = $true)][string]$Repository)
 
@@ -868,7 +849,6 @@ function ConvertTo-GitHubRepositorySlug {
 function Resolve-StarterKitProvenance {
     param(
         [Parameter(Mandatory = $true)][string]$Root,
-        [Parameter(Mandatory = $true)][string]$RepositoryName,
         [Parameter(Mandatory = $true)][string]$RepositoryCommit,
         [Parameter(Mandatory = $true)][string]$RepositoryReference,
         [string]$StarterRepository,
@@ -900,10 +880,6 @@ function Resolve-StarterKitProvenance {
 
     if ([string]::IsNullOrWhiteSpace($StarterReference) -or
         [string]::IsNullOrWhiteSpace($StarterCommit)) {
-        if ($RepositoryName -cne "git-starter-kit") {
-            throw "StarterKitRef and StarterKitCommit are required when the packaged repository has no starterKit provenance."
-        }
-
         $StarterReference = $RepositoryReference
         $StarterCommit = $RepositoryCommit
     }
@@ -1075,12 +1051,9 @@ try {
         $RepositoryRef = ((Invoke-GitLine -Arguments @("-C", $repoRoot, "rev-parse", "--short", "HEAD")) -join "").Trim()
     }
 
-    $repositoryName = Get-RepositoryName `
-        -Slug $RepositorySlug `
-        -Root $repoRoot
+    $repositoryName = $RepositorySlug.Split("/")[1]
     $starterKit = Resolve-StarterKitProvenance `
         -Root $repoRoot `
-        -RepositoryName $repositoryName `
         -RepositoryCommit $repositoryCommit `
         -RepositoryReference $RepositoryRef `
         -StarterRepository $StarterKitRepository `
