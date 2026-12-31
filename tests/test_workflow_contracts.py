@@ -236,6 +236,77 @@ class WorkflowContractTests(unittest.TestCase):
         gate["run"] = original
         self.validate("repository-audit", workflow)
 
+    def test_separate_app_credentials_require_a_coordinated_contract_change(self):
+        # Rehearse the proposed cutover in memory. Keep production validation strict.
+        roles = (
+            (
+                "agent-rules-update",
+                "publish",
+                "agent-rules-proposal",
+                "AGENT_RULES_PROPOSAL_APP",
+            ),
+            (
+                "guarded-pull-request-merge",
+                "guarded-merge",
+                "guarded-merge",
+                "GUARDED_MERGE_APP",
+            ),
+        )
+        contracts = self.validator.CONTRACTS
+        version = self.registry["policy"]["nodeCiVersion"]
+        for name, job_id, environment, prefix in roles:
+            with self.subTest(role=job_id):
+                workflow = self.read_workflow(name)
+                self.validate(name, workflow)
+                expected = contracts[name](version)
+                for source in (workflow, expected):
+                    job = source["jobs"][job_id]
+                    job["environment"] = environment
+                    token = job["steps"][-2]
+                    self.assertIn("create-github-app-token@", token["uses"])
+                    token["with"]["client-id"] = "${{ vars." + prefix + "_CLIENT_ID }}"
+                    token["with"]["private-key"] = (
+                        "${{ secrets." + prefix + "_PRIVATE_KEY }}"
+                    )
+                with self.assertRaises(self.validator.ContractError):
+                    self.validate(name, workflow)
+                other = next(role for role in roles if role[0] != name)
+                with mock.patch.dict(
+                    contracts, {name: mock.Mock(return_value=expected)}
+                ):
+                    self.validate(name, workflow)
+                    for key, value in (
+                        ("private-key", ""),
+                        ("private-key", "${{ secrets." + other[3] + "_PRIVATE_KEY }}"),
+                        ("client-id", "${{ vars." + other[3] + "_CLIENT_ID }}"),
+                        ("private-key", "${{ secrets.AGENT_RULES_APP_PRIVATE_KEY }}"),
+                        ("repositories", "another-repository"),
+                        ("permission-administration", "write"),
+                    ):
+                        changed = copy.deepcopy(workflow)
+                        job = changed["jobs"][job_id]
+                        job["steps"][-2]["with"][key] = value
+                        with (
+                            self.subTest(key=key),
+                            self.assertRaises(self.validator.ContractError),
+                        ):
+                            self.validate(name, changed)
+                    for boundary in ("environment", "ref", "precheck"):
+                        changed = copy.deepcopy(workflow)
+                        job = changed["jobs"][job_id]
+                        if boundary == "environment":
+                            job[boundary] = other[2]
+                        elif boundary == "ref":
+                            job["steps"][0]["with"]["ref"] = "main"
+                        else:
+                            del job["steps"][-3]
+                        with (
+                            self.subTest(boundary=boundary),
+                            self.assertRaises(self.validator.ContractError),
+                        ):
+                            self.validate(name, changed)
+                self.validate(name, self.read_workflow(name))
+
     def test_embedded_python_normalization_is_version_independent(self):
         script = (
             "python - <<'PY'\n"

@@ -84,13 +84,12 @@ npm ci --ignore-scripts --prefix tools/quality
 gh auth status
 ```
 
-The repository must provide the existing App configuration used by the
-workflow:
-
-- repository variable `AGENT_RULES_APP_CLIENT_ID`;
-- repository secret `AGENT_RULES_APP_PRIVATE_KEY`.
-
-Do not place either value in a message file, event file, command, or log.
+The distributed `agent-rules-update.yml` and `guarded-pull-request-merge.yml`
+currently share the repository variable `AGENT_RULES_APP_CLIENT_ID` and secret
+`AGENT_RULES_APP_PRIVATE_KEY`. Granting this App an update exception also gives
+the proposal workflow that authority. Keep new enforcement inactive until the
+[separate Apps](#prepare-separate-github-apps) are deployed and verified.
+Never put credentials in a message, event file, command, or log.
 
 ## Message contract
 
@@ -188,6 +187,84 @@ and merge-queue state. An unavailable read, changed base or head, active
 auto-merge or queue state, or a conflicting merged message returns status `3`
 with the request UUID.
 
+## Prepare separate GitHub Apps
+
+This is a proposed migration. It requires separate approval for workflow
+publication, GitHub configuration and activation in each repository. Adding
+these settings alone leaves the distributed workflows on the shared identity.
+
+### Target identities
+
+- The proposal App pushes `automation/agent-rules-update` and opens or updates
+  its pull request. Only the `publish` job of `agent-rules-update.yml` uses the
+  `agent-rules-proposal` environment, `vars.AGENT_RULES_PROPOSAL_APP_CLIENT_ID`
+  and `secrets.AGENT_RULES_PROPOSAL_APP_PRIVATE_KEY`. It has no bypass.
+- The merge App executes the validated squash request. Only the `guarded-merge`
+  job of `guarded-pull-request-merge.yml` uses the `guarded-merge` environment,
+  `vars.GUARDED_MERGE_APP_CLIENT_ID` and `secrets.GUARDED_MERGE_APP_PRIVATE_KEY`.
+  Its numeric App ID is the sole bypass actor on the separate update-only
+  ruleset. Neither App may bypass required checks or reviews. Preserve the
+  expected check provider's `integration_id`.
+
+### Transition procedure
+
+1. Record both current workflow revisions, enabled automations, the installed
+   App ID, repository settings and complete administrative ruleset responses.
+   Identify the last verified merge-only configuration, if one exists.
+   Pause proposal runs and drain outstanding requests before the switch.
+2. Register two distinct Apps with independent client IDs and signing keys.
+   Install each only on the target repository. Limit each installation token
+   to that repository and the existing `contents: write` and
+   `pull-requests: write` permissions. Keep `GITHUB_TOKEN` read-only.
+3. Configure both [protected environments][environments] before deploying the
+   workflow changes. Scope each variable and private key to its environment.
+   Remove any repository or organization fallback for those names. An
+   environment name alone proves no restriction. Verify the effective ref
+   policies and require independent approval of the expected workflow, job
+   and revision before releasing its key. Prevent self-approval and bypass
+   of the protection rules. If the repository cannot enforce this separation,
+   keep activation paused.
+4. Allow the merge dispatch only from the trusted default branch. For
+   proposals, test the default branch for scheduled and manual runs and the
+   authorized release tags for published releases. The deployment ref comes
+   from the triggering event even when checkout uses a different trusted SHA.
+   Reject unreviewed workflows and refs requesting either environment.
+5. Review the paired workflow and audit contract changes together. Keep
+   activation and external synchronization outside both environments. Verify
+   the sealed transfer before minting the proposal token. Keep the read-only
+   merge pass before token creation and the full revalidation afterwards.
+   Reject missing, crossed or shared credentials without a legacy fallback.
+   Test the migration and recovery in a disposable repository first.
+6. Publish the reviewed change through the existing protected process.
+   Confirm the final transition request has completed, pause new requests
+   and account for queued runs and outstanding installation tokens. Retire
+   access through the shared key, including older workflow revisions.
+   For an existing update-only ruleset, replace the sole bypass actor in
+   one change. Never add a second actor or disable the rule during handover.
+   For first activation, follow the procedure below.
+7. With disposable pull requests, prove that the proposal App can publish
+   but cannot update the default branch. Prove that a missing or failed
+   required check blocks both Apps, and only the merge App can complete
+   the guarded squash after all checks pass. Record the two App IDs, job
+   identities, run IDs, check results, ruleset evidence and merge SHA.
+   Resume only the previously authorized automations.
+
+### Rollback
+
+Before handover, stop the transition and leave the existing protections
+intact. After handover, pause both workflows, reconcile any in-flight
+dispatch by UUID and inspect the actual merge state before retrying.
+Revoke access for the affected identity. If a verified merge-only fallback
+exists, restore its credentials in `guarded-merge` and replace the update-only
+exception with that App's numeric ID in one change. Keep proposals suspended
+until their separate access is verified. Repeat the administrative audit and
+disposable checks before resuming. If no verified fallback exists, leave
+merges blocked.
+Never restore a shared key, relax checks or undo an already confirmed merge
+as part of credential recovery.
+
+[environments]: https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments
+
 ## Activate enforcement separately
 
 Adding these files does not activate repository enforcement. A separately
@@ -202,10 +279,10 @@ the following steps for each target repository:
 3. Set `automations.guardedMerge` to `true` in `.starter-kit-project.json` on
    the default branch, then create a distinct default-branch ruleset that
    enables only the GitHub `Restrict updates` rule and grants bypass only to
-   the configured App, with `always` mode and fetch-and-merge disabled. Use the
+   the merge App, with `always` mode and fetch-and-merge disabled. Use the
    numeric App ID from its owner settings, not its client ID or bot account ID.
 4. Keep the default branch's existing protections without a bypass actor for
-   the App, so it remains subject to required checks and review controls.
+   either App, so both remain subject to required checks and review controls.
 5. Disable repository auto-merge and ensure that no repository or organization
    ruleset applying to the default branch enables a merge queue. GitHub CLI can
    otherwise implicitly enable auto-merge or enqueue a pull request, as
@@ -214,11 +291,11 @@ the following steps for each target repository:
    leaving squash merge as the supported method.
 7. Use administrative credentials to inspect every applicable ruleset and its
    complete bypass list. The distinct update-only ruleset must have exactly the
-   configured App as its sole bypass; ordinary protections must have no App
+   merge App as its sole bypass. Ordinary protections must have no App
    bypass. Record the full responses. Repeat this audit after governance changes;
    the limited workflow tokens cannot prove the bypass configuration each time.
 8. Open a disposable pull request and prove that a manual merge is blocked,
-   while the App path succeeds only after the required checks pass.
+   while the merge App succeeds only after the required checks pass.
 
 Record the ruleset identities, App identity, repository settings, disposable
 pull request, required-check run, guarded workflow run, and merge commit as the
