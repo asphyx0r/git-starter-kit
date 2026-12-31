@@ -828,6 +828,29 @@ print(upgrade.VERSION)
             for public_name in public_names:
                 self.assertIn(public_name, module.__all__)
 
+    def test_plan_rejects_subdirectory_even_with_valid_starter_files(self):
+        target = self.create_target()
+        nested = target / "nested"
+        nested.mkdir()
+        for path, content in self.base_files.items():
+            (nested / path).write_bytes(content)
+
+        for directory in (nested, target / ".git"):
+            with self.subTest(directory=directory):
+                with self.assertRaisesRegex(UPGRADE.UpgradeError, "Git worktree root"):
+                    self.load_plan(directory)
+
+    def test_plan_accepts_main_and_linked_worktree_roots(self):
+        target = self.create_target("dépôt principal")
+        linked = self.root / "linked worktree"
+        self.run_git(target, "worktree", "add", "--detach", str(linked), "HEAD")
+
+        for root in (target, linked):
+            with self.subTest(root=root):
+                _, _, plan = self.load_plan(root)
+                self.assertTrue(plan["applicable"])
+                self.assertEqual(plan["target"], str(root))
+
     def test_build_plan_and_apply_preserve_local_repository_files(self):
         local_provenance = json.loads(self.base_provenance)
         local_provenance["agentRules"]["ref"] = "v1.0.1-local"

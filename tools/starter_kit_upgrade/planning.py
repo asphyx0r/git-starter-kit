@@ -222,8 +222,11 @@ def evaluate_target(
         journal.write("INFO", "target-analysis", f"TARGET={root}")
     if not root.is_dir():
         raise UpgradeError(f"Target directory does not exist: {root}")
-    if run_git(root, "rev-parse", "--show-toplevel").returncode != 0:
+    location = run_git(root, "rev-parse", "--is-inside-work-tree", "--show-prefix")
+    if location.returncode != 0:
         raise UpgradeError(f"Target is not a Git repository: {root}")
+    if location.stdout.splitlines() != ["true", ""]:
+        raise UpgradeError(f"Target must be a Git worktree root: {root}")
 
     provenance_path = target_path(root, PROVENANCE_PATH)
     provenance_status = "invalid"
