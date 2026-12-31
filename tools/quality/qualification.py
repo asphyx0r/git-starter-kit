@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 import hashlib
 import importlib.util
@@ -17,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any, BinaryIO
 from urllib.parse import urlencode
 import zipfile
@@ -129,10 +132,22 @@ def mapping(value: Any, label: str) -> dict[str, Any]:
     return value
 
 
-def digest(path: Path) -> str:
+def _require_input(path: Path) -> None:
     if not path.is_file() or any(part.is_symlink() for part in (path, *path.parents)):
         raise ValueError(f"missing or linked input: {path}")
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def digest(path: Path) -> str:
+    _require_input(path)
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _check_artifact_size(artifact: dict) -> None:
+    if "size_in_bytes" in artifact:
+        size = artifact["size_in_bytes"]
+        if type(size) is not int or not 0 < size <= ARCHIVE_LIMIT:
+            raise ValueError("invalid or oversized artifact archive")
 
 
 def stamp(value: str) -> datetime:
@@ -257,6 +272,7 @@ def resolve(
         if len(matching) != 1:
             raise ValueError("missing or ambiguous qualification artifact")
         artifact = matching[0]
+        _check_artifact_size(artifact)
         if not (
             artifact["expired"] is False
             and type(artifact["id"]) is int
@@ -390,6 +406,23 @@ def validate_pair(
             raise ValueError(message)
 
 
+@contextmanager
+def _packet_directory(parent: Path) -> Iterator[Path]:
+    directory = tempfile.TemporaryDirectory(dir=parent)
+    try:
+        yield Path(directory.name)
+    finally:
+        # Windows can briefly retain delete-pending entries after a rename.
+        for attempt in range(3):
+            try:
+                directory.cleanup()
+                break
+            except OSError as error:
+                if getattr(error, "winerror", None) != 145 or attempt == 2:
+                    raise
+                time.sleep(0.01)
+
+
 def verify(
     root: Path,
     context: dict,
@@ -438,6 +471,7 @@ def verify(
             ),
             "artifact",
         )
+        _check_artifact_size(artifact)
         if artifact.get("expired") is not False or any(
             artifact.get(k) != v for k, v in candidate["artifact"].items()
         ):
@@ -447,8 +481,7 @@ def verify(
             artifact["digest"],
             api=api,
         )
-        with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
-            unpacked = Path(temporary)
+        with _packet_directory(destination.parent) as unpacked:
             with archive, zipfile.ZipFile(archive) as zipped:
                 members = zipped.infolist()
                 files = [member for member in members if not member.is_dir()]
@@ -495,6 +528,42 @@ def verify(
         return full(str(error))
 
 
+def _stage_measurements(source: Path, staging: Path) -> tuple[dict[str, str], int]:
+    """Hash and bound the same bytes that will be validated and published."""
+    remaining = ARCHIVE_LIMIT
+    hashes = {}
+    for name in sorted(PACKET_FILES):
+        path = source / name
+        _require_input(path)
+        if path.stat().st_size > remaining:
+            raise ValueError(f"qualification size limit exceeded by {name}")
+        target = staging / name
+        target.parent.mkdir(exist_ok=True)
+        checksum = hashlib.sha256()
+        with path.open("rb") as stream, target.open("xb") as output:
+            while chunk := stream.read(min(64 * 1024, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError(f"qualification size limit exceeded by {name}")
+                checksum.update(chunk)
+                output.write(chunk)
+        hashes[name] = checksum.hexdigest()
+    return hashes, remaining
+
+
+def _check_upload_size(directory: Path) -> None:
+    """Model the uploader's DEFLATE ZIP before making the packet visible."""
+    members = PACKET_FILES | {"packet.json", "linux/", "windows/"}
+    with tempfile.TemporaryFile(dir=directory.parent) as stream:
+        with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name in sorted(members):
+                archive.write(directory / name, name)
+        # A streamed ZIP may carry ZIP64 end records and per-entry descriptors.
+        streaming_overhead = 76 + 24 * len(members)
+        if stream.tell() + streaming_overhead > ARCHIVE_LIMIT:
+            raise ValueError("qualification archive exceeds size limit")
+
+
 def seal(
     root: Path,
     context: dict,
@@ -536,23 +605,31 @@ def seal(
             "workflow": WORKFLOW,
         }
         inputs = trusted_inputs(root, default, api)
-        validate_pair(root, measurements, producer, fresh, context)
-        packet = {
-            "schema": 1,
-            "producer": producer,
-            "inputs": inputs,
-            "files": {
-                name: digest(measurements / name) for name in sorted(PACKET_FILES)
-            },
-        }
-        destination.mkdir(parents=True, exist_ok=False)
-        for name in PACKET_FILES:
-            target = destination / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(measurements / name, target)
-        (destination / "packet.json").write_text(
-            json.dumps(packet, sort_keys=True) + "\n", encoding="utf-8"
-        )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with _packet_directory(destination.parent) as staging:
+            hashes, remaining = _stage_measurements(measurements, staging)
+            packet = {
+                "schema": 1,
+                "producer": producer,
+                "inputs": inputs,
+                "files": hashes,
+            }
+            metadata = (json.dumps(packet, sort_keys=True) + "\n").encode("utf-8")
+            if len(metadata) > remaining:
+                raise ValueError("qualification size limit exceeded by packet.json")
+            validate_pair(root, staging, producer, fresh, context)
+            # Keep recomputed reports outside the original two OS measurements.
+            sealed = staging / "packet"
+            sealed.mkdir()
+            for platform in ("linux", "windows"):
+                (staging / platform).rename(sealed / platform)
+            (sealed / "packet.json").write_bytes(metadata)
+            _check_upload_size(sealed)
+            if destination.exists() or destination.is_symlink():
+                raise FileExistsError(
+                    f"qualification destination exists: {destination}"
+                )
+            sealed.rename(destination)
         return {"sealed": True, "reason": "full producer pair sealed"}
     except (
         OSError,

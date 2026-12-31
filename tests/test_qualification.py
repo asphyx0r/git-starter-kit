@@ -99,6 +99,14 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(candidate["artifact"]["id"], 71)
         self.assertEqual(candidate["producer"]["created_at"], self.run["created_at"])
 
+    def test_artifact_size_checked_before_download_when_available(self):
+        self.artifact["size_in_bytes"] = self.q.ARCHIVE_LIMIT
+        self.assertIn("producer", self.resolve())
+        for size in (self.q.ARCHIVE_LIMIT + 1, 0, True, "123"):
+            with self.subTest(size=size):
+                self.artifact["size_in_bytes"] = size
+                self.assertEqual(self.resolve()["decision"], "full")
+
     def test_malformed_full_candidate_still_selects_common_full(self):
         result = self.q.verify(
             self.root,
@@ -568,7 +576,7 @@ class QualificationPacketTests(unittest.TestCase):
             return self.archive_bytes
         self.fail(endpoint)
 
-    def archive(self, *, rehash=False):
+    def archive(self, *, rehash=False, compression=zipfile.ZIP_STORED):
         if rehash:
             packet = self.q.load(self.packet / "packet.json")
             packet["files"] = {
@@ -577,7 +585,7 @@ class QualificationPacketTests(unittest.TestCase):
             }
             (self.packet / "packet.json").write_text(json.dumps(packet))
         output = io.BytesIO()
-        with zipfile.ZipFile(output, "w") as zipped:
+        with zipfile.ZipFile(output, "w", compression=compression) as zipped:
             for path in self.packet.rglob("*"):
                 if path.is_file():
                     zipped.write(path, path.relative_to(self.packet).as_posix())
@@ -597,6 +605,121 @@ class QualificationPacketTests(unittest.TestCase):
             api=self.api,
             now=NOW,
         )
+
+    def reseal(self, destination):
+        fresh = self.root / "producer-fresh"
+        fresh.mkdir(exist_ok=True)
+        for platform in ("linux", "windows"):
+            (fresh / f"{platform}.json").write_bytes(
+                (self.packet / platform / "environment-before.json").read_bytes()
+            )
+        return self.q.seal(
+            self.root,
+            {**self.context, "ref": "refs/heads/main", "run": "40", "attempt": "2"},
+            self.measurements,
+            fresh,
+            destination,
+            api=self.api,
+        )
+
+    def test_seal_retries_only_transient_windows_cleanup(self):
+        for code, failures, attempts, sealed in (
+            (145, 1, 2, True),
+            (145, 3, 3, False),
+            (5, 1, 1, False),
+        ):
+            with self.subTest(code=code, failures=failures):
+                directory = tempfile.TemporaryDirectory(dir=self.root)
+                self.addCleanup(directory.cleanup)
+                error = OSError("pending deletion")
+                error.winerror = code
+                with (
+                    mock.patch.object(
+                        self.q.tempfile, "TemporaryDirectory", return_value=directory
+                    ),
+                    mock.patch.object(
+                        directory,
+                        "cleanup",
+                        wraps=directory.cleanup,
+                        side_effect=[error] * failures + [mock.DEFAULT],
+                    ) as cleanup,
+                ):
+                    result = self.reseal(self.root / f"seal-{code}-{failures}")
+                self.assertEqual(result["sealed"], sealed, result)
+                self.assertEqual(cleanup.call_count, attempts)
+                if sealed:
+                    self.assertFalse(Path(directory.name).exists())
+                else:
+                    self.assertIn("pending deletion", result["reason"])
+
+    def test_exact_expanded_limit_including_packet_can_be_reused(self):
+        limit = sum(p.stat().st_size for p in self.packet.rglob("*") if p.is_file())
+        target = self.root / "exact"
+        with mock.patch.object(self.q, "ARCHIVE_LIMIT", limit):
+            result = self.reseal(target)
+            self.assertTrue(result["sealed"], result)
+            self.packet = target
+            self.archive(compression=zipfile.ZIP_DEFLATED)
+            self.assertLess(len(self.archive_bytes), limit)
+            self.assertEqual(self.verify()["decision"], "reuse")
+
+    def test_packet_metadata_counts_towards_the_limit(self):
+        data_size = sum(
+            (self.packet / name).stat().st_size for name in self.q.PACKET_FILES
+        )
+        metadata_size = (self.packet / "packet.json").stat().st_size
+        for limit in (data_size, data_size + metadata_size - 1):
+            with (
+                self.subTest(limit=limit),
+                mock.patch.object(self.q, "ARCHIVE_LIMIT", limit),
+            ):
+                target = self.root / str(limit)
+                result = self.reseal(target)
+                self.assertFalse(result["sealed"], result)
+                self.assertIn("size limit", result["reason"])
+                self.assertFalse(target.exists())
+
+    def test_oversized_log_rejected_before_measurement_validation(self):
+        target = self.root / "oversized"
+        limit = 256 * 1024
+        (self.measurements / "linux/shell.log").write_bytes(b"x" * (limit + 1))
+        with (
+            mock.patch.object(self.q, "ARCHIVE_LIMIT", limit),
+            mock.patch.object(self.q, "validate_pair") as validate,
+        ):
+            result = self.reseal(target)
+        self.assertFalse(result["sealed"], result)
+        self.assertIn("size limit", result["reason"])
+        validate.assert_not_called()
+        self.assertFalse(target.exists())
+
+    def test_zip_overhead_can_exceed_limit_even_for_small_files(self):
+        for name in self.q.PACKET_FILES:
+            (self.measurements / name).write_bytes(b"x")
+        target = self.root / "small"
+        limit = len(self.q.PACKET_FILES) + (self.packet / "packet.json").stat().st_size
+        with (
+            mock.patch.object(self.q, "ARCHIVE_LIMIT", limit),
+            mock.patch.object(self.q, "validate_pair"),
+        ):
+            result = self.reseal(target)
+        self.assertFalse(result["sealed"], result)
+        self.assertIn("archive", result["reason"])
+        self.assertFalse(target.exists())
+
+    def test_failed_zip_measurement_leaves_no_partial_packet(self):
+        destination = self.root / "output" / "packet"
+        with mock.patch.object(zipfile.ZipFile, "write", side_effect=OSError("full")):
+            result = self.reseal(destination)
+        self.assertEqual(result, {"sealed": False, "reason": "full"})
+        self.assertEqual(list(destination.parent.iterdir()), [])
+
+    def test_reseal_preserves_an_existing_empty_destination(self):
+        destination = self.root / "existing"
+        destination.mkdir()
+        result = self.reseal(destination)
+        self.assertFalse(result["sealed"], result)
+        self.assertEqual(list(destination.iterdir()), [])
 
     def test_roundtrip_reuses_complete_original_pair_without_refresh(self):
         before = {
