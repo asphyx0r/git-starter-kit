@@ -186,9 +186,47 @@ class LocalInstallerTests(unittest.TestCase):
             opener.assert_not_called()
             probe.assert_called_once()
             digest.assert_called_once()
-            self.assertFalse(digest.call_args.args[0].is_relative_to(cache))
+            self.assertFalse(
+                digest.call_args.args[0].resolve().is_relative_to(cache.resolve())
+            )
             self.assertEqual((root / "warm/bin/shfmt").read_bytes(), payload)
             self.assertEqual(entry.read_bytes(), payload)
+
+    @unittest.skipUnless(os.name == "nt", "Windows short paths are required")
+    def test_archive_cache_handles_short_runner_paths(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="runner directory ") as temporary:
+            root = Path(temporary).resolve()
+            api = ctypes.WinDLL("kernel32", use_last_error=True)
+            api.GetShortPathNameW.argtypes = [
+                ctypes.c_wchar_p,
+                ctypes.c_wchar_p,
+                ctypes.c_uint32,
+            ]
+            buffer = ctypes.create_unicode_buffer(32768)
+            size = api.GetShortPathNameW(str(root), buffer, len(buffer))
+            self.assertTrue(0 < size < len(buffer))
+            alias = Path(buffer.value)
+            if alias == root:
+                self.skipTest("The fixture volume does not provide a short alias")
+            self.assertTrue(alias.samefile(root))
+            self.install(
+                root / "cold",
+                local=False,
+                runner_temp=root,
+                archive_cache=alias / "cache",
+            )
+            self.install(
+                root / "warm",
+                local=False,
+                runner_temp=alias,
+                archive_cache=root / "cache",
+                open_url=mock.Mock(side_effect=AssertionError("unexpected download")),
+            )
+            self.assertIsNone(
+                self.installer._archive_cache_entry(
+                    alias, "asset", root / "tools", None
+                )
+            )
 
     def test_archive_cache_invalid_entries_are_never_replaced(self) -> None:
         for defect in ("altered", "directory", "hardlink", "oversize", "reparse"):

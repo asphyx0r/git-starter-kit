@@ -1127,8 +1127,11 @@ print(upgrade.VERSION)
         ):
             UPGRADE.build_upgrade(arguments, mock.Mock())
         self.assertCountEqual(
-            [call.args[0] for call in digest.call_args_list],
-            [self.base_package, self.new_package, arguments.output],
+            [call.args[0].resolve(strict=True) for call in digest.call_args_list],
+            [
+                path.resolve(strict=True)
+                for path in (self.base_package, self.new_package, arguments.output)
+            ],
         )
         self.assertEqual(
             UPGRADE.read_archive(arguments.output),

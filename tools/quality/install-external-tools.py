@@ -1006,21 +1006,24 @@ def _archive_cache_entry(
     if directory is None:
         return None
     try:
-        root = directory.absolute()
+        raw_root = directory.absolute()
+        if runner_temp is not None and not raw_root.is_relative_to(runner_temp.anchor):
+            return None
+        for part in raw_root.parts[1:]:
+            _normalized_member_name(part)
+            if any(ord(character) < 32 for character in part):
+                return None
+        if any(_is_link(component) for component in _path_chain(raw_root / name)):
+            return None
+        # Reject links before expanding Windows short names for containment checks.
+        root = raw_root.resolve(strict=False)
         if runner_temp is not None and (
             root == runner_temp or not root.is_relative_to(runner_temp)
         ):
             return None
         if root.is_relative_to(install_root) or install_root.is_relative_to(root):
             return None
-        for part in root.parts[1:]:
-            _normalized_member_name(part)
-            if any(ord(character) < 32 for character in part):
-                return None
-        entry = root / name
-        if any(_is_link(component) for component in _path_chain(entry)):
-            return None
-        return entry
+        return root / name
     except (InstallerError, OSError, ValueError):
         return None
 
