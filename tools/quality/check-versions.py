@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import importlib.util
 import importlib.metadata
 import json
@@ -14,7 +15,6 @@ import sys
 import tomllib
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
-from urllib.parse import urlparse
 
 
 _PROCESS_SPEC = importlib.util.spec_from_file_location(
@@ -76,9 +76,18 @@ def load_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def parse_requirements(path: Path) -> dict[str, str]:
-    """Parse exact top-level requirement declarations."""
-    declarations: dict[str, str] = {}
+class RequirementPin(NamedTuple):
+    """Keep the original extras and all accepted artifacts for a pinned version."""
+
+    name: str
+    version: str
+    hashes: set[str]
+
+
+def parse_requirement_pins(path: Path) -> dict[str, RequirementPin]:
+    """Parse exact pins, attaching each validated hash to its requirement."""
+    declarations: dict[str, RequirementPin] = {}
+    hashes: set[str] = set()
     continued_line = 0
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         stripped = re.split(r"\s+#", line.strip(), maxsplit=1)[0].rstrip()
@@ -90,6 +99,7 @@ def parse_requirements(path: Path) -> dict[str, str]:
                 raise ValueError(
                     f"{path.name}:{number}: expected a SHA256 hash continuation"
                 )
+            hashes.add(content.removeprefix("--hash=sha256:").lower())
             continued_line = number if stripped.endswith("\\") else 0
             continue
         match = REQUIREMENT_PATTERN.fullmatch(content)
@@ -98,11 +108,19 @@ def parse_requirements(path: Path) -> dict[str, str]:
         name = normalize_name(match.group("name"))
         if name in declarations:
             raise ValueError(f"{path.name}:{number}: duplicate requirement {name}")
-        declarations[name] = match.group("version")
+        hashes = set()
+        declarations[name] = RequirementPin(
+            match.group("name"), match.group("version"), hashes
+        )
         continued_line = number if stripped.endswith("\\") else 0
     if continued_line:
         raise ValueError(f"{path.name}:{continued_line}: incomplete hash continuation")
     return declarations
+
+
+def parse_requirements(path: Path) -> dict[str, str]:
+    """Return exact top-level versions by normalized distribution name."""
+    return {name: pin.version for name, pin in parse_requirement_pins(path).items()}
 
 
 def parse_direct_requirements(path: Path) -> dict[str, str]:
@@ -124,23 +142,32 @@ def parse_direct_requirements(path: Path) -> dict[str, str]:
     return declarations
 
 
-def requirement_blocks(path: Path) -> list[str]:
-    """Return logical requirement blocks from a pip-compile lock."""
-    blocks: list[str] = []
-    current: list[str] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if not line.startswith((" ", "\t")):
-            if current:
-                blocks.append("\n".join(current))
-            current = [stripped]
-        else:
-            current.append(stripped)
-    if current:
-        blocks.append("\n".join(current))
-    return blocks
+def check_release_lock(
+    tools_root: Path, locked: dict[str, RequirementPin]
+) -> list[str]:
+    """Require the source release lock to use the same pinned artifacts."""
+    release = tools_root / "release-artifacts-requirements.txt"
+    if not release.is_file():
+        markers = ("build-release-package.ps1", "starter-kit-manifest.py")
+        if any((tools_root / marker).is_file() for marker in markers):
+            return [f"{release.name}: required for source releases"]
+        return []
+    pins = parse_requirement_pins(release)
+    errors = []
+    if "jsonschema" not in pins or pins["jsonschema"].name != "jsonschema[format]":
+        errors.append(f"{release.name}: expected jsonschema[format]")
+    for name, pin in pins.items():
+        if name not in locked:
+            errors.append(f"{release.name}: {name} missing from requirements.lock")
+        elif locked[name].version != pin.version:
+            errors.append(
+                f"{release.name}: {name} version differs from requirements.lock"
+            )
+        elif locked[name].hashes != pin.hashes:
+            errors.append(
+                f"{release.name}: {name} hashes differ from requirements.lock"
+            )
+    return errors
 
 
 def compare_versions(
@@ -169,6 +196,19 @@ def compare_versions(
     return errors
 
 
+def compare_npm_versions(
+    expected: dict[str, str], actual: object, declaration: str
+) -> list[str]:
+    """Compare exact npm names without Python distribution name normalization."""
+    if not isinstance(actual, dict):
+        return [f"{declaration}: expected a version map"]
+    return [
+        f"{declaration}: {name} expected {expected.get(name)}, found {actual.get(name)}"
+        for name in sorted(expected.keys() | actual.keys())
+        if name not in expected or expected[name] != actual.get(name)
+    ]
+
+
 def validate_registry(quality_root: Path, registry: dict[str, Any]) -> list[str]:
     """Validate the shared external-tool registry without installing tools."""
     installer_path = quality_root / "install-external-tools.py"
@@ -184,6 +224,20 @@ def validate_registry(quality_root: Path, registry: dict[str, Any]) -> list[str]
     except installer.InstallerError as error:
         return [f"versions.json: {error}"]
     return []
+
+
+def valid_npm_integrity(value: object) -> bool:
+    """Require one canonical Base64-encoded SHA-512 digest."""
+    if not isinstance(value, str) or not value.startswith("sha512-"):
+        return False
+    encoded = value.removeprefix("sha512-")
+    if len(encoded) != 88:
+        return False
+    try:
+        digest = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return False
+    return len(digest) == 64 and base64.b64encode(digest).decode("ascii") == encoded
 
 
 def check_declarations(quality_root: Path) -> list[str]:
@@ -213,78 +267,110 @@ def check_declarations(quality_root: Path) -> list[str]:
     for policy_name in ("npmIgnoreScripts", "pythonRequireHashes"):
         if policies.get(policy_name) is not True:
             errors.append(f"versions.json: policy {policy_name} must be true")
-    lock_path = quality_root / "requirements.lock"
+    python_pins = parse_requirement_pins(quality_root / "requirements.lock")
     errors.extend(
         compare_versions(
             registry["python"],
-            parse_requirements(lock_path),
+            {name: pin.version for name, pin in python_pins.items()},
             "requirements.lock",
             allow_extra=True,
         )
     )
-    for block in requirement_blocks(lock_path):
-        if (
-            policies.get("pythonRequireHashes") is True
-            and "--hash=sha256:" not in block
-        ):
-            errors.append(f"requirements.lock: unhashed block: {block.splitlines()[0]}")
+    for pin in python_pins.values():
+        if not pin.hashes:
+            errors.append(
+                f"requirements.lock: unhashed block: {pin.name}=={pin.version}"
+            )
+    errors.extend(check_release_lock(quality_root.parent, python_pins))
 
     package = load_json(quality_root / "package.json")
     package_lock = load_json(quality_root / "package-lock.json")
     expected_node = registry["node"]
     expected_overrides = registry.get("nodeOverrides", {})
-    if package.get("overrides", {}) != expected_overrides:
-        errors.append("package.json: overrides differ from versions.json")
+    errors.extend(
+        compare_npm_versions(
+            expected_overrides,
+            package.get("overrides", {}),
+            "package.json: overrides differ from versions.json",
+        )
+    )
     expected_engine = {"node": f">={policies['nodeMinimum']}"}
     if package.get("engines") != expected_engine:
         errors.append(f"package.json: node engine expected >={policies['nodeMinimum']}")
-    package_dependencies = package.get("devDependencies", {})
-    errors.extend(compare_versions(expected_node, package_dependencies, "package.json"))
-    lock_root = package_lock.get("packages", {}).get("", {})
+    errors.extend(
+        compare_npm_versions(
+            expected_node,
+            package.get("devDependencies", {}),
+            "package.json: devDependencies differ from versions.json",
+        )
+    )
+    lock_packages = package_lock.get("packages")
+    if not isinstance(lock_packages, dict):
+        return [*errors, "package-lock.json: packages must be an object"]
+    for package_path, record in lock_packages.items():
+        if not isinstance(record, dict):
+            return [
+                *errors,
+                f"package-lock.json: {package_path or 'root'} must be an object",
+            ]
+    lock_root = lock_packages.get("", {})
     if lock_root.get("engines") != expected_engine:
         errors.append(
             f"package-lock.json: node engine expected >={policies['nodeMinimum']}"
         )
-    if lock_root.get("devDependencies") != expected_node:
-        errors.append("package-lock.json: root dependencies differ from versions.json")
-    lock_packages = package_lock.get("packages", {})
+    errors.extend(
+        compare_npm_versions(
+            expected_node,
+            lock_root.get("devDependencies", {}),
+            "package-lock.json: root dependencies differ from versions.json",
+        )
+    )
     for name, version in expected_overrides.items():
         occurrences = [
-            record
-            for path, record in lock_packages.items()
+            path
+            for path in lock_packages
             if path == f"node_modules/{name}" or path.endswith(f"/node_modules/{name}")
         ]
-        if not occurrences or any(
-            record.get("version") != version for record in occurrences
-        ):
-            errors.append(f"package-lock.json: {name} override expected {version}")
+        if not occurrences:
+            errors.append(
+                f"package-lock.json: {name} override expected {version}, "
+                "found no locked occurrence (versions.json)"
+            )
+        for path in occurrences:
+            actual_version = lock_packages[path].get("version")
+            if actual_version != version:
+                errors.append(
+                    f"package-lock.json: {name} override expected {version}, "
+                    f"found {actual_version} at {path} (versions.json)"
+                )
     for name, expected_version in expected_node.items():
         locked = lock_packages.get(f"node_modules/{name}", {})
         actual_version = locked.get("version")
         if actual_version != expected_version:
             errors.append(
                 f"package-lock.json: {name} expected {expected_version}, "
-                f"found {actual_version}"
+                f"found {actual_version} at node_modules/{name} (versions.json)"
             )
-        if "integrity" not in locked:
-            errors.append(f"package-lock.json: {name} has no integrity digest")
     for package_path, locked in lock_packages.items():
         if not package_path:
             continue
         package_name = package_path.removeprefix("node_modules/")
         if not locked.get("version"):
             errors.append(f"package-lock.json: {package_name} has no version")
-        if not locked.get("integrity"):
-            errors.append(f"package-lock.json: {package_name} has no integrity digest")
+        if "integrity" not in locked:
+            errors.append(f"package-lock.json: {package_path} has no integrity digest")
+        elif not valid_npm_integrity(locked["integrity"]):
+            errors.append(
+                f"package-lock.json: {package_path} has invalid SHA-512 integrity digest"
+            )
         resolved = locked.get("resolved")
-        parsed = urlparse(resolved) if isinstance(resolved, str) else None
-        if (
-            parsed is None
-            or parsed.scheme != "https"
-            or parsed.netloc != "registry.npmjs.org"
+        if not isinstance(resolved, str) or not re.fullmatch(
+            r"https://registry\.npmjs\.org/(?:@[\w.-]+/)?[\w.-]+/-/[\w.+-]+\.tgz",
+            resolved,
+            re.ASCII,
         ):
             errors.append(
-                f"package-lock.json: {package_name} has non-registry resolved URL"
+                f"package-lock.json: {package_path} has non-registry resolved URL"
             )
         if policies.get("npmIgnoreScripts") is True and "hasInstallScript" in locked:
             errors.append(f"package-lock.json: {package_name} hasInstallScript")

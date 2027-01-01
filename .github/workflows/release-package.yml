@@ -38,39 +38,6 @@ jobs:
       toolkit_sha256: ${{ steps.seal.outputs.toolkit_sha256 }}
 
     steps:
-      - name: Checkout release tag
-        # actions/checkout@v7.0.1
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
-
-      - name: Set up Python
-        # actions/setup-python@v7.0.0
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
-        with:
-          python-version: "3.11"
-          cache: pip
-          cache-dependency-path: tools/quality/requirements.lock
-
-      - name: Set up Node.js
-        # actions/setup-node@v7.1.0
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: "24.20.0"
-          cache: npm
-          cache-dependency-path: |
-            tools/quality/package-lock.json
-            tools/quality/versions.json
-
-      - name: Install locked quality dependencies
-        shell: bash
-        run: |
-          python -m pip install --disable-pip-version-check --no-input \
-            --require-hashes -r tools/quality/requirements.lock
-          npm ci --ignore-scripts --prefix tools/quality
-
       - name: Resolve release inputs
         id: refs
         shell: bash
@@ -79,13 +46,23 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_AGENT_RULES_REF: ${{ inputs.agent_rules_ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if [ "$EVENT_NAME" = "release" ]; then
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == release && "$GITHUB_REF" == "refs/tags/$RELEASE_TAG" ]]; then
             starter_ref="$RELEASE_TAG"
             agent_rules_ref="latest"
-          else
+          elif [[ "$EVENT_NAME" == workflow_dispatch && -n "$DEFAULT_BRANCH" &&
+            "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" &&
+            "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ && "$WORKFLOW_SHA" == "$GITHUB_SHA" ]]; then
             starter_ref="$INPUT_TAG"
             agent_rules_ref="$INPUT_AGENT_RULES_REF"
+          else
+            echo "Expected the published tag or a manual run from the default branch." >&2
+            exit 1
           fi
 
           # Keep this pattern aligned with repository-audit SemVer smoke tests.
@@ -115,11 +92,85 @@ jobs:
             exit 1
           fi
 
+          starter_sha="$GITHUB_SHA"
+          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+            ref="$(timeout 30s gh api "repos/$GH_REPO/git/ref/tags/$starter_ref" \
+              --jq '[.ref, .object.type, .object.sha] | @tsv')"
+            IFS=$'\t' read -r ref_name kind starter_sha <<<"$ref"
+            if [[ "$ref_name" != "refs/tags/$starter_ref" || ! "$starter_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Expected an exact release tag reference." >&2
+              exit 1
+            fi
+            if [[ "$kind" == tag ]]; then
+              tag_sha="$starter_sha"
+              object="$(timeout 30s gh api "repos/$GH_REPO/git/tags/$tag_sha" \
+                --jq '[.sha, .tag, .object.type, .object.sha] | @tsv')"
+              IFS=$'\t' read -r object_sha tag_name kind starter_sha <<<"$object"
+              if [[ "$object_sha" != "$tag_sha" || "$tag_name" != "$starter_ref" ]]; then
+                echo "Release tag object changed." >&2
+                exit 1
+              fi
+            fi
+            if [[ "$kind" != commit ]]; then
+              echo "Release tag must target a commit." >&2
+              exit 1
+            fi
+          fi
+          if [[ ! "$starter_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid release commit." >&2
+            exit 1
+          fi
           {
             echo "starter_ref=$starter_ref"
-            echo "starter_sha=$(git rev-parse HEAD)"
+            echo "starter_sha=$starter_sha"
             echo "agent_rules_ref=$agent_rules_ref"
           } >>"$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        # actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ steps.refs.outputs.starter_sha }}
+
+      - name: Verify checked out release tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.refs.outputs.starter_ref }}
+          RELEASE_SHA: ${{ steps.refs.outputs.starter_sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$(git rev-parse --verify HEAD)" != "$RELEASE_SHA" ||
+            "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" != "$RELEASE_SHA" ]]; then
+            echo "Checked out release tag or commit changed." >&2
+            exit 1
+          fi
+
+      - name: Set up Python
+        # actions/setup-python@v7.0.0
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: tools/quality/requirements.lock
+
+      - name: Set up Node.js
+        # actions/setup-node@v7.1.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24.20.0"
+          cache: npm
+          cache-dependency-path: |
+            tools/quality/package-lock.json
+            tools/quality/versions.json
+
+      - name: Install locked quality dependencies
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check --no-input \
+            --require-hashes -r tools/quality/requirements.lock
+          npm ci --ignore-scripts --prefix tools/quality
 
       - name: Build package
         id: package
@@ -295,18 +346,17 @@ jobs:
           for workflow in repository-audit.yml agent-rules-update.yml; do
             workflow_ids+=("$(timeout 30s gh api "repos/$GH_REPO/actions/workflows/$workflow" --jq '.id')")
           done
-          for workflow_id in "${workflow_ids[@]}"; do
-            remaining=$((deadline - SECONDS))
-            if ((remaining <= 0)); then
-              echo "Release checks exceeded the shared 30-minute deadline." >&2
-              exit 1
-            fi
-            python tools/verify-repository-audit-runs.py \
-              --repository "$GH_REPO" --workflow-id "$workflow_id" \
-              --event release --sha "$RELEASE_SHA" --ref "$RELEASE_TAG" \
-              --created-after "$published_at" --timeout-seconds "$remaining" \
-              --poll-seconds 5 --verbose
-          done
+          remaining=$((deadline - SECONDS))
+          if ((remaining <= 0)); then
+            echo "Release checks exceeded the shared 30-minute deadline." >&2
+            exit 1
+          fi
+          python tools/verify-repository-audit-runs.py \
+            --repository "$GH_REPO" \
+            --workflow-id "${workflow_ids[0]}" --workflow-id "${workflow_ids[1]}" \
+            --event release --sha "$RELEASE_SHA" --ref "$RELEASE_TAG" \
+            --created-after "$published_at" --timeout-seconds "$remaining" \
+            --poll-seconds 5 --verbose
           printf 'release_id=%s\n' "$release_id" >> "$GITHUB_OUTPUT"
 
   publish:
@@ -370,26 +420,14 @@ jobs:
             sha256sum --check --strict SHA256SUMS
           )
 
-      - name: Publish release assets
-        id: publish
+      # Only this workflow supplies executable code to the write-enabled step.
+      - name: Prepare trusted publication checks
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
-          RELEASE_SHA: ${{ needs.build.outputs.release_sha }}
-          RELEASE_ID: ${{ needs.release-checks.outputs.release_id }}
-          EVENT_NAME: ${{ github.event_name }}
-          PRERELEASE: ${{ github.event.release.prerelease }}
-          TRANSFER_ROOT: ${{ runner.temp }}/release-package-publish
-          PACKAGE_NAME: ${{ needs.build.outputs.package_name }}
-          TOOLKIT_NAME: ${{ needs.build.outputs.toolkit_name }}
-          EXPECTED_PACKAGE_SHA256: ${{ needs.build.outputs.package_sha256 }}
-          EXPECTED_TOOLKIT_SHA256: ${{ needs.build.outputs.toolkit_sha256 }}
         run: |
           set -euo pipefail
-
-          python - <<'PY'
+          umask 077
+          set -o noclobber
+          cat >"$RUNNER_TEMP/release-package-checks.py" <<'PY'
           import hashlib
           import json
           import os
@@ -454,7 +492,28 @@ jobs:
               if target["type"] != "commit" or target["sha"] != release_sha:
                   raise SystemExit("Release tag target changed.")
               return current
+          PY
 
+      - name: Publish release assets
+        id: publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          RELEASE_SHA: ${{ needs.build.outputs.release_sha }}
+          RELEASE_ID: ${{ needs.release-checks.outputs.release_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          TRANSFER_ROOT: ${{ runner.temp }}/release-package-publish
+          PACKAGE_NAME: ${{ needs.build.outputs.package_name }}
+          TOOLKIT_NAME: ${{ needs.build.outputs.toolkit_name }}
+          EXPECTED_PACKAGE_SHA256: ${{ needs.build.outputs.package_sha256 }}
+          EXPECTED_TOOLKIT_SHA256: ${{ needs.build.outputs.toolkit_sha256 }}
+        run: |
+          set -euo pipefail
+          {
+            cat "$RUNNER_TEMP/release-package-checks.py" && cat <<'PY'
           def asset_endpoint(asset):
               asset_id = asset.get("id")
               if type(asset_id) is not int or asset_id <= 0:
@@ -537,3 +596,4 @@ jobs:
           ):
               api(release_endpoint, "--method", "PATCH", "-F", "prerelease=false", "-f", "make_latest=true")
           PY
+          } | python -I -

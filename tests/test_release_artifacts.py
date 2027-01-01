@@ -47,33 +47,127 @@ class ReleaseArtifactTests(unittest.TestCase):
                 os.kill(process_id, 0)
             except ProcessLookupError:
                 return
-            # An orphan can briefly await init reaping after group termination.
-            try:
-                status = Path(f"/proc/{process_id}/stat").read_text()
-            except FileNotFoundError:
-                return
-            self.assertEqual(status.rsplit(")", 1)[1].split()[0], "Z")
+            # Group termination can reach the parent before the last child.
+            # Observe exit for the same bounded interval as on Windows.
+            deadline = time.monotonic() + 1
+            while True:
+                try:
+                    status = Path(f"/proc/{process_id}/stat").read_text()
+                except (FileNotFoundError, ProcessLookupError):
+                    return
+                state = status.rsplit(")", 1)[1].split()[0]
+                if state == "Z":
+                    return
+                if time.monotonic() >= deadline:
+                    self.fail(f"descendant {process_id} still in state {state}")
+                time.sleep(0.01)
+
+    def test_timer_failure_releases_resources_and_keeps_primary_error(self):
+        runner = ARTIFACTS.git_objects.process_runner
+        for phase in ("assignment", "construction", "start"):
+            with (
+                self.subTest(phase=phase),
+                patch.object(runner.sys, "platform", "win32"),
+                patch.object(runner, "_WindowsJob", create=True) as job,
+                patch.object(runner.subprocess, "Popen") as popen,
+                patch.object(runner.threading, "Timer") as timer,
+            ):
+                failure = RuntimeError(f"{phase} failed")
+                if phase == "assignment":
+                    job.return_value.assign_and_resume.side_effect = failure
+                elif phase == "construction":
+                    timer.side_effect = failure
+                else:
+                    timer.return_value.start.side_effect = failure
+                    timer.return_value.cancel.side_effect = OSError("cancel failed")
+                    timer.return_value.ident = None
+                process = popen.return_value
+                process.stdin.close.side_effect = OSError("stdin close failed")
+                with self.assertRaises(RuntimeError) as raised:
+                    with runner.ProcessScope(["fixture"], timeout=5):
+                        self.fail("A failed timer must prevent entering the scope")
+                self.assertIs(raised.exception, failure)
+                if phase == "assignment":
+                    process.kill.assert_called_once()
+                    job.return_value.terminate.assert_not_called()
+                else:
+                    job.return_value.terminate.assert_called_once()
+                job.return_value.close.assert_called_once()
+                process.wait.assert_called_once()
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    stream.close.assert_called_once()
+                notes = "\n".join(failure.__notes__)
+                self.assertIn("stdin close failed", notes)
+                if phase == "start":
+                    timer.return_value.cancel.assert_called_once()
+                    timer.return_value.join.assert_not_called()
+                    self.assertIn("cancel failed", notes)
+
+    def test_timer_start_failure_stops_a_real_descendant_and_closes_pipes(self):
+        runner = ARTIFACTS.git_objects.process_runner
+        marker = Path(self.temporary.name) / "timer-descendant.pid"
+        parent = (
+            "import pathlib,subprocess,sys,time; "
+            "child=subprocess.Popen([sys.executable,'-B','-S','-c','import time; time.sleep(20)']); "
+            f"pathlib.Path({str(marker)!r}).write_text(str(child.pid)); "
+            "time.sleep(20)"
+        )
+        scope = runner.ProcessScope(
+            [sys.executable, "-B", "-S", "-c", parent],
+            timeout=15,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        failure = RuntimeError("timer unavailable")
+        start = runner.threading.Timer.start
+
+        def fail_start():
+            while not (marker.exists() and marker.stat().st_size):
+                if scope.work_remaining() <= 0:
+                    self.fail("descendant did not start")
+                time.sleep(0.01)
+            start(scope.timer)
+            raise failure
+
+        with (
+            patch.object(runner.threading.Timer, "start", side_effect=fail_start),
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            with scope:
+                self.fail("timer failure ignored")
+        self.assertIs(raised.exception, failure)
+        self.assertFalse(scope.timer.is_alive())
+        self.assertIsNotNone(scope.process.poll())
+        self.assert_process_stopped(int(marker.read_text()))
+        for stream in (scope.process.stdin, scope.process.stdout, scope.process.stderr):
+            self.assertTrue(stream.closed)
+
+    @staticmethod
+    def parent_with_attested_descendant(marker, delay):
+        descendant = (
+            "import os,time\n"
+            f"with open({str(marker)!r},'w') as stream: stream.write(str(os.getpid()))\n"
+            f"time.sleep({delay})"
+        )
+        return (
+            "import os,subprocess,sys,time\n"
+            f"subprocess.Popen([sys.executable,'-B','-S','-c',{descendant!r}])\n"
+            f"marker={str(marker)!r}\n"
+            "while not (os.path.exists(marker) and os.path.getsize(marker)): time.sleep(0.01)\n"
+        )
 
     def test_interrupt_before_batch_eof_cleans_an_attested_descendant(self):
         native_popen = subprocess.Popen
         marker = Path(self.temporary.name) / "interrupted-descendant.pid"
-        descendant = (
-            "import os,pathlib,time; "
-            f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid())); "
-            "time.sleep(4)"
-        )
-        parent = (
-            "import pathlib,subprocess,sys,time; "
-            f"subprocess.Popen([sys.executable,'-B','-c',{descendant!r}]); "
-            f"marker=pathlib.Path({str(marker)!r}); "
-            "exec('while not (marker.exists() and marker.stat().st_size): time.sleep(0.01)'); "
+        parent = self.parent_with_attested_descendant(marker, 4) + (
             "sys.stdout.buffer.write(b'abc blob 1\\nx\\n'); sys.stdout.buffer.flush()"
         )
         with patch.object(
             ARTIFACTS.subprocess,
             "Popen",
             side_effect=lambda *args, **kwargs: native_popen(
-                [sys.executable, "-B", "-c", parent], **kwargs
+                [sys.executable, "-B", "-S", "-c", parent], **kwargs
             ),
         ):
             with self.assertRaises(KeyboardInterrupt):
@@ -91,17 +185,7 @@ class ReleaseArtifactTests(unittest.TestCase):
     def test_deadline_cleans_up_a_started_descendant_holding_pipes(self):
         native_popen = subprocess.Popen
         marker = Path(self.temporary.name) / "descendant.pid"
-        child_code = (
-            "import os,pathlib,time; "
-            f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid())); "
-            "time.sleep(6)"
-        )
-        parent_code = (
-            "import pathlib,subprocess,sys,time; "
-            f"subprocess.Popen([sys.executable,'-B','-c',{child_code!r}]); "
-            f"marker=pathlib.Path({str(marker)!r}); "
-            "exec('while not (marker.exists() and marker.stat().st_size): time.sleep(0.01)')"
-        )
+        parent_code = self.parent_with_attested_descendant(marker, 6)
         for operation in (
             lambda: ARTIFACTS.read_blobs(self.root, [("file", "100644", "abc")]),
             lambda: ARTIFACTS.run_git(self.root, "rev-parse", "HEAD"),
@@ -112,7 +196,7 @@ class ReleaseArtifactTests(unittest.TestCase):
 
             def start_parent(*args, **kwargs):
                 child = native_popen(
-                    [sys.executable, "-B", "-c", parent_code], **kwargs
+                    [sys.executable, "-B", "-S", "-c", parent_code], **kwargs
                 )
                 children.append(child)
                 return child
@@ -165,7 +249,7 @@ class ReleaseArtifactTests(unittest.TestCase):
             if Path(args[0][0]).stem != "git":
                 return native_popen(*args, **kwargs)
             child = native_popen(
-                [sys.executable, "-B", "-c", "import time; time.sleep(60)"],
+                [sys.executable, "-B", "-S", "-c", "import time; time.sleep(60)"],
                 **kwargs,
             )
             child_processes.append(child)
@@ -910,6 +994,67 @@ class ReleaseArtifactTests(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         self.assertEqual(json.loads(stdout)["releaseRef"], "v1.2.3")
 
+    def shallow_release(self, *, annotated, mismatch=False):
+        code, _, error = self.prepare()
+        self.assertEqual(code, 0, error)
+        if mismatch:
+            path = self.root / "manifest.json"
+            manifest = json.loads(path.read_bytes())
+            manifest["version"] = "1.2.4"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.run_git("add", "VERSION", "SHA256SUMS", "manifest.json")
+        self.run_git("commit", "-m", "test: prepare shallow release")
+        tag_options = ["-a", "-m", "Release v1.2.3"] if annotated else []
+        self.run_git("tag", "--no-sign", *tag_options, "v1.2.3")
+        tag_sha = self.run_git("rev-parse", "refs/tags/v1.2.3")
+        commit_sha = self.run_git("rev-parse", "HEAD")
+        self.assertEqual(tag_sha != commit_sha, annotated)
+
+        # A plain local clone ignores --depth. Use the file transport instead.
+        checkout = Path(self.temporary.name) / "checkout"
+        self.run_git(
+            "clone",
+            "--depth=1",
+            "--branch=v1.2.3",
+            self.root.resolve().as_uri(),
+            str(checkout),
+        )
+        self.assertEqual(
+            self.run_git("-C", str(checkout), "rev-list", "--count", "HEAD"), "1"
+        )
+        return checkout, tag_sha, commit_sha
+
+    def check_shallow_release(self, checkout, sha):
+        return self.run_main(
+            "check",
+            "--expected-ref",
+            "v1.2.3",
+            "--treeish",
+            sha,
+            "--repository-root",
+            str(checkout),
+        )
+
+    def test_shallow_checkout_validates_annotated_tag_and_commit_shas(self):
+        checkout, tag_sha, commit_sha = self.shallow_release(annotated=True)
+        for sha in (tag_sha, commit_sha):
+            with self.subTest(sha=sha):
+                code, stdout, error = self.check_shallow_release(checkout, sha)
+                self.assertEqual(code, 0, error)
+                self.assertEqual(json.loads(stdout)["treeish"], sha)
+
+    def test_shallow_checkout_validates_lightweight_tag(self):
+        checkout, tag_sha, _ = self.shallow_release(annotated=False)
+        code, stdout, error = self.check_shallow_release(checkout, tag_sha)
+        self.assertEqual(code, 0, error)
+        self.assertEqual(json.loads(stdout)["releaseRef"], "v1.2.3")
+
+    def test_shallow_checkout_rejects_mismatched_manifest(self):
+        checkout, _, commit_sha = self.shallow_release(annotated=True, mismatch=True)
+        code, _, error = self.check_shallow_release(checkout, commit_sha)
+        self.assertEqual(code, 1)
+        self.assertIn("manifest version does not match the expected ref", error)
+
     def test_check_rejects_checksum_drift(self):
         self.assertEqual(self.prepare()[0], 0)
         (self.root / "SHA256SUMS").write_text(
@@ -1287,6 +1432,14 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
             raise self.replacement_error
         self.replace(source, destination)
 
+    def block_checksum_restore(self, source, destination):
+        if (
+            destination == self.root / "SHA256SUMS"
+            and source.read_bytes() == self.originals["SHA256SUMS"]
+        ):
+            raise PermissionError("blocked checksum restoration")
+        self.replace_until_manifest(source, destination)
+
     def test_write_outputs_removes_temp_after_fsync_failure(self):
         error = OSError("simulated disk full")
         with patch.object(ARTIFACTS.os, "fsync", side_effect=error):
@@ -1316,6 +1469,13 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
         for name, content in self.outputs.items():
             self.assertEqual((self.root / name).read_bytes(), content)
 
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits")
+    def test_write_outputs_preserves_access_permissions_only(self):
+        version = self.root / "VERSION"
+        version.chmod(0o1640)
+        ARTIFACTS.write_outputs(self.root, self.outputs)
+        self.assertEqual(version.stat().st_mode & 0o7777, 0o640)
+
     def test_write_outputs_preserves_preexisting_temporary_file(self):
         unrelated = self.root / ".VERSION.unrelated.tmp"
         unrelated.write_bytes(b"unrelated\n")
@@ -1335,6 +1495,135 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
         for name, content in self.originals.items():
             self.assertEqual((self.root / name).read_bytes(), content)
         self.assertEqual(list(self.root.glob(".*.tmp")), [])
+
+    def test_publication_preserves_changes_to_pending_output(self):
+        version = self.root / "VERSION"
+        checksums = self.root / "SHA256SUMS"
+        concurrent = b"concurrent checksums\n"
+        for change in ("edit", "create", "delete"):
+            with self.subTest(change=change):
+                if change == "create":
+                    checksums.unlink()
+                else:
+                    checksums.write_bytes(self.originals[checksums.name])
+
+                def replace(source, destination):
+                    self.replace(source, destination)
+                    if (
+                        destination == version
+                        and version.read_bytes() == self.outputs["VERSION"]
+                    ):
+                        if change == "delete":
+                            checksums.unlink()
+                        else:
+                            checksums.write_bytes(concurrent)
+
+                with (
+                    patch.object(ARTIFACTS.os, "replace", replace),
+                    self.assertRaisesRegex(
+                        ARTIFACTS.ReleaseArtifactError, "Concurrent change.*SHA256SUMS"
+                    ),
+                ):
+                    ARTIFACTS.write_outputs(self.root, self.outputs)
+
+                if change == "delete":
+                    self.assertFalse(checksums.exists())
+                else:
+                    self.assertEqual(checksums.read_bytes(), concurrent)
+                self.assertEqual(version.read_bytes(), self.originals[version.name])
+                self.assertEqual(
+                    (self.root / "manifest.json").read_bytes(),
+                    self.originals["manifest.json"],
+                )
+                self.assertEqual(list(self.root.glob(".*.tmp")), [])
+
+    def test_rollback_preserves_same_size_edit_after_first_write(self):
+        target = self.root / "VERSION"
+        concurrent = b"alt version\n"
+        self.assertEqual(len(concurrent), len(self.outputs[target.name]))
+
+        def replace(source, destination):
+            self.replace(source, destination)
+            if destination == target:
+                status = target.stat()
+                target.write_bytes(concurrent)
+                os.utime(target, ns=(status.st_atime_ns, status.st_mtime_ns))
+                raise self.replacement_error
+
+        with (
+            patch.object(ARTIFACTS.os, "replace", replace),
+            self.assertRaisesRegex(ARTIFACTS.ReleaseArtifactError, "Concurrent change"),
+        ):
+            ARTIFACTS.write_outputs(self.root, self.outputs)
+
+        self.assertEqual(target.read_bytes(), concurrent)
+        self.assertEqual(list(self.root.glob(".*.tmp")), [])
+
+    def test_rollback_preserves_concurrent_changes_and_restores_other_outputs(self):
+        for change in ("delete", "replace", "edit-new"):
+            with self.subTest(change=change):
+                target = self.root / "SHA256SUMS"
+                if change == "edit-new":
+                    target.unlink()
+                else:
+                    target.write_bytes(self.originals[target.name])
+                concurrent = b"someone else's checksums\n"
+
+                def replace(source, destination):
+                    if destination == self.root / "manifest.json":
+                        if change == "delete":
+                            target.unlink()
+                        elif change == "replace":
+                            replacement = self.root / "replacement"
+                            replacement.write_bytes(self.outputs[target.name])
+                            self.replace(replacement, target)
+                        else:
+                            target.write_bytes(concurrent)
+                        raise self.replacement_error
+                    self.replace(source, destination)
+
+                with (
+                    patch.object(ARTIFACTS.os, "replace", replace),
+                    self.assertRaises(ARTIFACTS.ReleaseArtifactError) as raised,
+                ):
+                    ARTIFACTS.write_outputs(self.root, self.outputs)
+
+                if change == "delete":
+                    self.assertFalse(target.exists())
+                elif change == "replace":
+                    self.assertEqual(target.read_bytes(), self.outputs[target.name])
+                else:
+                    self.assertEqual(target.read_bytes(), concurrent)
+                self.assertIs(raised.exception.__cause__, self.replacement_error)
+                self.assertIn("Concurrent change preserved", str(raised.exception))
+                self.assertIn(target.name, str(raised.exception))
+                for name in ("VERSION", "manifest.json"):
+                    self.assertEqual(
+                        (self.root / name).read_bytes(), self.originals[name]
+                    )
+                self.assertEqual(list(self.root.glob(".*.tmp")), [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits")
+    def test_rollback_preserves_original_and_concurrently_changed_permissions(self):
+        version = self.root / "VERSION"
+        checksums = self.root / "SHA256SUMS"
+        version.chmod(0o640)
+        checksums.chmod(0o600)
+
+        def replace(source, destination):
+            if destination == self.root / "manifest.json":
+                checksums.chmod(0o644)
+                raise self.replacement_error
+            self.replace(source, destination)
+
+        with (
+            patch.object(ARTIFACTS.os, "replace", replace),
+            self.assertRaisesRegex(ARTIFACTS.ReleaseArtifactError, "Concurrent change"),
+        ):
+            ARTIFACTS.write_outputs(self.root, self.outputs)
+        self.assertEqual(version.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(checksums.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(checksums.read_bytes(), self.outputs[checksums.name])
 
     def test_write_outputs_restores_every_output_after_interrupt_at_each_replace(self):
         for interrupted_at in range(1, len(self.outputs) + 1):
@@ -1359,18 +1648,14 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
 
     def test_interrupt_keeps_primary_restore_and_cleanup_diagnostics(self):
         error = KeyboardInterrupt("publication interrupted")
-        write_bytes = Path.write_bytes
         unlink = Path.unlink
 
         def interrupt(source, destination):
             if Path(destination).name == "manifest.json":
                 raise error
-            self.replace(source, destination)
-
-        def restore(path, content):
-            if path == self.root / "VERSION":
+            if source.read_bytes() == self.originals["VERSION"]:
                 raise OSError("restore blocked")
-            return write_bytes(path, content)
+            self.replace(source, destination)
 
         def cleanup(path, *args, **kwargs):
             if path.name.startswith(".manifest.json."):
@@ -1379,7 +1664,6 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
 
         with (
             patch.object(ARTIFACTS.os, "replace", side_effect=interrupt),
-            patch.object(Path, "write_bytes", restore),
             patch.object(Path, "unlink", cleanup),
         ):
             with self.assertRaises(KeyboardInterrupt) as raised:
@@ -1408,16 +1692,8 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
         self.assertEqual(list(self.root.glob(".*.tmp")), [])
 
     def test_write_outputs_restores_other_files_when_one_restore_fails(self):
-        write_bytes = Path.write_bytes
-
-        def fail_checksum_restore(path, content):
-            if path == self.root / "SHA256SUMS":
-                raise PermissionError("blocked checksum restoration")
-            return write_bytes(path, content)
-
         with (
-            patch.object(ARTIFACTS.os, "replace", self.replace_until_manifest),
-            patch.object(Path, "write_bytes", fail_checksum_restore),
+            patch.object(ARTIFACTS.os, "replace", self.block_checksum_restore),
             self.assertRaises(Exception) as raised,
         ):
             ARTIFACTS.write_outputs(self.root, self.outputs)
@@ -1434,16 +1710,8 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
 
     def test_write_outputs_removes_new_output_despite_another_restore_failure(self):
         (self.root / "VERSION").unlink()
-        write_bytes = Path.write_bytes
-
-        def fail_checksum_restore(path, content):
-            if path == self.root / "SHA256SUMS":
-                raise PermissionError("blocked checksum restoration")
-            return write_bytes(path, content)
-
         with (
-            patch.object(ARTIFACTS.os, "replace", self.replace_until_manifest),
-            patch.object(Path, "write_bytes", fail_checksum_restore),
+            patch.object(ARTIFACTS.os, "replace", self.block_checksum_restore),
             self.assertRaises(Exception) as raised,
         ):
             ARTIFACTS.write_outputs(self.root, self.outputs)
@@ -1478,13 +1746,7 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
         self.assertIn("blocked temporary cleanup", str(raised.exception))
 
     def test_write_outputs_reports_write_restore_and_cleanup_failures(self):
-        write_bytes = Path.write_bytes
         unlink = Path.unlink
-
-        def fail_checksum_restore(path, content):
-            if path == self.root / "SHA256SUMS":
-                raise PermissionError("blocked checksum restoration")
-            return write_bytes(path, content)
 
         def fail_manifest_cleanup(path, *args, **kwargs):
             if path.parent == self.root and path.name.startswith(".manifest.json."):
@@ -1492,8 +1754,7 @@ class ReleaseArtifactOutputTests(unittest.TestCase):
             return unlink(path, *args, **kwargs)
 
         with (
-            patch.object(ARTIFACTS.os, "replace", self.replace_until_manifest),
-            patch.object(Path, "write_bytes", fail_checksum_restore),
+            patch.object(ARTIFACTS.os, "replace", self.block_checksum_restore),
             patch.object(Path, "unlink", fail_manifest_cleanup),
             self.assertRaises(Exception) as raised,
         ):

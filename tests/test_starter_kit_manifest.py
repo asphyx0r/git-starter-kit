@@ -23,6 +23,23 @@ MANIFEST = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MANIFEST)
 
 
+class ManifestStrategyTests(unittest.TestCase):
+    def test_quality_files_use_the_default_replace_strategy(self):
+        for path in ("tools/quality/versions.json", "tools/quality/nested/tool.py"):
+            with self.subTest(path=path):
+                self.assertEqual(MANIFEST.strategy_for(path), "replace")
+
+    def test_explicit_strategies_take_precedence_over_default_replace(self):
+        for path, strategy in (
+            ("README.md", "initialize-only"),
+            ("tools/repository-audit/check.sh", "initialize-only"),
+            (".github/dependabot.yml", "merge"),
+            ("tools/other.py", "replace"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(MANIFEST.strategy_for(path), strategy)
+
+
 class StarterKitManifestTests(unittest.TestCase):
     def test_package_and_manifest_source_filters_have_exact_parity(self):
         import re
@@ -95,6 +112,34 @@ class StarterKitManifestTests(unittest.TestCase):
         self.assertNotIn(
             "cr.txt", {path for path, _, _ in MANIFEST.tree_entries(self.root, "HEAD")}
         )
+
+    def test_index_and_tree_filter_gitlinks_and_source_links_identically(self):
+        commit = self.run_git("rev-parse", "HEAD")
+        blob = self.run_git("rev-parse", "HEAD:a.txt")
+        self.run_git("update-index", "--add", "--cacheinfo", f"160000,{commit},vendor")
+        self.run_git(
+            "update-index", "--add", "--cacheinfo", f"120000,{blob},tests/link"
+        )
+        self.run_git("update-index", "--chmod=+x", "a.txt")
+        tree = self.run_git("write-tree")
+        entries = MANIFEST.core_entries(self.root, tree)
+        self.assertEqual(MANIFEST.core_entries(self.root, None), entries)
+        self.assertEqual(
+            {entry["path"]: entry["mode"] for entry in entries},
+            {
+                "README.md": "100644",
+                "a.txt": "100755",
+                "tools/release-artifacts.py": "100644",
+            },
+        )
+
+        self.run_git("update-index", "--add", "--cacheinfo", f"120000,{blob},link")
+        for revision in (None, self.run_git("write-tree")):
+            with (
+                self.subTest(revision=revision),
+                self.assertRaisesRegex(MANIFEST.ManifestError, "Unsupported Git mode"),
+            ):
+                MANIFEST.core_entries(self.root, revision)
 
     def test_core_metadata_does_not_retain_the_whole_payload(self):
         for index in range(24):
@@ -601,6 +646,15 @@ class StarterKitManifestTests(unittest.TestCase):
             (self.root / "starter-kit-manifest.json").read_text(encoding="utf-8")
         )
 
+        for schema in (True, False, 1.0, 1.5, "1", None, [], {}):
+            with (
+                self.subTest(schema=schema),
+                self.assertRaisesRegex(
+                    MANIFEST.ManifestError, "Unsupported starter-kit manifest schema"
+                ),
+            ):
+                MANIFEST.validate_manifest({**baseline, "schemaVersion": schema})
+
         cases = (
             (
                 "top-level field",
@@ -645,6 +699,16 @@ class StarterKitManifestTests(unittest.TestCase):
                 "entry fields",
                 lambda value: value["files"][0].pop("mode"),
                 "exact file fields",
+            ),
+            (
+                "numeric mode",
+                lambda value: value["files"][0].__setitem__("mode", 100644),
+                "file fields must be strings",
+            ),
+            (
+                "numeric digest",
+                lambda value: value["files"][0].__setitem__("sha256", 10**63),
+                "file fields must be strings",
             ),
             (
                 "duplicate path",
@@ -802,7 +866,6 @@ class StarterKitManifestTests(unittest.TestCase):
             MANIFEST.INITIALIZE_ONLY_PREFIXES,
             ("tools/repository-audit/",),
         )
-        self.assertEqual(MANIFEST.REPLACE_PREFIXES, ("tools/quality/",))
 
     def test_version_is_exact(self):
         with (

@@ -31,6 +31,14 @@ def clean_report():
         "auditReportVersion": 2,
         "vulnerabilities": {},
         "metadata": {
+            "dependencies": {
+                "prod": 1,
+                "dev": 2,
+                "optional": 0,
+                "peer": 0,
+                "peerOptional": 0,
+                "total": 2,
+            },
             "vulnerabilities": {
                 "info": 0,
                 "low": 0,
@@ -38,7 +46,7 @@ def clean_report():
                 "high": 0,
                 "critical": 0,
                 "total": 0,
-            }
+            },
         },
     }
 
@@ -67,6 +75,7 @@ def high_report():
             },
         },
         "metadata": {
+            "dependencies": clean_report()["metadata"]["dependencies"],
             "vulnerabilities": {
                 "info": 0,
                 "low": 0,
@@ -74,7 +83,7 @@ def high_report():
                 "high": 2,
                 "critical": 0,
                 "total": 2,
-            }
+            },
         },
     }
 
@@ -131,6 +140,46 @@ class NpmAuditPolicyTests(unittest.TestCase):
                 "blocked": [],
             },
         )
+
+    def test_inventory_requires_all_npm_dependency_fields(self):
+        report = clean_report()
+        del report["metadata"]["dependencies"]
+        with self.assertRaisesRegex(ValueError, "dependency"):
+            security.evaluate_audit(report)
+        for field in clean_report()["metadata"]["dependencies"]:
+            report = clean_report()
+            del report["metadata"]["dependencies"][field]
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(ValueError, "dependency"),
+            ):
+                security.evaluate_audit(report)
+
+    def test_inventory_rejects_invalid_counts_even_with_no_vulnerabilities(self):
+        for field, value in (
+            ("dev", 0),
+            ("dev", 2.0),
+            ("dev", 3),
+            ("peer", False),
+            ("peerOptional", -1),
+            ("optional", "0"),
+            ("prod", 0),
+            ("total", 3),
+            ("unexpected", 0),
+        ):
+            report = clean_report()
+            report["metadata"]["dependencies"][field] = value
+            with (
+                self.subTest(field=field, value=value),
+                self.assertRaisesRegex(ValueError, "dependency"),
+            ):
+                security.evaluate_audit(report)
+
+    def test_inventory_must_cover_reported_nodes(self):
+        report = high_report()
+        report["metadata"]["dependencies"].update(dev=1, total=1)
+        with self.assertRaisesRegex(ValueError, "dependency"):
+            security.evaluate_audit(report)
 
     def test_invalid_report_shape_or_registry_errors_fail_closed(self):
         for report in (
@@ -216,9 +265,22 @@ class NpmSecurityTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.quality = self.root / "quality"
         self.quality.mkdir()
+        self.lock = self.quality / "package-lock.json"
+        self.packages = {
+            "": {"devDependencies": {"micromatch": "1.0.0"}},
+            "node_modules/braces": {"dev": True},
+            "node_modules/micromatch": {"dev": True},
+        }
+        self.write_lock()
         self.npm_cli = self.root / "npm-cli.js"
         self.request = self.quality / "request.json"
         self.write_cli(json.dumps(clean_report()))
+
+    def write_lock(self):
+        self.lock.write_text(
+            json.dumps({"lockfileVersion": 3, "packages": self.packages}),
+            encoding="utf-8",
+        )
 
     def write_cli(self, payload, *, exit_code=0, stderr="", body=""):
         # A controlled Python child exercises the real containment and npm argv.
@@ -364,8 +426,36 @@ class NpmSecurityTests(unittest.TestCase):
             result = security.audit(self.quality)
         self.assertEqual(result["rawReport"], clean_report())
         self.assertEqual(result["blocked"], [])
-        self.assertEqual(list(self.quality.iterdir()), [self.request])
+        self.assertEqual(set(self.quality.iterdir()), {self.lock, self.request})
         self.captured_request()
+
+    def test_inventory_rejects_internally_consistent_but_wrong_lock_counts(self):
+        for changes in ({"dev": 1, "total": 1}, {"dev": 1, "prod": 2}, {"peer": 1}):
+            report = clean_report()
+            report["metadata"]["dependencies"].update(changes)
+            self.write_cli(json.dumps(report))
+            with (
+                self.subTest(changes=changes),
+                self.cli_runtime(),
+                self.assertRaisesRegex(ValueError, "lock"),
+            ):
+                security.audit(self.quality)
+
+    def test_inventory_allows_overlapping_dev_and_platform_optional_counts(self):
+        self.packages["node_modules/platform"] = {
+            "dev": True,
+            "optional": True,
+            "os": ["darwin"],
+        }
+        self.write_lock()
+        for optional in (0, 1):
+            report = clean_report()
+            report["metadata"]["dependencies"].update(
+                optional=optional, dev=2 + optional, total=2 + optional
+            )
+            self.write_cli(json.dumps(report))
+            with self.subTest(optional=optional), self.cli_runtime():
+                self.assertEqual(security.audit(self.quality)["rawReport"], report)
 
     def test_audit_command_uses_isolated_cache_and_disables_scripts(self):
         caches = []
@@ -468,7 +558,7 @@ class NpmSecurityTests(unittest.TestCase):
                 self.assertRaises(ValueError),
             ):
                 security.audit(self.quality)
-        self.assertEqual(list(self.quality.iterdir()), [])
+        self.assertEqual(list(self.quality.iterdir()), [self.lock])
 
     def test_timeout_contains_descendants_with_inherited_pipes_and_cleans_cache(self):
         ready = self.quality / "descendant.ready"

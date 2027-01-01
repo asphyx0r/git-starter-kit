@@ -166,6 +166,9 @@ function Invoke-Initializer {
 
     $helper = Join-Path $PSScriptRoot "initialize-repository.py"
     $helperArguments = @("-B", $helper, $Operation, "--path", $targetPath, "--tag", $tag)
+    if (-not [string]::IsNullOrWhiteSpace($remote)) {
+        $helperArguments += "--require-new-origin"
+    }
     if ($verboseMode) {
         $helperArguments += "--verbose"
     }
@@ -183,20 +186,6 @@ function Resolve-PythonCommand {
         }
     }
     throw "Python is required to initialize a composed release ZIP."
-}
-
-function Test-GitSuccess {
-    param([Parameter(Mandatory = $true)][string[]]$Arguments)
-
-    $previousErrorActionPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        & git @Arguments *> $null
-        return $LASTEXITCODE -eq 0
-    }
-    finally {
-        $ErrorActionPreference = $previousErrorActionPreference
-    }
 }
 
 function Assert-ReadableGitMetadataPath {
@@ -236,7 +225,7 @@ function Get-CommittableFile {
             Assert-ReadableGitMetadataPath -RepositoryPath $RepositoryPath -GitMetadataPath $gitMetadataPath
 
             $statusArguments = @(
-                "-C", $RepositoryPath, "status", "--porcelain=v1", "-z",
+                "-C", $RepositoryPath, "--no-optional-locks", "status", "--porcelain=v1", "-z",
                 "--untracked-files=all"
             )
         }
@@ -409,6 +398,12 @@ if ($remote -match '://.*[?#]' -or ($remote -match '://[^/]*@' -and $remote -not
     throw "--remote must not contain credentials, a query or a fragment."
 }
 
+foreach ($gitVariable in @("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")) {
+    if (-not [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($gitVariable))) {
+        throw "Unset $gitVariable before initializing a Git repository."
+    }
+}
+
 $targetPath = Get-FullPath -InputPath $path
 $gitMetadataPath = Join-Path $targetPath ".git"
 
@@ -426,15 +421,6 @@ if ($targetEntries.Count -eq 0) {
 
 if (Test-Path -LiteralPath $gitMetadataPath) {
     Assert-ReadableGitMetadataPath -RepositoryPath $targetPath -GitMetadataPath $gitMetadataPath
-
-    $reachableCommits = @(Invoke-Git -Arguments @("-C", $targetPath, "rev-list", "--all", "--max-count=1"))
-    if ($reachableCommits.Count -gt 0) {
-        throw "Target repository already has commits: $targetPath"
-    }
-
-    if (Test-GitSuccess -Arguments @("-C", $targetPath, "rev-parse", "--verify", "refs/tags/$tag")) {
-        throw "Tag already exists in target repository: $tag"
-    }
 }
 
 $remoteDisplay = if ([string]::IsNullOrWhiteSpace($remote)) { "(none)" } else { $remote }
@@ -446,7 +432,7 @@ if ($dryRun) {
     Resolve-CommitlintCommand | Out-Null
     Write-Output "Dry run: initialize main; prepare system CHANGELOG and staged release artifacts; validate; create the first commit and annotated $tag tag."
     if (-not [string]::IsNullOrWhiteSpace($remote)) {
-        Write-Output "Dry run: add origin and push main and tags to $remote."
+        Write-Output "Dry run: add origin and atomically push main and tag $tag to $remote."
     }
     exit 0
 }
@@ -512,10 +498,6 @@ try {
         "-C", $targetPath, "config", "core.hooksPath", ".githooks"
     ) | Out-Null
 
-    if (Test-GitSuccess -Arguments @("-C", $targetPath, "rev-parse", "--verify", "refs/tags/$tag")) {
-        throw "Tag already exists in target repository: $tag"
-    }
-
     Invoke-Initializer -Operation "prepare"
     Invoke-Commitlint `
         -CommandPath $commitlintCommand `
@@ -546,7 +528,19 @@ Invoke-Git -Arguments @("-C", $targetPath, "tag", "-a", $tag, "-m", $TagMessage)
 
 if (-not [string]::IsNullOrWhiteSpace($remote)) {
     Invoke-Git -Arguments @("-C", $targetPath, "remote", "add", "origin", $remote) | Out-Null
-    Invoke-Git -Arguments @("-C", $targetPath, "push", "-u", "origin", "main", "--tags") | Out-Null
+    try {
+        Invoke-Git -Arguments @(
+            "-C", $targetPath, "push", "--atomic", "--no-follow-tags", "-u", "origin",
+            "refs/heads/main:refs/heads/main", "refs/tags/${tag}:refs/tags/${tag}"
+        ) | Out-Null
+    }
+    catch {
+        $pushError = $_
+        [Console]::Error.WriteLine(
+            "Initial push failed. Local main and $tag retained. Check remote refs before retrying."
+        )
+        throw $pushError
+    }
 }
 
 Write-Output "Git repository initialized: $targetPath"

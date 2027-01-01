@@ -21,6 +21,9 @@ REQUEST_ID = "12345678-1234-4abc-8def-1234567890ab"
 HEAD_OID = "0123456789abcdef0123456789abcdef01234567"
 MERGE_OID = "89abcdef0123456789abcdef0123456789abcdef"
 REPOSITORY = "owner/repository"
+DEPENDABOT_TITLE = (
+    "build(tools): bump markdownlint-cli2 from 0.22.1 to 0.23.3 in /tools/quality"
+)
 
 
 def completed(arguments, *, stdout="", stderr="", returncode=0):
@@ -101,8 +104,35 @@ def valid_checks():
     ]
 
 
-def valid_policy():
-    return frozenset({"Repository audit"})
+def check_page(checks, *, head_oid=HEAD_OID, more=False):
+    nodes = []
+    for check in checks:
+        nodes.append(
+            {
+                "__typename": "CheckRun",
+                "name": check["name"],
+                "status": "COMPLETED",
+                "conclusion": check["state"],
+                "checkSuite": {
+                    "app": check.get("app"),
+                    "workflowRun": {
+                        "event": check["event"],
+                        "workflow": {"name": check["workflow"]},
+                    },
+                },
+            }
+        )
+    contexts = {
+        "nodes": nodes,
+        "pageInfo": {"hasNextPage": more, "endCursor": "cursor"},
+    }
+    commit = {"oid": head_oid, "statusCheckRollup": {"contexts": contexts}}
+    pull_request = {"commits": {"nodes": [{"commit": commit}]}}
+    return {"data": {"repository": {"pullRequest": pull_request}}}
+
+
+def valid_policy(integration_id=None):
+    return frozenset({("Repository audit", integration_id)})
 
 
 def activated_rules(required_checks=None):
@@ -651,7 +681,7 @@ class MergePullRequestTests(unittest.TestCase):
 
     def test_pull_request_accepts_fork_when_identity_and_checks_match(self):
         pull_request_response = valid_pull_request(cross_repository=True)
-        responses = [pull_request_response, valid_checks(), pull_request_response]
+        responses = [pull_request_response, [check_page(valid_checks())]]
         with (
             patch.object(
                 self.module,
@@ -692,6 +722,135 @@ class MergePullRequestTests(unittest.TestCase):
                 "autoMergeRequest",
             ],
         )
+
+    def test_pull_request_binds_required_app_to_the_current_commit_and_workflow(self):
+        checks = [dict(valid_checks()[0], app={"databaseId": 15368})]
+        for integration_id, observed in ((15368, checks), (None, valid_checks())):
+            with self.subTest(integration_id=integration_id):
+                rules = activated_rules(
+                    [{"context": "Repository audit", "integration_id": integration_id}]
+                )
+                with patch.object(
+                    self.module,
+                    "_run_gh_json",
+                    side_effect=[
+                        valid_repository_merge_policy(),
+                        [rules],
+                        {"fork": False},
+                        valid_pull_request(),
+                        [check_page([], more=True), check_page(observed)],
+                        valid_mutation_state(),
+                    ],
+                ) as gh:
+                    result = self.module._validate_pull_request(
+                        REPOSITORY, "main", 17, HEAD_OID
+                    )
+                self.assertEqual(result["headRefOid"], HEAD_OID)
+                command = gh.call_args_list[4].args[0]
+                self.assertEqual(
+                    command[:4], ["api", "graphql", "--paginate", "--slurp"]
+                )
+                self.assertIn("number=17", command)
+                query = command[command.index("-f") + 1]
+                for field in (
+                    "commits(last: 1)",
+                    "oid",
+                    "databaseId",
+                    "event",
+                    "workflow",
+                    "pageInfo",
+                ):
+                    self.assertIn(field, query)
+
+    def test_pull_request_rejects_unproven_or_mismatched_check_app(self):
+        audit = valid_checks()[0]
+        for app in (
+            None,
+            {},
+            {"databaseId": 42},
+            {"databaseId": True},
+            {"databaseId": "15368"},
+        ):
+            with self.subTest(app=app):
+                checks = [
+                    dict(audit, app=app),
+                    dict(audit, event="push", app={"databaseId": 15368}),
+                ]
+                with (
+                    patch.object(
+                        self.module,
+                        "_load_guard_policy",
+                        return_value=valid_policy(15368),
+                    ),
+                    patch.object(
+                        self.module,
+                        "_run_gh_json",
+                        side_effect=[valid_pull_request(), [check_page(checks)]],
+                    ),
+                    self.assertRaisesRegex(
+                        self.module.MergeRequestError, "integration"
+                    ),
+                ):
+                    self.module._validate_pull_request(REPOSITORY, "main", 17, HEAD_OID)
+
+    def test_legacy_status_can_satisfy_only_an_unpinned_context(self):
+        page = check_page(valid_checks())
+        pr = page["data"]["repository"]["pullRequest"]
+        commit = pr["commits"]["nodes"][0]["commit"]
+        commit["statusCheckRollup"]["contexts"]["nodes"].append(
+            {"__typename": "StatusContext", "context": "Unit tests", "state": "SUCCESS"}
+        )
+        for integration_id in (None, 15368):
+            policy = valid_policy() | {("Unit tests", integration_id)}
+            with (
+                self.subTest(integration_id=integration_id),
+                patch.object(self.module, "_load_guard_policy", return_value=policy),
+                patch.object(
+                    self.module,
+                    "_run_gh_json",
+                    side_effect=[valid_pull_request(), [page], valid_mutation_state()],
+                ),
+            ):
+                if integration_id is None:
+                    self.module._validate_pull_request(REPOSITORY, "main", 17, HEAD_OID)
+                else:
+                    with self.assertRaisesRegex(
+                        self.module.MergeRequestError, "integration"
+                    ):
+                        self.module._validate_pull_request(
+                            REPOSITORY, "main", 17, HEAD_OID
+                        )
+
+    def test_pull_request_rejects_stale_or_incomplete_pinned_checks(self):
+        audit = dict(valid_checks()[0], app={"databaseId": 15368})
+        for pages, final_oid, diagnostic in (
+            ([check_page([audit], head_oid=MERGE_OID)], HEAD_OID, "head changed"),
+            ([check_page([audit])], MERGE_OID, "head changed"),
+            ([check_page([audit], more=True)], HEAD_OID, "invalid"),
+            (
+                [dict(check_page([audit]), errors=[{"message": "unavailable"}])],
+                HEAD_OID,
+                "invalid",
+            ),
+            ([{}], HEAD_OID, "invalid"),
+        ):
+            with (
+                self.subTest(pages=pages, final_oid=final_oid),
+                patch.object(
+                    self.module, "_load_guard_policy", return_value=valid_policy(15368)
+                ),
+                patch.object(
+                    self.module,
+                    "_run_gh_json",
+                    side_effect=[
+                        valid_pull_request(),
+                        pages,
+                        valid_mutation_state(head_oid=final_oid),
+                    ],
+                ),
+                self.assertRaisesRegex(self.module.MergeRequestError, diagnostic),
+            ):
+                self.module._validate_pull_request(REPOSITORY, "main", 17, HEAD_OID)
 
     def test_pull_request_rejects_stale_head_before_merge(self):
         with (
@@ -760,7 +919,7 @@ class MergePullRequestTests(unittest.TestCase):
             patch.object(
                 self.module,
                 "_run_gh_json",
-                side_effect=[valid_pull_request(), failed_checks],
+                side_effect=[valid_pull_request(), [check_page(failed_checks)]],
             ),
             patch.object(
                 self.module,
@@ -804,7 +963,7 @@ class MergePullRequestTests(unittest.TestCase):
                     patch.object(
                         self.module,
                         "_run_gh_json",
-                        side_effect=[valid_pull_request(), checks],
+                        side_effect=[valid_pull_request(), [check_page(checks)]],
                     ),
                     patch.object(
                         self.module,
@@ -867,7 +1026,7 @@ class MergePullRequestTests(unittest.TestCase):
             patch.object(
                 self.module,
                 "_run_gh_json",
-                side_effect=[pull_request_response, checks, pull_request_response],
+                side_effect=[pull_request_response, [check_page(checks)]],
             ),
             patch.object(
                 self.module,
@@ -1214,7 +1373,7 @@ class MergePullRequestTests(unittest.TestCase):
 
         self.assertEqual(
             required_checks,
-            frozenset({"Repository audit", "Unit tests"}),
+            frozenset({("Repository audit", None), ("Unit tests", None)}),
         )
         self.assertEqual(
             gh_json.call_args_list[0].args[0],
@@ -1267,7 +1426,7 @@ class MergePullRequestTests(unittest.TestCase):
                 ):
                     self.assertEqual(
                         self.module._load_guard_policy(REPOSITORY, "main"),
-                        frozenset({"Repository audit"}),
+                        valid_policy(integration_id),
                     )
 
         for integration_id in (True, False, "15368", 0, -1):
@@ -1362,12 +1521,14 @@ class MergePullRequestTests(unittest.TestCase):
             patch.object(
                 self.module,
                 "_load_guard_policy",
-                return_value=frozenset({"Repository audit", "Unit tests"}),
+                return_value=frozenset(
+                    {("Repository audit", None), ("Unit tests", None)}
+                ),
             ),
             patch.object(
                 self.module,
                 "_run_gh_json",
-                side_effect=[valid_pull_request(), valid_checks()],
+                side_effect=[valid_pull_request(), [check_page(valid_checks())]],
             ),
             patch.object(
                 self.module,
@@ -1460,7 +1621,10 @@ class MergePullRequestTests(unittest.TestCase):
                     patch.object(
                         self.module,
                         "_run_gh_json",
-                        side_effect=[valid_pull_request(), valid_checks()],
+                        side_effect=[
+                            valid_pull_request(),
+                            [check_page(valid_checks())],
+                        ],
                     ),
                     patch.object(
                         self.module,
@@ -1509,7 +1673,7 @@ class MergePullRequestTests(unittest.TestCase):
                     patch.object(
                         self.module,
                         "_run_gh_json",
-                        side_effect=[valid_pull_request(), checks],
+                        side_effect=[valid_pull_request(), [check_page(checks)]],
                     ),
                     patch.object(
                         self.module,
@@ -2562,6 +2726,87 @@ class MergePullRequestTests(unittest.TestCase):
                     False,
                 )
 
+    def test_dependabot_invalid_squash_message_blocks_merge_before_pr_checks(self):
+        for candidate, rule in (
+            (DEPENDABOT_TITLE, "header-max-length"),
+            ("build(deps): bump markdownlint-cli2", "scope-enum"),
+            (
+                "build(tools): update markdownlint-cli2\n\n" + "x" * 73,
+                "body-max-line-length",
+            ),
+        ):
+            raw = (candidate + "\n").encode()
+            event = self.write_event(valid_event(raw))
+
+            def reject(arguments, **_kwargs):
+                self.assertEqual(arguments[1], "--edit")
+                self.assertEqual(pathlib.Path(arguments[2]).read_bytes(), raw)
+                return completed(arguments, stderr=rule, returncode=1)
+
+            with (
+                self.subTest(rule=rule),
+                patch.object(
+                    self.module,
+                    "_resolve_commitlint_command",
+                    return_value="commitlint",
+                ),
+                patch.object(self.module.subprocess, "run", side_effect=reject) as lint,
+                patch.object(self.module, "_validate_pull_request") as validate,
+                patch.object(self.module, "_run_gh") as merge,
+            ):
+                code, _, error = self.run_main(["execute", "--event-file", str(event)])
+                self.assertEqual(code, 1, error)
+                self.assertIn(rule, error)
+                lint.assert_called_once()
+                validate.assert_not_called()
+                merge.assert_not_called()
+
+    def test_dependabot_squash_uses_the_explicit_validated_message_byte_for_byte(self):
+        subject = "build(tools): update markdownlint-cli2"
+        body = "Refresh the quality lock for markdownlint-cli2 0.23.3.\n"
+        raw = f"{subject}\n\n{body}".encode()
+        event = self.write_event(valid_event(raw))
+        pull_request = dict(
+            valid_pull_request(),
+            title=DEPENDABOT_TITLE,
+            author={"login": "dependabot[bot]"},
+        )
+        linted = []
+
+        def merge(arguments):
+            self.assertEqual(linted, [raw])
+            payload = json.loads(
+                pathlib.Path(arguments[-1]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                payload,
+                {
+                    "sha": HEAD_OID,
+                    "merge_method": "squash",
+                    "commit_title": subject,
+                    "commit_message": body,
+                },
+            )
+            return completed(arguments)
+
+        with (
+            patch.object(
+                self.module,
+                "_validate_message_with_commitlint",
+                side_effect=lambda path: linted.append(path.read_bytes()),
+            ),
+            patch.object(
+                self.module, "_validate_pull_request", return_value=pull_request
+            ) as validate,
+            patch.object(self.module, "_run_gh", side_effect=merge) as gh,
+            patch.object(self.module, "_post_merge_message", return_value=raw),
+        ):
+            code, _, error = self.run_main(["execute", "--event-file", str(event)])
+        self.assertEqual(code, 0, error)
+        validate.assert_called_once_with(REPOSITORY, "main", 17, HEAD_OID)
+        gh.assert_called_once()
+        self.assertEqual(linted, [raw, raw])
+
     def test_execute_dry_run_revalidates_without_merge(self):
         event_path = self.write_event(valid_event())
         with (
@@ -2596,7 +2841,7 @@ class MergePullRequestTests(unittest.TestCase):
                 "_run_gh_json",
                 side_effect=[
                     valid_pull_request(),
-                    valid_checks(),
+                    [check_page(valid_checks())],
                     valid_mutation_state(base_ref_name="other"),
                 ],
             ),

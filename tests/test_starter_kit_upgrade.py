@@ -17,6 +17,7 @@ import time
 import unittest
 from unittest import mock
 import zipfile
+import zlib
 
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "tools" / "starter-kit-upgrade.py"
@@ -229,6 +230,103 @@ class StarterKitUpgradeTests(unittest.TestCase):
         manifest, files = UPGRADE.load_upgrade(self.upgrade_package)
         return manifest, files, UPGRADE.evaluate_target(manifest, files, target)
 
+    def test_baseline_plan_preserves_all_strategies_fields_and_order(self):
+        target = self.create_target()
+        (target / "project notes.txt").write_bytes(b"untouched")
+        _, _, plan = self.load_plan(target)
+        expected = []
+        for path, strategy, action in (
+            ("AGENTS.md", "agent-rules", "delegate-agent-rules"),
+            ("BRANCH_RULES.md", "agent-rules", "delegate-agent-rules"),
+            ("CODING_RULES.md", "agent-rules", "delegate-agent-rules"),
+            ("COMMIT_RULES.md", "agent-rules", "delegate-agent-rules"),
+            ("DOCUMENTATION_RULES.md", "agent-rules", "delegate-agent-rules"),
+            ("LANGUAGE_RULES.md", "agent-rules", "delegate-agent-rules"),
+            ("README.md", "initialize-only", "review-initialize-only"),
+            ("RELEASE_RULES.md", "agent-rules", "delegate-agent-rules"),
+            (UPGRADE.PROVENANCE_PATH, "agent-rules", "update"),
+            (UPGRADE.FILES_MANIFEST_PATH, "replace", "add"),
+            ("a.txt", "replace", "update"),
+            ("merge.txt", "merge", "update"),
+            ("new.txt", "replace", "add"),
+            (UPGRADE.STARTER_MANIFEST_PATH, "starter-kit-state", "update"),
+        ):
+            base = self.base_files.get(path)
+            digest = UPGRADE.sha256_bytes(base) if base is not None else None
+            expected.append(
+                {
+                    "path": path,
+                    "strategy": strategy,
+                    "action": action,
+                    "localCanonicalSha256": digest,
+                    "baseCanonicalSha256": digest,
+                    "newCanonicalSha256": UPGRADE.sha256_bytes(self.new_files[path]),
+                    "localMode": stat.S_IMODE((target / path).stat().st_mode)
+                    if os.name != "nt" and base is not None
+                    else None,
+                    "modeAligned": os.name == "nt" or base is not None,
+                    "modeOnly": False,
+                }
+            )
+        self.assertEqual(
+            json_bytes(plan),
+            json_bytes(
+                {
+                    "schemaVersion": 2,
+                    "target": str(target),
+                    "provenance": "base",
+                    "clean": True,
+                    "preservedUntrackedPaths": ["project notes.txt"],
+                    "actions": expected,
+                    "obsoletePaths": ["removed.txt"],
+                    "summary": {
+                        "add": 2,
+                        "aligned": 0,
+                        "delegate-agent-rules": 7,
+                        "conflict-merge": 0,
+                        "conflict-missing": 0,
+                        "conflict-modified": 0,
+                        "merge": 0,
+                        "preserve": 0,
+                        "review-initialize-only": 1,
+                        "update": 4,
+                    },
+                    "applicable": True,
+                }
+            ),
+        )
+
+    def test_plan_distinguishes_conflicts_and_blocking_git_paths(self):
+        target = self.create_target()
+        (target / "a.txt").unlink()
+        (target / "merge.txt").write_bytes(b"conflicting edit\n")
+        (target / "new.txt").write_bytes(b"custom file\n")
+        manifest, files = UPGRADE.load_upgrade(self.upgrade_package)
+        planning = importlib.import_module("starter_kit_upgrade.planning")
+        journal = mock.Mock()
+        status = f"?? z.txt\0?? {UPGRADE.ADOPTION_PATH}\0 M a.txt\0?? a\nb.txt\0"
+        with (
+            mock.patch.object(
+                planning,
+                "run_git",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, "true\n\n"),
+                    subprocess.CompletedProcess([], 0, status),
+                ],
+            ),
+            mock.patch.object(planning, "merge_text_payload", return_value=None),
+        ):
+            plan = UPGRADE.evaluate_target(manifest, files, target, journal)
+        self.assertFalse(plan["clean"])
+        self.assertFalse(plan["applicable"])
+        self.assertEqual(plan["preservedUntrackedPaths"], ["a\nb.txt", "z.txt"])
+        for conflict in ("conflict-merge", "conflict-modified", "conflict-missing"):
+            self.assertEqual(plan["summary"][conflict], 1)
+        for blocked in (f"?? {UPGRADE.ADOPTION_PATH}", " M a.txt"):
+            journal.write.assert_any_call(
+                "WARNING", "target-analysis", f"BLOCKING_GIT_STATUS={blocked}"
+            )
+
     def rebuild_content_upgrade(self, base, new, path="merge.txt"):
         self.base_files[path] = base
         self.new_files[path] = new
@@ -387,6 +485,22 @@ class StarterKitUpgradeTests(unittest.TestCase):
         state = json.loads((target / UPGRADE.STARTER_MANIFEST_PATH).read_bytes())
         self.assertEqual(state["source"]["ref"], "v1.0.0")
         self.assertEqual(state["current"]["ref"], "v2.0.0")
+
+    def test_starter_manifest_requires_integer_schema(self):
+        manifest = starter_manifest("v1.0.0")
+        self.assertEqual(
+            UPGRADE.parse_starter_manifest(json_bytes(manifest), "legacy"), manifest
+        )
+        for schema in (True, False, 1.0, 1.5, "1", None, [], {}):
+            with (
+                self.subTest(schema=schema),
+                self.assertRaisesRegex(
+                    UPGRADE.UpgradeError, "Unsupported starter-kit manifest schema"
+                ),
+            ):
+                UPGRADE.parse_starter_manifest(
+                    json_bytes({**manifest, "schemaVersion": schema}), "legacy"
+                )
 
     def test_invalid_adoption_schema_types_return_no_evidence_without_git(self):
         manifest, _ = UPGRADE.load_upgrade(self.upgrade_package)
@@ -828,6 +942,29 @@ print(upgrade.VERSION)
             for public_name in public_names:
                 self.assertIn(public_name, module.__all__)
 
+    def test_plan_rejects_subdirectory_even_with_valid_starter_files(self):
+        target = self.create_target()
+        nested = target / "nested"
+        nested.mkdir()
+        for path, content in self.base_files.items():
+            (nested / path).write_bytes(content)
+
+        for directory in (nested, target / ".git"):
+            with self.subTest(directory=directory):
+                with self.assertRaisesRegex(UPGRADE.UpgradeError, "Git worktree root"):
+                    self.load_plan(directory)
+
+    def test_plan_accepts_main_and_linked_worktree_roots(self):
+        target = self.create_target("dépôt principal")
+        linked = self.root / "linked worktree"
+        self.run_git(target, "worktree", "add", "--detach", str(linked), "HEAD")
+
+        for root in (target, linked):
+            with self.subTest(root=root):
+                _, _, plan = self.load_plan(root)
+                self.assertTrue(plan["applicable"])
+                self.assertEqual(plan["target"], str(root))
+
     def test_build_plan_and_apply_preserve_local_repository_files(self):
         local_provenance = json.loads(self.base_provenance)
         local_provenance["agentRules"]["ref"] = "v1.0.1-local"
@@ -973,6 +1110,74 @@ print(upgrade.VERSION)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.startswith("git version "))
 
+    def test_upgrade_hashes_each_input_archive_once_when_logging(self):
+        archive = importlib.import_module("starter_kit_upgrade.archive")
+        common = importlib.import_module("starter_kit_upgrade.common")
+        arguments = argparse.Namespace(
+            base_package=self.base_package,
+            new_package=self.new_package,
+            output=self.root / "logged.zip",
+            dry_run=False,
+        )
+        digest = mock.Mock(wraps=common.sha256_file)
+        with (
+            mock.patch.object(common, "sha256_file", digest),
+            mock.patch.object(archive, "sha256_file", digest),
+            redirect_stdout(io.StringIO()),
+        ):
+            UPGRADE.build_upgrade(arguments, mock.Mock())
+        self.assertCountEqual(
+            [call.args[0].resolve(strict=True) for call in digest.call_args_list],
+            [
+                path.resolve(strict=True)
+                for path in (self.base_package, self.new_package, arguments.output)
+            ],
+        )
+        self.assertEqual(
+            UPGRADE.read_archive(arguments.output),
+            UPGRADE.read_archive(self.upgrade_package),
+        )
+
+    def test_upgrade_computes_each_managed_canonical_digest_once(self):
+        archive = importlib.import_module("starter_kit_upgrade.archive")
+        with mock.patch.object(
+            archive, "content_metadata", wraps=archive.content_metadata
+        ) as metadata:
+            _, managed = UPGRADE.validate_new_package(self.new_files)
+        self.assertEqual(metadata.call_count, len(managed))
+
+    def test_upgrade_minimal_archive_at_exact_uncompressed_limit(self):
+        archive = importlib.import_module("starter_kit_upgrade.archive")
+        inventory = json.loads(self.new_files[UPGRADE.FILES_MANIFEST_PATH])
+        inventory["files"] = [
+            e for e in inventory["files"] if e["path"] == UPGRADE.PROVENANCE_PATH
+        ]
+        self.write_zip(
+            self.base_package, {UPGRADE.PROVENANCE_PATH: self.base_provenance}
+        )
+        self.write_zip(
+            self.new_package,
+            {
+                UPGRADE.PROVENANCE_PATH: self.new_provenance,
+                UPGRADE.FILES_MANIFEST_PATH: json_bytes(inventory),
+            },
+        )
+        self.upgrade_package.unlink()
+        self.build_upgrade()
+        expected = UPGRADE.read_archive(self.upgrade_package)
+        limit = sum(map(len, expected.values()))
+        self.upgrade_package.unlink()
+        with mock.patch.object(archive, "MAX_ARCHIVE_SIZE", limit):
+            self.build_upgrade()
+            self.assertEqual(UPGRADE.read_archive(self.upgrade_package), expected)
+        self.upgrade_package.unlink()
+        with (
+            mock.patch.object(archive, "MAX_ARCHIVE_SIZE", limit - 1),
+            self.assertRaisesRegex(UPGRADE.UpgradeError, "expands beyond"),
+        ):
+            self.build_upgrade()
+        self.assertFalse(self.upgrade_package.exists())
+
     def test_toolkit_rebuild_ignores_clock_and_package_mtime(self):
         outputs = []
         for timestamp in (1609459200, 1704067200):
@@ -988,6 +1193,129 @@ print(upgrade.VERSION)
                 self.assertEqual(UPGRADE.build_toolkit(arguments), 0)
             outputs.append(output.read_bytes())
         self.assertEqual(outputs[0], outputs[1])
+
+    def create_rollback(self, directory=None):
+        target = self.root / "target"
+        target.mkdir(exist_ok=True)
+        (target / "a.txt").write_bytes(self.base_files["a.txt"])
+        (target / "merge.txt").write_bytes(self.base_files["merge.txt"])
+        return UPGRADE.create_rollback_archive(
+            target,
+            directory or self.backup_directory,
+            [
+                {"path": "a.txt", "action": "update"},
+                {"path": "merge.txt", "action": "merge"},
+                {"path": "new.txt", "action": "add"},
+            ],
+        )
+
+    def test_rollback_archive_cleans_up_on_second_member_failure(self):
+        write = zipfile.ZipFile.write
+
+        def fail_second(archive, path, name):
+            if name == "files/merge.txt":
+                raise OSError("second member")
+            write(archive, path, name)
+
+        with (
+            mock.patch.object(zipfile.ZipFile, "write", fail_second),
+            self.assertRaisesRegex(OSError, "second member"),
+        ):
+            self.create_rollback()
+        self.assertEqual(list(self.backup_directory.iterdir()), [])
+
+    def test_rollback_archive_cleans_up_on_close_failure(self):
+        close = zipfile.ZipFile.close
+
+        def fail_close(archive):
+            writing = archive.fp is not None and archive.mode != "r"
+            close(archive)
+            if writing:
+                raise OSError("close failed")
+
+        with (
+            mock.patch.object(zipfile.ZipFile, "close", fail_close),
+            self.assertRaisesRegex(OSError, "close failed"),
+        ):
+            self.create_rollback()
+        self.assertEqual(list(self.backup_directory.iterdir()), [])
+
+    def test_rollback_archive_preserves_concurrent_publication(self):
+        output = self.backup_directory / f"target-starter-upgrade-{os.getpid()}.zip"
+        close = zipfile.ZipFile.close
+
+        def publish_on_close(archive):
+            writing = archive.fp is not None and archive.mode != "r"
+            close(archive)
+            if writing:
+                output.write_bytes(b"winner")
+
+        with (
+            mock.patch.object(zipfile.ZipFile, "close", publish_on_close),
+            self.assertRaisesRegex(UPGRADE.UpgradeError, "already exists"),
+        ):
+            self.create_rollback()
+        self.assertEqual(list(self.backup_directory.iterdir()), [output])
+        self.assertEqual(output.read_bytes(), b"winner")
+
+    def test_rollback_archive_requires_complete_manifest(self):
+        write = zipfile.ZipFile.writestr
+        for index, manifest in enumerate((None, b'{"schemaVersion": 2}')):
+            with self.subTest(manifest=manifest):
+                directory = self.backup_directory / str(index)
+                directory.mkdir()
+
+                def damage_manifest(archive, name, data):
+                    if manifest is not None:
+                        write(archive, name, manifest)
+
+                with (
+                    mock.patch.object(zipfile.ZipFile, "writestr", damage_manifest),
+                    self.assertRaisesRegex(UPGRADE.UpgradeError, "Invalid rollback"),
+                ):
+                    self.create_rollback(directory)
+                self.assertEqual(list(directory.iterdir()), [])
+
+    def test_rollback_archive_requires_all_saved_members(self):
+        with (
+            mock.patch.object(zipfile.ZipFile, "write"),
+            self.assertRaisesRegex(UPGRADE.UpgradeError, "Invalid rollback"),
+        ):
+            self.create_rollback()
+        self.assertEqual(list(self.backup_directory.iterdir()), [])
+
+    def test_rollback_archive_rejects_lost_source(self):
+        target = self.root / "target"
+        target.mkdir()
+        with self.assertRaisesRegex(UPGRADE.UpgradeError, "changed after planning"):
+            UPGRADE.create_rollback_archive(
+                target, self.backup_directory, [{"path": "a.txt", "action": "update"}]
+            )
+        self.assertEqual(list(self.backup_directory.iterdir()), [])
+
+    def test_rollback_archive_rejects_damaged_content(self):
+        for error in (zipfile.BadZipFile("corrupt ZIP"), "files/a.txt"):
+            with (
+                self.subTest(error=error),
+                mock.patch.object(zipfile.ZipFile, "testzip", side_effect=[error]),
+                self.assertRaisesRegex(UPGRADE.UpgradeError, "Invalid rollback"),
+            ):
+                self.create_rollback()
+            self.assertEqual(list(self.backup_directory.iterdir()), [])
+
+    def test_rollback_archive_records_saved_and_created_paths(self):
+        output = self.create_rollback()
+        with zipfile.ZipFile(output) as archive:
+            self.assertEqual(
+                json.loads(archive.read("rollback-manifest.json")),
+                {
+                    "schemaVersion": 2,
+                    "savedPaths": ["a.txt", "merge.txt"],
+                    "createdPaths": ["new.txt"],
+                },
+            )
+            for name in ("a.txt", "merge.txt"):
+                self.assertEqual(archive.read("files/" + name), self.base_files[name])
 
     def test_archive_builders_preserve_raced_output_and_clean_temporary_files(self):
         close_zip = zipfile.ZipFile.close
@@ -1514,7 +1842,7 @@ print(upgrade.VERSION)
             "COMPLIANT_WITH_FOLLOW_UP",
         )
 
-    def test_current_adoption_rejects_unrelated_evidence_commit(self):
+    def test_adoption_requires_full_commit_ids_at_both_validation_steps(self):
         target = self.create_target()
         manifest, files, plan = self.load_plan(target)
         UPGRADE.apply_upgrade(manifest, files, target, plan, self.backup_directory)
@@ -1532,12 +1860,37 @@ print(upgrade.VERSION)
             capture_output=True,
             text=True,
         ).stdout.strip()
-        adoption_path = target / ".starter-kit-adoption.json"
+        adoption_path = target / UPGRADE.ADOPTION_PATH
         adoption = json.loads(adoption_path.read_text(encoding="utf-8"))
-        adoption["repositoryCommit"] = unrelated_commit
-        adoption_path.write_bytes(json_bytes(adoption))
-
-        self.assertFalse(UPGRADE.target_adoption_is_current(manifest, target))
+        commit = adoption["repositoryCommit"]
+        self.assertEqual(
+            UPGRADE.validate_adoption(target, manifest, adoption_path), adoption
+        )
+        self.assertTrue(UPGRADE.target_adoption_is_current(manifest, target))
+        tag = (
+            f"object {commit}\ntype commit\ntag evidence\n"
+            "tagger Test <test@example.com> 1700000000 +0000\n\nevidence\n"
+        )
+        tag_id = subprocess.check_output(
+            ["git", "-C", str(target), "mktag"], input=tag.encode("ascii")
+        )
+        for evidence in (
+            "HEAD",
+            "HEAD^{commit}",
+            commit[:12],
+            commit[:40] if len(commit) == 64 else commit[:-1],
+            "x" * len(commit),
+            tag_id.decode("ascii").strip(),
+            unrelated_commit,
+        ):
+            adoption["repositoryCommit"] = evidence
+            adoption_path.write_bytes(json_bytes(adoption))
+            with self.subTest(evidence=evidence, phase="plan"):
+                self.assertIsNone(
+                    UPGRADE.validate_adoption(target, manifest, adoption_path)
+                )
+            with self.subTest(evidence=evidence, phase="post-verification"):
+                self.assertFalse(UPGRADE.target_adoption_is_current(manifest, target))
 
     def test_invalid_provenance_blocks_application(self):
         target = self.create_target()
@@ -1762,6 +2115,81 @@ print(upgrade.VERSION)
                     "conflict-modified",
                 )
 
+    def test_archive_read_failures_are_concise_and_preserve_verbose_cause(self):
+        member = "file.txt"
+        self.write_zip(self.upgrade_package, {member: b"content"})
+        original = self.upgrade_package.read_bytes()
+        directory = original.index(b"PK\x01\x02")
+        # Set the flags and method in both the local and central headers.
+        encrypted = bytearray(original)
+        encrypted[6] |= 1
+        encrypted[directory + 8] |= 1
+        unsupported = bytearray(original)
+        unsupported[8] = unsupported[directory + 10] = 99
+        unsupported_version = bytearray(original)
+        unsupported_version[directory + 6] = 255
+        damaged = bytearray(original)
+        damaged[30 + len(member)] = 7  # Reserved DEFLATE block type.
+        arguments = [
+            "--dry-run",
+            "plan",
+            "--upgrade-package",
+            str(self.upgrade_package),
+            "--target",
+            str(self.root),
+        ]
+        for data, message, cause in (
+            (encrypted, "Encrypted ZIP", RuntimeError),
+            (unsupported, "Unsupported ZIP", NotImplementedError),
+            (unsupported_version, "Unsupported ZIP", NotImplementedError),
+            (damaged, "Invalid ZIP", zlib.error),
+            (original[:-22], "Invalid ZIP", zipfile.BadZipFile),
+        ):
+            with self.subTest(cause=cause):
+                self.upgrade_package.write_bytes(data)
+                code, stdout, stderr = self.run_main(arguments)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn(f"Error: {message}", stderr)
+                self.assertIn(str(self.upgrade_package.resolve()), stderr)
+                self.assertNotIn("Traceback", stderr)
+                with self.assertRaises(UPGRADE.UpgradeError) as raised:
+                    self.run_main(["--verbose", *arguments])
+                self.assertIsInstance(raised.exception.__cause__, cause)
+                self.assertEqual(self.upgrade_package.read_bytes(), data)
+                self.assertFalse((self.root / "logs").exists())
+
+    def test_archive_read_reports_corrupt_optional_codec_streams(self):
+        for codec, method, offset in (
+            ("bz2", zipfile.ZIP_BZIP2, 0),
+            ("lzma", zipfile.ZIP_LZMA, 4),  # Skip ZIP's LZMA properties header.
+            ("zstd", getattr(zipfile, "ZIP_ZSTANDARD", None), 0),
+        ):
+            if getattr(zipfile, codec, None) is None:
+                continue
+            with self.subTest(codec=codec):
+                with zipfile.ZipFile(self.upgrade_package, "w", method) as archive:
+                    archive.writestr("a", b"sample")
+                damaged = bytearray(self.upgrade_package.read_bytes())
+                damaged[31 + offset] = 255
+                self.upgrade_package.write_bytes(damaged)
+                with self.assertRaisesRegex(UPGRADE.UpgradeError, "Invalid ZIP"):
+                    UPGRADE.read_archive(self.upgrade_package)
+
+    def test_archive_read_reports_missing_codec_and_preserves_unexpected_errors(self):
+        with (
+            mock.patch.object(zipfile, "zlib", None),
+            self.assertRaisesRegex(UPGRADE.UpgradeError, "Unsupported ZIP"),
+        ):
+            UPGRADE.read_archive(self.upgrade_package)
+        for failure in (RuntimeError("unexpected reader failure"), PermissionError()):
+            with (
+                self.subTest(failure=failure),
+                mock.patch.object(zipfile.ZipFile, "read", side_effect=failure),
+                self.assertRaises(type(failure)) as raised,
+            ):
+                UPGRADE.read_archive(self.upgrade_package)
+            self.assertIs(raised.exception, failure)
+
     def test_archive_rejects_canonical_duplicates_and_special_members(self):
         for index, names in enumerate((("A.txt", "a.txt"), ("a/", "A/"), ("a/", "a"))):
             with self.subTest(names=names):
@@ -1810,6 +2238,150 @@ print(upgrade.VERSION)
         self.write_zip(conflict, {"Parent": b"file", "parent/child": b"child"})
         with self.assertRaises(UPGRADE.UpgradeError):
             UPGRADE.read_archive(conflict)
+
+    def test_reserved_strategies_are_enforced_in_packages_and_upgrades(self):
+        original, files = UPGRADE.load_upgrade(self.upgrade_package)
+        inventory = json.loads(self.new_files[UPGRADE.FILES_MANIFEST_PATH])
+        cases = [
+            (entry["path"], "replace")
+            for entry in inventory["files"]
+            if entry["strategy"] in {"agent-rules", "starter-kit-state"}
+        ]
+        cases.extend([("a.txt", "agent-rules"), (UPGRADE.PROVENANCE_PATH, "merge")])
+        for path, strategy in cases:
+            diagnostic = re.escape(f"Invalid upgrade strategy for {path}")
+            with self.subTest(path=path, strategy=strategy, source="package"):
+                managed = copy.deepcopy(inventory)
+                item = next(e for e in managed["files"] if e["path"] == path)
+                item["strategy"] = strategy
+                package = dict(self.new_files)
+                package[UPGRADE.FILES_MANIFEST_PATH] = json_bytes(managed)
+                with self.assertRaisesRegex(UPGRADE.UpgradeError, diagnostic):
+                    UPGRADE.validate_new_package(package)
+            with self.subTest(path=path, strategy=strategy, source="upgrade"):
+                manifest = copy.deepcopy(original)
+                item = next(e for e in manifest["entries"] if e["path"] == path)
+                item["strategy"] = strategy
+                files[UPGRADE.UPGRADE_MANIFEST_PATH] = json_bytes(manifest)
+                invalid = self.root / "invalid-strategy.zip"
+                self.write_zip(invalid, files)
+                with self.assertRaisesRegex(UPGRADE.UpgradeError, diagnostic):
+                    UPGRADE.load_upgrade(invalid)
+
+    def test_reserved_strategies_reject_case_aliases_and_legacy_state(self):
+        for path, alias, version in (
+            ("AGENTS.md", "Agents.md", 3),
+            (UPGRADE.STARTER_MANIFEST_PATH, UPGRADE.STARTER_MANIFEST_PATH, 2),
+            (UPGRADE.PROVENANCE_PATH, UPGRADE.PROVENANCE_PATH, 2),
+        ):
+            with self.subTest(path=path):
+                package = dict(self.new_files)
+                inventory = json.loads(package[UPGRADE.FILES_MANIFEST_PATH])
+                item = next(e for e in inventory["files"] if e["path"] == path)
+                package[alias] = package.pop(path)
+                item.update(path=alias, strategy="replace")
+                inventory.update(files=[item], schemaVersion=version)
+                package[UPGRADE.FILES_MANIFEST_PATH] = json_bytes(inventory)
+                with self.assertRaisesRegex(UPGRADE.UpgradeError, re.escape(alias)):
+                    UPGRADE.validate_new_package(package)
+
+    def legacy_rule_replacements(self):
+        inventory = json.loads(self.new_files[UPGRADE.FILES_MANIFEST_PATH])
+        manifest, files = UPGRADE.load_upgrade(self.upgrade_package)
+        for document, key in ((inventory, "files"), (manifest, "entries")):
+            document[key] = [
+                e for e in document[key] if e["strategy"] != "starter-kit-state"
+            ]
+            for entry in document[key]:
+                if entry["strategy"] == "agent-rules":
+                    entry["strategy"] = "replace"
+        inventory["schemaVersion"] = 1
+        for item in inventory["files"]:
+            item.pop("canonicalSha256")
+            item.pop("contentKind")
+        return inventory, manifest, files
+
+    def write_legacy_rule_upgrade(self, inventory, manifest, files):
+        content = json_bytes(inventory)
+        item = next(
+            e for e in manifest["entries"] if e["path"] == UPGRADE.FILES_MANIFEST_PATH
+        )
+        files[item["payload"]] = content
+        item["newSha256"] = UPGRADE.sha256_bytes(content)
+        item["newCanonicalSha256"] = UPGRADE.content_metadata(content)[1]
+        files[UPGRADE.UPGRADE_MANIFEST_PATH] = json_bytes(manifest)
+        legacy = self.root / "legacy-rules.zip"
+        self.write_zip(legacy, files)
+        return legacy
+
+    def test_reserved_strategies_for_legacy_rule_replacements(self):
+        inventory, manifest, files = self.legacy_rule_replacements()
+        package = dict(self.new_files)
+        package[UPGRADE.FILES_MANIFEST_PATH] = json_bytes(inventory)
+        _, managed = UPGRADE.validate_new_package(package)
+        for version in (1, 2, 3, 4):
+            with self.subTest(version=version):
+                manifest["schemaVersion"] = version
+                legacy = self.write_legacy_rule_upgrade(inventory, manifest, files)
+                loaded, payloads = UPGRADE.load_upgrade(legacy)
+                self.assertEqual(payloads, files)
+                self.assertEqual(
+                    {e["path"]: e["strategy"] for e in loaded["entries"]},
+                    {
+                        **{e["path"]: e["strategy"] for e in managed},
+                        UPGRADE.FILES_MANIFEST_PATH: "replace",
+                    },
+                )
+        strategies = {e["path"]: e["strategy"] for e in managed}
+        self.assertEqual(strategies["AGENTS.md"], "agent-rules")
+        self.assertEqual(strategies[UPGRADE.PROVENANCE_PATH], "agent-rules")
+        self.assertEqual(strategies["a.txt"], "replace")
+        self.assertEqual(strategies["README.md"], "initialize-only")
+
+    def test_reserved_strategies_reject_inconsistent_legacy_inventory(self):
+        for field, value in (
+            ("sha256", "0" * 64),
+            ("strategy", "agent-rules"),
+            ("mode", "100755"),
+            ("path", "other.md"),
+            ("schemaVersion", True),
+            ("schemaVersion", 2),
+        ):
+            with self.subTest(field=field, value=value):
+                inventory, manifest, files = self.legacy_rule_replacements()
+                item = next(e for e in inventory["files"] if e["path"] == "AGENTS.md")
+                if field == "schemaVersion":
+                    inventory[field] = value
+                else:
+                    item[field] = value
+                legacy = self.write_legacy_rule_upgrade(inventory, manifest, files)
+                with self.assertRaises(UPGRADE.UpgradeError):
+                    UPGRADE.load_upgrade(legacy)
+
+    def test_reserved_strategies_require_complete_legacy_inventory(self):
+        for defect in ("missing", "duplicate", "invalid", "absent", "undeclared"):
+            with self.subTest(defect=defect):
+                inventory, manifest, files = self.legacy_rule_replacements()
+                records = inventory["files"]
+                if defect == "missing":
+                    records.pop()
+                elif defect == "duplicate":
+                    records.append(records[0])
+                elif defect == "invalid":
+                    records[0] = None
+                legacy = self.write_legacy_rule_upgrade(inventory, manifest, files)
+                if defect == "absent":
+                    files.pop(UPGRADE.PAYLOAD_PREFIX + UPGRADE.FILES_MANIFEST_PATH)
+                elif defect == "undeclared":
+                    manifest["entries"] = [
+                        e
+                        for e in manifest["entries"]
+                        if e["path"] != UPGRADE.FILES_MANIFEST_PATH
+                    ]
+                    files[UPGRADE.UPGRADE_MANIFEST_PATH] = json_bytes(manifest)
+                self.write_zip(legacy, files)
+                with self.assertRaises(UPGRADE.UpgradeError):
+                    UPGRADE.load_upgrade(legacy)
 
     def test_upgrade_manifest_rejects_invalid_consumed_fields(self):
         original, files = UPGRADE.load_upgrade(self.upgrade_package)
@@ -2400,6 +2972,45 @@ print(upgrade.VERSION)
                 self.assertEqual(len(list(backup_directory.glob("*.zip"))), 1)
                 self.assertIn(UPGRADE.ADOPTION_PATH, "\n".join(error.__notes__))
 
+    def test_restored_files_are_not_reported_as_failures_when_logging_fails(self):
+        application = importlib.import_module("starter_kit_upgrade.application")
+        for action in ("ROLLBACK_DELETE", "ROLLBACK_RESTORE"):
+            with self.subTest(action=action):
+                target = self.create_target(action)
+                manifest, files, plan = self.load_plan(target)
+                error = OSError("write failed")
+
+                class FailingJournal(UPGRADE.RunJournal):
+                    def write(self, level, phase, message):
+                        if f"action={action} result=RESTORED" in message:
+                            raise OSError("disk full")
+                        super().write(level, phase, message)
+
+                def failing_writer(path, content, mode):
+                    if path.name == "starter-kit-manifest.json":
+                        raise error
+                    UPGRADE.write_payload(path, content, mode)
+
+                stderr = io.StringIO()
+                with redirect_stderr(stderr), self.assertRaises(OSError) as raised:
+                    application.apply_upgrade(
+                        manifest,
+                        files,
+                        target,
+                        plan,
+                        self.backup_directory,
+                        FailingJournal("apply", []),
+                        payload_writer=failing_writer,
+                    )
+                self.assertIs(raised.exception, error)
+                self.assertFalse((target / "new.txt").exists())
+                for relative, content in self.base_files.items():
+                    self.assertEqual((target / relative).read_bytes(), content)
+                for diagnostic in (stderr.getvalue(), "\n".join(error.__notes__)):
+                    self.assertIn("Rollback journal unavailable", diagnostic)
+                    self.assertIn("disk full", diagnostic)
+                    self.assertNotIn("Rollback incomplete", diagnostic)
+
     def test_rollback_diagnostic_failures_preserve_primary_error_and_other_files(self):
         application = importlib.import_module("starter_kit_upgrade.application")
         target = self.create_target()
@@ -2452,6 +3063,11 @@ print(upgrade.VERSION)
         )
         self.assertEqual(len(list(self.backup_directory.glob("*.zip"))), 1)
         notes = "\n".join(error.__notes__)
+        incomplete = next(
+            note for note in error.__notes__ if note.startswith("Rollback incomplete")
+        )
+        self.assertIn("restoration denied", incomplete)
+        self.assertNotIn("journal unavailable", incomplete)
         for diagnostic in (
             "a.txt",
             "restoration denied",
@@ -2496,6 +3112,8 @@ print(upgrade.VERSION)
         self.assertFalse((target / UPGRADE.FILES_MANIFEST_PATH).exists())
         self.assertIn("a.txt", stderr.getvalue())
         self.assertIn("restoration denied", stderr.getvalue())
+        self.assertIn("Rollback incomplete", stderr.getvalue())
+        self.assertNotIn("journal unavailable", stderr.getvalue())
         self.assertEqual(len(list(self.backup_directory.glob("*.zip"))), 1)
 
     @unittest.skipUnless(os.name == "nt", "Windows junction regression")
@@ -2742,6 +3360,7 @@ print(upgrade.VERSION)
         ):
             UPGRADE.apply_upgrade(manifest, files, target, plan, self.backup_directory)
 
+        self.assertEqual(list(self.backup_directory.iterdir()), [])
         self.assertEqual((target / "new.txt").read_bytes(), concurrent)
         self.assertEqual((target / "a.txt").read_bytes(), self.base_files["a.txt"])
         self.assertEqual(

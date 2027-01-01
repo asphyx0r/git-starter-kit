@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
 import ctypes
+import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -35,7 +37,7 @@ class PackageInitializerTests(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
         self.root = self.fixture.root
-        self.environment = patch.dict(os.environ, self.fixture.env)
+        self.environment = patch.dict(os.environ, self.fixture.env, clear=True)
         self.environment.start()
         self.addCleanup(self.environment.stop)
         self.inventory = json.loads((self.root / "_starter-kit-files.json").read_text())
@@ -148,6 +150,85 @@ class PackageInitializerTests(unittest.TestCase):
             INITIALIZER.InitializationError, "required initializer"
         ):
             INITIALIZER.load_inventory(self.root)
+
+    def test_inventory_rejects_modified_system_files_in_each_schema(self):
+        self.fixture.write("runner", "#!/bin/sh\nexit 1\n")
+        for schema in (1, 2, 3):
+            with self.subTest(schema=schema):
+                self.inventory["schemaVersion"] = schema
+                entry = next(
+                    item for item in self.inventory["files"] if item["path"] == "runner"
+                )
+                entry["strategy"] = "initialize-only"
+                self.fixture.write(INITIALIZER.INVENTORY, json.dumps(self.inventory))
+                before = self.fixture.snapshot()
+                with self.assertRaisesRegex(
+                    INITIALIZER.InitializationError, "SHA-256 mismatch: runner"
+                ):
+                    INITIALIZER.load_inventory(self.root)
+                self.assertEqual(self.fixture.snapshot(), before)
+
+    def test_inventory_rejects_invalid_or_missing_hashes(self):
+        entry = self.inventory["files"][0]
+        for digest in (None, "", 42, "a" * 63, "x" * 64):
+            with self.subTest(digest=digest):
+                if digest is None:
+                    entry.pop("sha256")
+                else:
+                    entry["sha256"] = digest
+                self.fixture.write(INITIALIZER.INVENTORY, json.dumps(self.inventory))
+                with self.assertRaisesRegex(
+                    INITIALIZER.InitializationError, "Invalid package SHA-256"
+                ):
+                    INITIALIZER.load_inventory(self.root)
+
+    def test_inventory_allows_personalized_files_with_trusted_inventory(self):
+        self.fixture.write(".starter-kit-project.json", "{}\n")
+        self.fixture.inventory()
+        trusted = hashlib.sha256((self.root / INITIALIZER.INVENTORY).read_bytes())
+        self.fixture.write(".starter-kit-project.json", '{"name":"example"}\n')
+        self.fixture.write("README.md", "# My project\n")
+        with patch.dict(
+            os.environ, {"GSK_TRUSTED_INVENTORY_SHA256": trusted.hexdigest()}
+        ):
+            self.assertIn("README.md", INITIALIZER.load_inventory(self.root))
+            self.fixture.write("runner", "changed\n")
+            self.fixture.inventory()
+            with self.assertRaisesRegex(
+                INITIALIZER.InitializationError, "Trusted inventory SHA-256 mismatch"
+            ):
+                INITIALIZER.load_inventory(self.root)
+
+    def test_inventory_precedes_import_of_packaged_helpers(self):
+        script = self.root / "tools/initialize-repository.py"
+        script.write_bytes((SOURCE / "tools/initialize-repository.py").read_bytes())
+        self.fixture.inventory()
+        for name in ("tools/process_runner.py", "tools/release-artifacts.py"):
+            with self.subTest(helper=name):
+                helper = self.root / name
+                original = helper.read_bytes()
+                helper.write_bytes(
+                    b"raise RuntimeError('imported before validation')\n"
+                )
+                try:
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            "-B",
+                            str(script),
+                            "validate",
+                            "--path",
+                            str(self.root),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f"Package SHA-256 mismatch: {name}", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                finally:
+                    helper.write_bytes(original)
 
     def test_validate_rejects_invalid_tag_before_git_initialization(self):
         before = self.fixture.snapshot()
@@ -318,6 +399,7 @@ class PackageInitializerTests(unittest.TestCase):
         self.fixture.write(
             "templates/release/repository-manifest.schema.json", '{"type": 42}'
         )
+        self.fixture.inventory()
         with self.assertRaisesRegex(
             INITIALIZER.InitializationError, "invalid repository schema"
         ):
@@ -398,8 +480,57 @@ class PackageInitializerTests(unittest.TestCase):
             {name: (self.root / name).stat().st_mode for name in before}, modes
         )
 
+    def test_prepare_refuses_inherited_git_paths_without_mutation(self):
+        self.fixture.git("init", "--initial-branch=main")
+        redirects = self.fixture.redirected_git_paths()
+        before = self.fixture.snapshot(self.root.parent)
+        for key, path in redirects.items():
+            with patch.dict(os.environ, {key: str(path)}):
+                for options in (("--dry-run",), ()):
+                    with self.subTest(key=key, options=options):
+                        code, _, error = self.cli("prepare", *options)
+                        self.assertEqual(code, 1, error)
+                        self.assertIn(key, error)
+                        self.assertEqual(
+                            self.fixture.snapshot(self.root.parent), before
+                        )
+
+    def test_validate_accepts_an_isolated_index_without_writing(self):
+        self.fixture.git("init", "--initial-branch=main")
+        index = str(self.root.parent / "isolated index")
+        self.fixture.env["GIT_INDEX_FILE"] = index
+        self.fixture.git("add", "README.md")
+        before = self.fixture.snapshot(self.root.parent)
+        with patch.dict(os.environ, {"GIT_INDEX_FILE": index}):
+            code, _, error = self.cli("validate")
+        self.assertEqual(code, 0, error)
+        self.assertEqual(self.fixture.snapshot(self.root.parent), before)
+
     def test_prepare_rejects_uninitialized_package(self):
         self.assert_prepare_rejected_without_writes()
+
+    def test_initializer_rejects_hard_links_without_changing_shared_files(self):
+        self.fixture.git("init", "--initial-branch=main")
+        self.fixture.write("VERSION", "previous version\n")
+        for name in ("runner", "CHANGELOG.md", "VERSION", INITIALIZER.INVENTORY):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.chmod(0o600)
+                external = self.root.parent / name
+                external.hardlink_to(path)
+                before = self.fixture.snapshot()
+                content, mode = external.read_bytes(), external.stat().st_mode
+                try:
+                    for operation in ("validate", "prepare"):
+                        with self.subTest(operation=operation):
+                            code, _, error = self.cli(operation)
+                            self.assertEqual(external.read_bytes(), content)
+                            self.assertEqual(external.stat().st_mode, mode)
+                            self.assertEqual(code, 1, error)
+                            self.assertIn(name, error)
+                            self.assertEqual(self.fixture.snapshot(), before)
+                finally:
+                    external.unlink()
 
     def test_prepare_rejects_subdirectory_of_unborn_repository(self):
         self.fixture.git("-C", "..", "init", "--initial-branch=main")

@@ -9,9 +9,11 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import warnings
 from unittest import mock
@@ -45,6 +47,20 @@ class CoverageArtifactsTests(unittest.TestCase):
             "def classify(value):\n    if value:\n        return 1\n    return 0\n",
             encoding="utf-8",
         )
+        (self.root / "tests").mkdir()
+        (self.root / "tests/test_example.py").touch()
+        for args in (["init", "-q"], ["add", "tools/example.py", "tests"]):
+            subprocess.run(["git", *args], cwd=self.root, check=True, timeout=15)
+        self.report = {
+            "run": 2,
+            "skipped": 1,
+            "failures": 0,
+            "errors": 0,
+            "expected_failures": 0,
+            "unexpected_successes": 0,
+            "suites": {"tests/test_example.py": {"run": 2, "skipped": 1}},
+        }
+        self.artifacts.write_json(self.root / "tests.json", self.report)
         self.environment = mock.patch.dict(
             os.environ,
             {
@@ -68,6 +84,107 @@ class CoverageArtifactsTests(unittest.TestCase):
             self.artifacts.export(
                 self.root, data_path, self.output / platform, platform
             )
+
+    def test_export_and_recheck_reject_missing_nested_production_modules(self):
+        missing = "tools/nested/omitted.py"
+        (self.root / missing).parent.mkdir()
+        (self.root / missing).write_text("value = 1\n")
+        # An untracked local file cannot change the measured production scope.
+        self.artifacts.combine(self.root, self.output)
+        subprocess.run(["git", "add", missing], cwd=self.root, check=True, timeout=15)
+        with self.assertRaisesRegex(ValueError, missing):
+            self.artifacts.export(
+                self.root, self.root / ".coverage.linux", self.root / "bad", "linux"
+            )
+        self.assertFalse((self.root / "bad").exists())
+        with self.assertRaisesRegex(ValueError, missing):
+            self.artifacts.combine(self.root, self.output)
+        (self.root / missing).unlink()
+        with self.assertRaisesRegex(ValueError, missing):
+            self.artifacts.combine(self.root, self.output)
+
+    def test_export_requires_each_tracked_suite_and_records_platform_exceptions(self):
+        extra = "tests/test_native.py"
+        (self.root / extra).touch()
+        subprocess.run(["git", "add", extra], cwd=self.root, check=True, timeout=15)
+
+        def export(platform):
+            self.artifacts.export(
+                self.root,
+                self.root / f".coverage.{platform}",
+                self.root / "new",
+                platform,
+            )
+
+        with self.assertRaisesRegex(ValueError, extra):
+            export("linux")
+        self.report.update(run=3, skipped=2)
+        self.report["suites"][extra] = {"run": 1, "skipped": 1}
+        self.artifacts.write_json(self.root / "tests.json", self.report)
+        with self.assertRaisesRegex(ValueError, extra):
+            export("linux")
+        with mock.patch.dict(
+            self.artifacts.PLATFORM_EXCLUSIONS,
+            {("linux", extra): "Requires a native Windows filesystem"},
+        ):
+            with self.assertRaisesRegex(ValueError, extra):
+                export("windows")
+            export("linux")
+
+    def test_requirements_cli_uses_only_locked_coverage_without_site_packages(self):
+        destination = self.root / "aggregation requirements.txt"
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                str(SCRIPT),
+                "requirements",
+                "--output",
+                str(destination),
+            ],
+            cwd=SCRIPT.parents[2],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        quality = SCRIPT.parent
+        registry = json.loads((quality / "versions.json").read_text(encoding="utf-8"))
+        lock = (quality / "requirements.lock").read_text(encoding="utf-8")
+        block = re.search(r"(?m)^coverage==[^\n]+(?:\n[ \t]+--hash=[^\n]+)+", lock)
+        self.assertIsNotNone(block)
+        expected = re.findall(r"--hash=sha256:[0-9a-f]{64}", block.group())
+        self.assertTrue(expected)
+        fields = destination.read_text(encoding="utf-8").replace("\\", "").split()
+        self.assertEqual(fields[0], f"coverage=={registry['python']['coverage']}")
+        self.assertCountEqual(fields[1:], expected)
+
+    def test_requirements_reject_missing_invalid_or_drifting_pins_before_writing(self):
+        lock = self.root / "tools/quality/requirements.lock"
+        destination = self.root / "requirements.txt"
+        hashed = " \\\n    --hash=sha256:" + "a" * 64 + "\n"
+        for content in (
+            "other==1.0" + hashed,
+            "coverage==7.16.2\n",
+            "coverage==7.16.2 \\\n    --hash=sha256:abc\n",
+            "coverage==0.0.0" + hashed,
+            "coverage[other]==7.16.2" + hashed,
+            ("coverage==7.16.2" + hashed) * 2,
+        ):
+            with (
+                self.subTest(content=content),
+                mock.patch.object(Path, "cwd", return_value=self.root),
+                redirect_stderr(io.StringIO()) as errors,
+            ):
+                lock.write_text(content, encoding="utf-8")
+                status = self.artifacts.main(
+                    ["requirements", "--output", str(destination)]
+                )
+                self.assertEqual(status, 1)
+                self.assertIn("requirements.lock", errors.getvalue())
+                self.assertFalse(destination.exists())
 
     def test_combination_unions_windows_and_linux_branches(self):
         report = self.artifacts.combine(self.root, self.output)
@@ -107,10 +224,67 @@ class CoverageArtifactsTests(unittest.TestCase):
         self.artifacts.combine(self.root, self.output)
         self.assertEqual((Path.cwd(), relative_directory()), before)
 
-    def test_missing_platform_measurement_is_rejected(self):
-        (self.output / "windows/metadata.json").unlink()
-        with self.assertRaises((OSError, ValueError)):
-            self.artifacts.combine(self.root, self.output)
+    def test_rerun_rejects_missing_platform_measurements(self):
+        for name in ("metadata.json", ".coverage"):
+            path = self.output / "windows" / name
+            original = path.read_bytes()
+            path.unlink()
+            with (
+                self.subTest(missing=name),
+                self.assertRaisesRegex(
+                    ValueError,
+                    rf"missing or linked.*windows.*{re.escape(name)}.*Re-run all jobs",
+                ),
+            ):
+                self.artifacts.combine(self.root, self.output)
+            path.write_bytes(original)
+            self.assertFalse((self.output / "linux-rechecked.json").exists())
+            self.assertFalse((self.output / "combined.json").exists())
+
+    def test_rerun_rejects_mixed_attempts_or_runs_for_the_same_commit(self):
+        for variable, value, field in (
+            ("GITHUB_RUN_ATTEMPT", "2", "attempt"),
+            ("GITHUB_RUN_ID", "124", "run"),
+        ):
+            directory = self.root / field
+            self.artifacts.export(
+                self.root,
+                self.root / ".coverage.windows",
+                directory / "windows",
+                "windows",
+            )
+            with (
+                self.subTest(field=field),
+                mock.patch.dict(os.environ, {variable: value}),
+                mock.patch.object(Path, "cwd", return_value=self.root),
+                redirect_stderr(io.StringIO()) as errors,
+            ):
+                self.artifacts.export(
+                    self.root,
+                    self.root / ".coverage.linux",
+                    directory / "linux",
+                    "linux",
+                )
+                self.assertEqual(self.artifacts.main(["combine", str(directory)]), 1)
+                self.assertRegex(
+                    errors.getvalue(),
+                    rf"metadata mismatch: windows.*{field}.*Re-run all jobs",
+                )
+                self.assertFalse((directory / "linux-rechecked.json").exists())
+                self.assertFalse((directory / "combined.json").exists())
+
+    def test_rerun_accepts_both_fresh_measurements(self):
+        directory = self.root / "full-rerun"
+        with mock.patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}):
+            for platform in ("linux", "windows"):
+                self.artifacts.export(
+                    self.root,
+                    self.root / f".coverage.{platform}",
+                    directory / platform,
+                    platform,
+                )
+            report = self.artifacts.combine(self.root, directory)
+        self.assertEqual(report["totals"]["covered_branches"], 2)
 
     def test_stale_wrong_sha_version_and_policy_are_rejected(self):
         path = self.output / "windows/metadata.json"
@@ -220,7 +394,12 @@ class CoverageArtifactsTests(unittest.TestCase):
                 self.assertEqual(status, expected)
 
     def test_coverage_script_runner_imports_root_namespace_without_pythonpath(self):
-        tests = self.root / "tests"
+        standalone = self.root / "standalone"
+        (standalone / "tools").mkdir(parents=True)
+        (standalone / "tools/example.py").write_bytes(
+            (self.root / "tools/example.py").read_bytes()
+        )
+        tests = standalone / "tests"
         tests.mkdir()
         (tests / "test_namespace.py").write_text(
             "import unittest\nfrom tools.example import classify\n"
@@ -253,7 +432,7 @@ class CoverageArtifactsTests(unittest.TestCase):
                 "--output",
                 str(output),
             ],
-            cwd=self.root,
+            cwd=standalone,
             env=environment,
             capture_output=True,
             text=True,
@@ -262,6 +441,9 @@ class CoverageArtifactsTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(
+            report["suites"], {"tests/test_namespace.py": {"run": 1, "skipped": 0}}
+        )
         self.assertEqual(
             (report["run"], report["failures"], report["errors"]), (1, 0, 0)
         )
@@ -341,6 +523,67 @@ class CoverageArtifactsTests(unittest.TestCase):
                 ),
                 0,
             )
+
+    def test_shell_timeout_stops_the_suite_and_records_the_deadline(self):
+        commands = [
+            [sys.executable, "-S", "-c", "import time; time.sleep(10)"],
+            [sys.executable, "-S", "-c", "print('must not run')"],
+        ]
+        errors = io.StringIO()
+        with (
+            mock.patch.object(self.artifacts, "shell_suites", return_value=commands),
+            mock.patch.object(self.artifacts, "SHELL_SUITE_TIMEOUT_SECONDS", 1),
+            redirect_stderr(errors),
+        ):
+            status = self.artifacts.run_shell(self.output, "linux")
+        self.assertEqual(status, 124)
+        self.assertIn("timed out", errors.getvalue())
+        report = json.loads((self.output / "shell.json").read_text())
+        (result,) = report["suites"]
+        self.assertEqual(result["command"], commands[0])
+        self.assertEqual(result["returncode"], 124)
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["timeout_seconds"], 1)
+        self.assertLess(result["seconds"], 5)
+
+    def test_shell_timeout_stops_started_descendants_and_keeps_partial_log(self):
+        release = self.root / "release-child"
+        log = self.output / "shell.log"
+        child = (
+            "import os, sys, time\n"
+            "print('child started', file=sys.stderr, flush=True)\n"
+            "for _ in range(500):\n"
+            f"    if os.path.exists({str(release)!r}): break\n"
+            "    time.sleep(0.01)\n"
+            "print('child survived', flush=True)\n"
+        )
+        suite = (
+            "import subprocess, sys; print('suite started', flush=True); "
+            f"subprocess.run([sys.executable, '-S', '-c', {child!r}], check=True)"
+        )
+        command = [sys.executable, "-S", "-c", suite]
+        native_wait = subprocess.Popen.wait
+
+        def expire_after_child_starts(process, timeout=None):
+            # Do not let interpreter startup time decide whether the child is tested.
+            process.wait = native_wait.__get__(process)
+            while process.poll() is None and b"child started" not in log.read_bytes():
+                time.sleep(0.01)
+            raise subprocess.TimeoutExpired(process.args, timeout)
+
+        with (
+            mock.patch.object(self.artifacts, "shell_suites", return_value=[command]),
+            mock.patch.object(subprocess.Popen, "wait", expire_after_child_starts),
+            redirect_stderr(io.StringIO()),
+        ):
+            status = self.artifacts.run_shell(self.output, "linux")
+        release.touch()
+        self.assertEqual(status, 124)
+        time.sleep(0.25)
+        self.assertEqual(
+            log.read_text().splitlines(),
+            ["suite started", "child started"],
+        )
 
     def test_environment_records_selected_versions_and_hosted_image(self):
         from types import SimpleNamespace
@@ -433,8 +676,16 @@ class CoverageArtifactsTests(unittest.TestCase):
 
     def test_measurement_commands_retain_discovery_results_and_environment(self):
         output = self.root / "measured.json"
-        suite = unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])
+
+        class Example(unittest.TestCase):
+            __module__ = "test_example"
+
+            def runTest(self):
+                pass
+
+        suite = unittest.TestSuite([Example()])
         with (
+            mock.patch.object(Path, "cwd", return_value=self.root),
             mock.patch.object(
                 unittest.defaultTestLoader, "discover", return_value=suite
             ),

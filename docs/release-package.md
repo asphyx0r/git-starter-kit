@@ -97,6 +97,34 @@ When an initialization-only file changed upstream, the plan reports
 `review-initialize-only`. The signal does not block or write the target; it
 identifies repository-owned content that maintainers should review separately.
 
+## Package integrity before initialization
+
+Before extracting the ZIP or running its tools, compare its SHA-256 with the
+digest for that exact asset from a trusted source independent of the download.
+Stop on a mismatch. A matching inventory inside a modified ZIP cannot establish
+its origin. The initializer and its Python imports are themselves package files.
+
+For an additional check after extraction, set `GSK_TRUSTED_INVENTORY_SHA256`
+in the initialization session to the SHA-256 of the raw
+`_starter-kit-files.json` bytes from a separately verified copy of that release.
+Use 64 hexadecimal characters without a prefix. Preserve the original line
+endings. The ZIP digest and the inventory digest cover different bytes.
+An invalid value or a mismatch stops initialization. Without the variable,
+the initializer still checks the embedded inventory for internal consistency.
+
+Every file record in inventory schemas 1 through 3 must have a valid raw
+`sha256`. Keep system files byte-for-byte intact until initialization finishes,
+including hooks, workflows, merge-managed configuration and tools. Only the
+following exact paths permit content changes before initialization, regardless
+of the upgrade strategy recorded in the inventory.
+
+- `.starter-kit-project.json`, `README.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`,
+  `SECURITY.md`, `SUPPORT.md` and `LICENSE`. Preserve the starter's license notice.
+- `docs/SKILLS.md`, `docs/repository-files.md`, `tools/README.md` and
+  `docs/repository-migration.md` when included in an earlier package.
+- `CHANGELOG.md` is accepted but regenerated during preparation. Add project
+  history after initialization.
+
 ## Rule Freshness Gate
 
 The package builder resolves the latest published public `agent-coding-rules`
@@ -300,22 +328,44 @@ Manual acceptance and an explicit commit request remain separate user gates.
 
 ## Controlled CI qualification
 
-The remediation plan approved on 2026-10-16 adds this narrow exception to the
-earlier validation pilot. It applies only to `asphyx0r/git-starter-kit` with
-`repositoryRole: source`. Local `all`, `full` and `static` remain exhaustive,
-in the order static checks, Python coverage, shell behavior, smoke and Commitlint.
+Only `asphyx0r/git-starter-kit` with `repositoryRole: source` can reuse a
+qualification. Each eligible producer must complete a full Linux and Windows
+qualification at the exact commit SHA. Identical trees at different commits
+are insufficient. The workflow permits two independent paths.
 
-A successful full default-branch push can supply an original Linux/Windows
-qualification for the exact same commit on a SemVer tag push or a published
-release. PRs, manual runs, preparation branches and application consumers run
-their normal complete qualifications. Equal trees with different commit SHAs
-are insufficient.
+| Original producer | Eligible consumer at the same SHA |
+| --- | --- |
+| Push to the default branch | SemVer tag push or published release |
+| Internal pull request targeting the default branch | Push to that PR's head branch while the PR is open |
 
-The normal qualification has seven jobs: activation and candidate resolution,
-two fresh OS preflights, one common decision, two conditional heavy OS jobs, and
-the required aggregate. One decision controls both heavy jobs. The aggregate accepts either
-the verified original pair or both successful current heavy jobs. The required
-check names remain `Repository audit` and `Repository audit (manual)`.
+The PR always runs its own full qualification. Only a branch push matching
+exactly one open internal PR can wait for that PR. The head repository,
+branch and SHA must all match. The PR base SHA must also match the current
+default-branch tip before and after the wait. If the run loses its PR
+association or the tip moves, the push runs the full qualification.
+The default branch, release preflights
+(`codex/release-preflight-*`), tags, releases, manual runs and forks cannot
+consume PR evidence. The default branch remains the trust anchor for the
+workflow and validators on both paths.
+
+After both fresh preflights, the push passes the selected PR number through
+`QUALIFICATION_PR_NUMBER` to `verify`. If one matching PR run is in progress,
+the push checks every 30 seconds for up to 780 seconds. It rechecks the
+identity of the PR and run before accepting the packet. No matching PR or
+run, an ambiguous match, a changed identity or a timeout selects `full`.
+
+Push and PR runs have separate concurrency groups. Neither cancels the other.
+When both produce a `Repository audit` check, guarded merge requires both to
+succeed on the current head with the configured integration identity. One
+must come from the `Repository audit` workflow on `pull_request`. A skipped
+or cancelled push verdict blocks the merge. The separate
+`Repository audit (manual)` check cannot replace either verdict.
+
+The seven normal jobs cover activation, two fresh OS preflights, one shared
+decision, two conditional heavy OS jobs and the required aggregate. The
+decision and aggregate require matching Linux and Windows scopes. For the
+source repository, one decision controls both heavy jobs. Only those jobs
+may be skipped after verification of an original pair.
 
 | Always fresh for the current event | Reusable only as one original pair |
 | --- | --- |
@@ -323,19 +373,28 @@ check names remain `Repository audit` and `Repository audit (manual)`.
 | Secrets and dependency vulnerability audits, static/config/runtime/workflow checks | Six Linux shell suites and the two focused Windows hook suites, with status, logs and durations |
 | Smoke and mutable network/latest resolution; declared project checks on both OSes | Original producer identities and actual heavy-job environments, without relabeling |
 
-Candidate resolution selects the newest eligible default-branch producer before
-examining its result. A newer failed or pending producer prevents selecting an
-older green one. The producer must be a completed successful push at the exact
-SHA, in the canonical repository and expected workflow. Its original date is
-valid for at most seven days; the artifact retention is also seven days.
-Consumers never become producers or refresh that date.
+For a tag or release, candidate resolution selects the newest eligible
+default-branch producer before examining its result. A newer failed or pending
+run prevents selecting an older green one. Both paths require a successful
+producer in the canonical repository and expected workflow. Evidence expires
+seven days after the original run was created. Artifact retention is also
+seven days. Consumers cannot reseal the packet, extend its lifetime or pass
+PR evidence on to a release.
 
-The source-only `tools/quality/qualification.py` helper exposes three CI commands:
+The source-only `tools/quality/qualification.py` helper coordinates the checks.
 
-- `resolve` records an immutable candidate run, attempt and artifact identity.
-- `verify` compares the packet with both fresh environments and emits one
-  `reuse` or `full` decision with a reason.
+- For tags and releases, `resolve` records a `candidate` run, attempt and
+  artifact identity or selects `full` when no candidate qualifies.
+- `verify` resolves the selected PR run for branch pushes, compares the
+  candidate packet with both fresh environments on either path and emits
+  one `reuse` or `full` decision with a reason.
 - `seal` prepares a packet only after a full eligible producer qualification.
+
+The workflow limits candidate and environment transfers to jobs that need
+them for verification, sealing or the manual experiment. For verification and
+aggregation, `coverage-artifacts.py requirements` extracts the locked Coverage
+requirement and hashes. Installation uses `--require-hashes --no-deps`.
+The jobs that execute tests still install the full locked toolchain.
 
 The packet retains the original two OS measurements, test/shell results,
 reports, file hashes and environments. Verification binds the workflow and
@@ -346,24 +405,46 @@ environment facts are captured around the actual heavy execution and compared
 with the fresh preflights. A successful producer whose environments differ can
 remain a successful audit without supplying an admissible reuse packet.
 
-Missing, expired, ambiguous, altered or unverifiable proof before the common
-decision selects both current full qualifications. This includes API errors
-and proof lost after candidate resolution. Loss after the common reuse decision
-fails the aggregate; rerun all jobs to resolve again. It never turns skipped
-heavy jobs into successful proof.
+### Qualification failures and retries
 
-The aggregate recalculates the existing Linux and combined global and branch
-floors from the raw measurements: each required score must reach 85%. A green
-producer status alone is insufficient. Original run/attempt metadata is
-preserved. Ordinary current-run coverage still requires a matching Linux/Windows
-pair from the same attempt; operators must not edit identities or mix old and
-current OS data.
+Before the common decision, missing, expired, ambiguous, altered or unverifiable
+evidence selects both current heavy jobs. This includes API errors, a changed
+attempt, a mismatch on either OS or loss of the selected candidate. After
+`reuse`, the aggregate rechecks the transported pair. Missing or altered
+evidence then fails the audit.
 
-This helper and its protocol are source-only. Exported application workflows
-continue to work without it and execute their own checks on both OSes. It does
-not authorize a push, release, protection change or bypass of a release gate.
+Choose **Re-run all jobs** on the original `Repository audit` run. Retrying
+only failed jobs can leave one OS measurement on a previous attempt. Verify
+the commit SHA, run ID and attempt for both OS artifacts together. Never
+rename an artifact, edit its metadata or combine attempts to recover a run.
+
+The aggregate recalculates Linux and combined global and branch coverage
+from raw measurements. Each of the four scores must reach 85%. A successful
+producer status alone is insufficient. Reused measurements retain the
+original producer's run and attempt.
+
+Local `all`, `full` and `static` remain exhaustive, in the order static checks,
+Python coverage, shell behavior, smoke and Commitlint. Exported application
+workflows execute their own checks on both OSes without this helper.
+Qualification grants no permission to push, release or change protections.
 Hosted savings require measurement of a complete release sequence, including
 fallback overhead; local simulations alone do not establish that gain.
+
+### External tool archive experiment
+
+Only manual runs with `qualification_experiment=true` use the optional
+`install-external-tools.py --archive-cache`. Heavy jobs share verified
+archives with the experiment on the same platform, in the same run and
+attempt. The artifact name includes the hash of `tools/quality/versions.json`.
+Ordinary runs do not transfer these archives.
+
+Keep the archive directory under `RUNNER_TEMP` and separate from the
+installation directory. The cache key includes the tool, target platform,
+version and pinned SHA-256. The installer verifies a private copy before
+extraction and still probes the installed tool. A missing, corrupted or
+inaccessible entry triggers a fresh download with the same digest check.
+Before considering wider use, record hits, misses and elapsed time
+separately from the existing pip and npm caches.
 
 ### Accepted F14 experiment
 
@@ -573,23 +654,34 @@ and does not claim that the original automatic completion gates succeeded.
 Normal modern releases retain the automatic completion gate above. Their exact
 three-asset publisher intentionally rejects the supplemental historical proof.
 
-| Tag | Repair assets and final state |
+### Completed repair campaign
+
+The six successful repair runs on 2026-10-30 used the final `v3.0.1`
+source (`d250f9413e703754ca006ddd3b135c6fea5e2f48`). Earlier previews were
+excluded. On 2026-12-31 the GitHub inventory showed 64 published releases and
+122 assets. Each of the six releases was stable and listed
+`historical-repair-proof.json`. GitHub still designated `v3.0.1` as latest.
+The inventory confirms the published metadata. Verifying file contents
+requires a separate download and hash comparison.
+
+| Tag | Recorded result, in addition to the proof |
 | --- | --- |
-| `v1.7.3` | Create stable release with one enriched ZIP and proof. |
-| `v2.0.1` | Preserve existing ZIP; add proof and promote to stable. |
-| `v2.1.0` | Preserve both ZIPs; add proof and keep stable. |
-| `v2.2.0` | Create stable release with both ZIPs and proof. |
-| `v2.8.0` | Reuse draft; add both ZIPs, `SHA256SUMS`, proof; publish stable. |
-| `v2.11.0` | Add both ZIPs, `SHA256SUMS`, proof; promote to stable. |
+| `v1.7.3` | Created a stable release with the enriched ZIP. |
+| `v2.0.1` | Preserved the existing ZIP and promoted the release to stable. |
+| `v2.1.0` | Preserved both ZIPs and the stable release. |
+| `v2.2.0` | Created a stable release with both ZIPs. |
+| `v2.8.0` | Published the existing draft with both ZIPs and `SHA256SUMS`. |
+| `v2.11.0` | Added both ZIPs and `SHA256SUMS` and promoted the release. |
 
-Every repair uses `make_latest=false`; the ordinary `v3.0.1` release remains
-latest. Existing tag objects, release identities, asset IDs and asset bytes
-must be preserved. The expected final inventory is 64 tags, 64 published
-releases and 122 assets only if the approved starting inventory is unchanged;
-fresh API checks take precedence over those totals.
+This record does not authorize another publication. Any separately approved
+repair must use a fresh inventory and preserve the original tags, release
+identities, asset IDs and bytes. The workflow checks the current default
+branch. A change to that branch invalidates an earlier candidate.
+Every repair uses `make_latest=false` and preserves the latest release
+observed at preparation time.
 
-Only four tags receive new builds: `v1.7.3`, `v2.2.0`, `v2.8.0`, and
-`v2.11.0`. Each uses its exact historical source tree and recipe, with all seven
+The campaign created new builds for four tags, `v1.7.3`, `v2.2.0`, `v2.8.0`, and
+`v2.11.0`. Each used its historical source tree and recipe, with all seven
 complete upstream rule files pinned to `v1.42.0`, commit
 `7cdf1cb2688813694c4982f909bf79be52880f22`. Existing ZIPs retain their actual
 embedded rules pins. New builds are dated as repairs, with their transformations
@@ -608,8 +700,11 @@ that sealed value without consulting the clock. Every new CI candidate must
 include it; older local candidates with `qualification=null` retain their
 original undated rendering and cannot be published.
 
-The known empty `v2.8.0` draft may return HTTP 403 to read-only CI. Capture its
-actual state with `observe-draft --output-file FILE` using the operator's
+### Original draft observation and retry procedure
+
+The `v2.8.0` draft is now published. The following observation procedure
+applies only to its original empty draft state. A read-only CI request can
+return HTTP 403. In that case, capture the draft state with `observe-draft --output-file FILE` using the operator's
 existing authenticated access. This command performs a real GET of release
 `383049548`, requires `draft=true` and no assets, and refuses to overwrite an
 existing output file. It changes no Git or release state. Without an explicit
@@ -636,6 +731,8 @@ The publisher must still GET the live release and compare all seven fields
 and assets before any write, then repeat the identity/state check immediately
 before mutation. HTTP 403 or any drift blocks publication.
 
+### Publication safeguards
+
 1. Run `Historical release repair` from the trusted default branch with the
     selected tag and `publish=false` to obtain a reviewable candidate.
 2. Review all six candidates before enabling publication. Preparation and
@@ -643,8 +740,8 @@ before mutation. HTTP 403 or any drift blocks publication.
     credentials. Use the local commands below with actual paths and an
     allowlisted tag. `DIR` must not already exist for preparation. Local
     candidates without CI qualification remain unqualified for remote
-    publication. All six final CI candidates must use the final `v3.0.1` source;
-    earlier previews do not satisfy the final lot validation.
+    publication. Preserve the source revision and the approval record for
+    each candidate.
 3. Require successful preparation and verification before the isolated publish
     job may consume its sealed candidate. Set `publish=true` with
     `candidate_artifact_id` and `expected_candidate_sha256` identifying the
@@ -655,11 +752,15 @@ before mutation. HTTP 403 or any drift blocks publication.
     under the existing `release` environment; it executes no downloaded code.
 4. Before any mutation, compare fresh remote refs, release identity, state,
     notes and every asset with the candidate. Reject collisions, drift or
-    unexpected files. Upload only missing assets, without clobber or deletion.
-    Retry an interrupted publication with the same qualified candidate and
-    identical bytes, reusing already uploaded identical payloads.
+    unexpected files. For an absent `v1.7.3` or `v2.2.0` release, create a
+    draft whose notes contain the approved candidate's SHA-256 marker.
+    After an interruption, resume only the matching draft. Verify each
+    existing asset and upload only missing payloads from the same sealed
+    candidate. An unrelated draft, an unexpected asset or different bytes
+    stop publication without overwriting or deleting anything.
 5. Recheck source and release identity, verify remote asset bytes, then publish
-    or promote to stable. Confirm that latest is unchanged. Qualification
+    or promote to stable. Restore the exact approved notes without the
+    temporary marker and confirm that latest is unchanged. Qualification
     identity in the proof is distinct from publication success: the final audit
     must independently verify the actual workflow result and all remote assets.
 

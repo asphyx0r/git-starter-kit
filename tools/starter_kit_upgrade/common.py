@@ -278,7 +278,8 @@ def load_json_bytes(content: bytes, label: str) -> dict[str, Any]:
 
 def parse_starter_manifest(content: bytes, label: str) -> dict[str, Any]:
     value = load_json_bytes(content, label)
-    if value.get("schemaVersion") != 1:
+    schema_version = value.get("schemaVersion")
+    if type(schema_version) is not int or schema_version != 1:
         raise UpgradeError(f"Unsupported starter-kit manifest schema in {label}.")
     if set(value) != {"schemaVersion", "source", "current", "files"}:
         raise UpgradeError(f"Invalid starter-kit manifest fields in {label}.")
@@ -344,6 +345,8 @@ def log_archive_contents(
     label: str,
     path: Path,
     files: dict[str, bytes],
+    *,
+    archive_sha256: str | None = None,
 ) -> None:
     if journal is None:
         return
@@ -352,7 +355,7 @@ def log_archive_contents(
         "archive-validation",
         (
             f"ARCHIVE label={label} path={path} members={len(files)} "
-            f"sha256={sha256_file(path)}"
+            f"sha256={archive_sha256 or sha256_file(path)}"
         ),
     )
     for relative, content in sorted(files.items()):

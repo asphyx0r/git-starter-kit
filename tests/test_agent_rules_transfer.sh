@@ -539,6 +539,56 @@ test_resolve_preserves_tag_object_and_commit_identity() {
   done
 }
 
+test_resolve_skips_only_verified_current_rules() {
+  local case_root
+  local scenario
+  local source_commit
+  local source_ref
+  local target
+
+  for scenario in current drift rewritten-hash stale-hash old-version old-commit; do
+    case_root="${test_temp}/resolve-${scenario}"
+    target="${case_root}/target"
+    mkdir -p "${case_root}/runner"
+    initialize_target "${target}"
+    initialize_source_remote "${case_root}" annotated
+    source_commit="$(git_fixture -C "${case_root}/source" rev-parse HEAD)"
+    source_ref=v1.2.3
+    if [[ "${scenario}" == old-version ]]; then
+      source_ref=v1.2.2
+    elif [[ "${scenario}" == old-commit ]]; then
+      source_commit="$(printf 'a%.0s' {1..40})"
+    fi
+    write_synced_rule_files "${target}" "${source_ref}" "${source_commit}"
+    if [[ "${scenario}" == drift || "${scenario}" == *-hash ]]; then
+      printf 'local change\n' >>"${target}/RELEASE_RULES.md"
+      if [[ "${scenario}" == *-hash ]]; then
+        refresh_rule_hash "${target}/_agent-rules-source.json" \
+          "${target}/RELEASE_RULES.md"
+      fi
+      if [[ "${scenario}" == stale-hash ]]; then
+        cp -- "${case_root}/source/RELEASE_RULES.md" "${target}/RELEASE_RULES.md"
+      fi
+    fi
+    git_fixture -C "${target}" commit -qam "${scenario}"
+    invoke_resolve "${case_root}" "${target}"
+    assert_gh_api_timeouts "${case_root}" 2
+    if [[ "${scenario}" == current ]]; then
+      assert_file_contains "${case_root}/github-output" 'sync_required=false'
+      invoke_seal "${case_root}" "${target}" \
+        "$(git_fixture -C "${target}" rev-parse HEAD)" \
+        "$(git_fixture -C "${case_root}/source" rev-parse v1.2.3)" \
+        "${source_commit}"
+      assert_file_contains "${case_root}/github-output" 'changed=false'
+      if [[ -e "${case_root}/runner/agent-rules-transfer" ]]; then
+        fail 'up-to-date rules produced a transfer artifact'
+      fi
+    else
+      assert_file_contains "${case_root}/github-output" 'sync_required=true'
+    fi
+  done
+}
+
 test_resolve_rejects_latest_and_ref_races() {
   local case_root="${test_temp}/resolve-races"
   local target="${case_root}/target"
@@ -1377,7 +1427,7 @@ test_publish_revalidates_no_push_ref_before_editing_pr() {
   rm -f -- "${case_root}/commands.trace" "${case_root}/git.trace" \
     "${case_root}/gh.trace" "${case_root}/askpass.trace"
   invoke_publish "${case_root}" "${expected_oid}" false \
-    "${expected_oid}" '42\n'
+    "${expected_oid}" "42\t${expected_oid}\tdGl0bGU=\tYm9keQ==\n"
   assert_file_contains "${case_root}/git.trace" \
     'ls-remote --exit-code --heads origin refs/heads/automation/agent-rules-update'
   assert_file_contains "${case_root}/gh.trace" 'pr edit 42'
@@ -1386,6 +1436,38 @@ test_publish_revalidates_no_push_ref_before_editing_pr() {
   fi
   assert_publish_cleanup "${case_root}"
   assert_no_forbidden_publish_command "${case_root}"
+}
+
+test_publish_skips_identical_pr_after_revalidating_head() {
+  local case_root="${test_temp}/publish-unchanged"
+  local expected_oid
+  local title
+  local body
+
+  expected_oid="$(printf 'b%.0s' {1..40})"
+  create_publish_fixture "${case_root}"
+  title="$(printf %s 'chore(agents): sync agent rules to v1.2.3' | base64)"
+  body="$(printf %s 'Agent rules update.' | base64)"
+  invoke_publish "${case_root}" "${expected_oid}" false \
+    "${expected_oid}" "42\t${expected_oid}\t${title}\t${body}\n"
+  assert_file_contains "${case_root}/gh.trace" 'pr list'
+  assert_file_contains "${case_root}/gh.trace" 'headRefOid'
+  assert_file_contains "${case_root}/git.trace" 'ls-remote'
+  if grep -E ' push |pr (create|edit)' "${case_root}/commands.trace" >/dev/null; then
+    fail 'an identical open pull request triggered a write'
+  fi
+  assert_publish_cleanup "${case_root}"
+  assert_no_forbidden_publish_command "${case_root}"
+
+  invoke_publish "${case_root}" "${expected_oid}" false \
+    "${expected_oid}" "42\t${expected_oid}\t${title}\tYm9keQ==\n"
+  assert_file_contains "${case_root}/gh.trace" 'pr edit 42'
+
+  expect_failure publish-pr-race 1 \
+    'Pull request head differs from the verified remote branch.' \
+    invoke_publish "${case_root}" "${expected_oid}" false \
+    "${expected_oid}" "42\t${publish_target_commit}\t${title}\t${body}\n"
+  assert_publish_cleanup "${case_root}"
 }
 
 test_publish_revalidates_pushed_commit_before_creating_pr() {
@@ -1460,6 +1542,7 @@ run_core_tests() {
 
 run_provenance_tests() {
   test_resolve_preserves_tag_object_and_commit_identity
+  test_resolve_skips_only_verified_current_rules
   test_resolve_rejects_latest_and_ref_races
   test_resolve_rejects_non_commit_peeled_object
   test_resolve_accepts_sha256_when_supported
@@ -1497,6 +1580,7 @@ run_publish_tests() {
   test_publish_accepts_checkout_remote_without_dot_git
   test_publish_rejects_noncanonical_checkout_remote
   test_publish_revalidates_no_push_ref_before_editing_pr
+  test_publish_skips_identical_pr_after_revalidating_head
   test_publish_revalidates_pushed_commit_before_creating_pr
   test_publish_enforces_existing_lease_and_stops_before_pr_on_failure
   test_publish_rejects_multiple_prs_and_cleans_up_after_signal
@@ -1526,6 +1610,8 @@ main() {
     ;;
   core) run_core_tests ;;
   provenance) run_provenance_tests ;;
+  current) test_resolve_skips_only_verified_current_rules ;;
+  identical-pr) test_publish_skips_identical_pr_after_revalidating_head ;;
   resolve-validation) run_resolve_validation_tests ;;
   seal) run_seal_tests ;;
   prepare) run_prepare_tests ;;

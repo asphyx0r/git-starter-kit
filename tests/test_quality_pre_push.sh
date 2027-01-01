@@ -169,6 +169,11 @@ fi
 source "${QUALITY_DISPATCHER}"
 repository_root="${QUALITY_FIXTURE}"
 cd "${repository_root}"
+if [[ -n "${QUALITY_CONSUMER_TRACE:-}" ]]; then
+  run_consumer_core() {
+    git rev-parse HEAD >>"${QUALITY_CONSUMER_TRACE}"
+  }
+fi
 if [[ -n "${QUALITY_DISCOVERY_STATUS:-}" ]]; then
   list_hook_push_changes() {
     return "${QUALITY_DISCOVERY_STATUS}"
@@ -243,6 +248,9 @@ cat >"${git_bin}/git" <<'GIT_WRAPPER'
 set -euo pipefail
 
 for argument in "$@"; do
+  if [[ "${argument}" == ls-tree && "${QUALITY_FAIL_TREE:-}" == true ]]; then
+    exit 79
+  fi
   if [[ "${argument}" == checkout ]]; then
     printf '%s\n' checkout >>"${QUALITY_CHECKOUT_TRACE}"
     [[ "$*" == *--git-dir=* && "$*" == *--work-tree=* ]] || exit 86
@@ -539,6 +547,87 @@ fi
 unset QUALITY_STUB_AFFECTED_TESTS
 export QUALITY_AFFECTED_TRACE="${test_temp}/affected.trace"
 
+(
+  cd "${fixture}"
+  git switch -q -c inventory "${base_oid}"
+  cp tests/test_quality_hooks.sh tests/test_additional.sh
+  printf '# shared\n' >shared.sh
+  git add tests/test_additional.sh shared.sh
+  git commit -q -m 'test: expand full Bash selection'
+  expanded="$(git rev-parse HEAD)"
+  git rm -q tests/test_additional.sh
+  git commit -q -m 'test: remove additional suite'
+  reduced="$(git rev-parse HEAD)"
+  git rm -q tests/test_quality_hooks.sh
+  git commit -q -m 'test: remove mandatory suite'
+  incomplete="$(git rev-parse HEAD)"
+  git switch -q main
+
+  updates="${test_temp}/inventory.updates"
+  printf 'refs/heads/full %s refs/heads/full %s\n' "${expanded}" "${base_oid}" >"${updates}"
+  printf 'refs/heads/reduced %s refs/heads/reduced %s\n' "${reduced}" "${expanded}" >>"${updates}"
+  : >"${QUALITY_SHELL_TRACE}"
+  run_pre_push_bounded "${integration_timeout_seconds}" "${updates}" origin local
+  [[ "$(grep -Fxc "test_additional.sh|${expanded}" "${QUALITY_SHELL_TRACE}")" == 1 &&
+  "$(grep -Fc "|${expanded}" "${QUALITY_SHELL_TRACE}")" == 7 &&
+  "$(grep -Fc "|${reduced}" "${QUALITY_SHELL_TRACE}")" == 6 ]] ||
+    fail 'full selection did not match the tracked suites of each revision'
+  printf 'refs/heads/incomplete %s refs/heads/incomplete %s\n' "${incomplete}" "${reduced}" >"${updates}"
+  if run_pre_push_bounded "${integration_timeout_seconds}" "${updates}" origin local; then
+    fail 'removing a mandatory Bash suite silently reduced coverage'
+  fi
+)
+
+(
+  cd "${fixture}"
+  git switch -q -c documentation "${base_oid}"
+  cp "${source_root}/.starter-kit-project.json" .
+  git add .starter-kit-project.json
+  git commit -q -m 'test: configure source'
+  configured="$(git rev-parse HEAD)"
+  printf '# documentation\n' >README.md
+  git add README.md
+  git commit -q -m 'test: update source documentation'
+  docs="$(git rev-parse HEAD)"
+  cat >.starter-kit-project.json <<'CONFIG'
+{"schemaVersion":1,"repositoryRole":"source","releaseKind":"deployment",
+"automations":{"agentRulesSync":true,"guardedMerge":true,"releasePreflight":true},
+"checks":[{"name":"trace revision","argv":["bash","-c","git rev-parse HEAD >> \"$QUALITY_PROJECT_TRACE\""],"workingDirectory":".","platforms":["linux","windows"]}]}
+CONFIG
+  git commit -qam 'test: declare application check'
+  checked="$(git rev-parse HEAD)"
+  printf 'additional\n' >>README.md
+  git commit -qam 'test: update checked documentation'
+  checked_docs="$(git rev-parse HEAD)"
+  git rm -q .starter-kit-project.json
+  printf '%s\n' '{"schemaVersion":3,"files":[{"path":"README.md","mode":"100644"}]}' >_starter-kit-files.json
+  git add _starter-kit-files.json
+  git commit -q -m 'test: legacy consumer'
+  consumer="$(git rev-parse HEAD)"
+  printf 'consumer\n' >>README.md
+  git commit -qam 'test: update consumer documentation'
+  consumer_docs="$(git rev-parse HEAD)"
+  git switch -q main
+  updates="${test_temp}/documentation.updates"
+  export QUALITY_PROJECT_TRACE="${test_temp}/project.trace"
+  export QUALITY_CONSUMER_TRACE="${test_temp}/consumer.trace"
+  : >"${QUALITY_CLONE_TRACE}"
+  printf 'refs/heads/docs %s refs/heads/docs %s\n' "${docs}" "${configured}" >"${updates}"
+  run_pre_push_bounded "${integration_timeout_seconds}" "${updates}" origin local
+  [[ ! -s "${QUALITY_CLONE_TRACE}" ]] || fail 'source documentation caused an unnecessary clone'
+  status=0
+  QUALITY_FAIL_TREE=true run_pre_push_bounded "${integration_timeout_seconds}" "${updates}" origin local || status=$?
+  ((status == 79)) || fail 'documentation push ignored failed tree discovery'
+  printf 'refs/heads/checked %s refs/heads/checked %s\n' "${checked_docs}" "${checked}" >"${updates}"
+  printf 'refs/heads/copy %s refs/heads/copy %s\n' "${checked_docs}" "${checked}" >>"${updates}"
+  printf 'refs/heads/consumer %s refs/heads/consumer %s\n' "${consumer_docs}" "${consumer}" >>"${updates}"
+  run_pre_push_bounded "${integration_timeout_seconds}" "${updates}" origin local
+  [[ "$(cat "${QUALITY_PROJECT_TRACE}")" == "${checked_docs}" &&
+  "$(cat "${QUALITY_CONSUMER_TRACE}")" == "${consumer_docs}" &&
+  "$(grep -c '^clone$' "${QUALITY_CLONE_TRACE}")" == 2 ]] ||
+    fail 'documentation push omitted or repeated project or consumer checks'
+)
+
 timeout_bin="${test_temp}/timeout-bin"
 mkdir -p "${timeout_bin}"
 cat >"${timeout_bin}/timeout" <<'TIMEOUT'
@@ -685,7 +774,7 @@ release_updates="${test_temp}/release.updates"
   printf '(delete) %s refs/heads/old %s\n' \
     '0000000000000000000000000000000000000000' "${base_oid}"
 } >"${release_updates}"
-PATH="${release_bin}:${PATH}" \
+VIRTUAL_ENV='' PATH="${release_bin}:${PATH}" \
   run_pre_push_bounded "${integration_timeout_seconds}" \
   "${release_updates}" origin local
 cat >"${test_temp}/release.expected" <<EOF
@@ -697,5 +786,46 @@ if ! cmp -s "${test_temp}/release.expected" "${QUALITY_RELEASE_TRACE}"; then
   fail "lightweight or annotated tag validation changed"
 fi
 unset QUALITY_RELEASE_REAL_PYTHON
+
+run_pushed_actionlint_checks() (
+  local pushed="${test_temp}/pushed workflows" output="${test_temp}/workflow.out"
+  # shellcheck disable=SC1090,SC1091
+  source "${source_root}/tools/repository-audit.sh"
+  # The resolver must use installed tools while expected versions come from the push.
+  # shellcheck disable=SC2034
+  repository_root="${source_root}"
+  mkdir -p "${pushed}"/{.git,.github/workflows,tools/quality,tools/repository-audit}
+  find "${source_root}/tools/quality" -maxdepth 1 -type f -exec cp -- {} "${pushed}/tools/quality/" \;
+  cp "${source_root}/tools/process_runner.py" "${pushed}/tools/"
+  printf 'print("checked pushed contracts")\n' >"${pushed}/tools/repository-audit/workflow-contracts.py"
+  printf 'on: push\njobs:\n  example:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n' \
+    >"${pushed}/.github/workflows/example.yml"
+  run_hook_affected_tests "${pushed}" false false '*' true >"${output}" ||
+    fail 'matching Actionlint version rejected the pushed workflow'
+  grep -Fx 'checked pushed contracts' "${output}" >/dev/null ||
+    fail 'workflow contracts skipped after Actionlint'
+
+  python -B - "${pushed}/tools/quality/versions.json" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+registry = json.loads(path.read_text(encoding="utf-8"))
+tool = registry["external"]["actionlint"]
+tool["version"] = tool["probe"]["expectedLine"] = "0.0.0"
+path.write_text(json.dumps(registry), encoding="utf-8")
+PYTHON
+  printf 'invalid: [\n' >"${pushed}/.github/workflows/example.yml"
+  if run_hook_affected_tests "${pushed}" false false '*' true >"${output}" 2>&1; then
+    fail 'mismatched Actionlint was accepted'
+  fi
+  grep -F 'actionlint expected 0.0.0' "${output}" >/dev/null ||
+    fail 'Actionlint was not checked against the pushed registry'
+  if grep -E 'example.yml|checked pushed contracts' "${output}" >/dev/null; then
+    fail 'workflow checks ran after Actionlint version mismatch'
+  fi
+)
+run_pushed_actionlint_checks
 
 printf '%s\n' 'PASS: exact pushed OID hook behavior'

@@ -20,6 +20,8 @@ permissions:
   contents: read
 env:
   NODE_VERSION: 24.20.0
+  QUALIFICATION_EXPERIMENT: ${{ github.repository == 'asphyx0r/git-starter-kit' && github.event_name == 'workflow_dispatch'
+    && inputs.qualification_experiment }}
 concurrency:
   group: repository-audit-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name ==
     'push' && github.ref_type == 'branch' && !startsWith(github.ref_name, 'codex/release-preflight-') && github.ref)
@@ -34,9 +36,20 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     outputs:
       enabled: ${{ steps.resolve.outputs.enabled || steps.activation.outputs.enabled }}
       trusted_sha: ${{ steps.resolve.outputs.trusted_sha }}
+      producer: ${{ github.repository == 'asphyx0r/git-starter-kit' &&
+        ((github.event_name == 'push' && github.ref_type == 'branch' &&
+        github.ref_name == github.event.repository.default_branch && !github.event.deleted) ||
+        (github.event_name == 'pull_request' && github.event.pull_request.state == 'open' &&
+        github.event.pull_request.head.repo.id == github.event.repository.id &&
+        github.event.pull_request.base.repo.id == github.event.repository.id &&
+        github.base_ref == github.event.repository.default_branch && github.head_ref != github.event.repository.default_branch &&
+        !startsWith(github.head_ref, 'codex/release-preflight-') && github.event.pull_request.head.sha != '')) }}
+      consumer: ${{ steps.candidate.outputs.decision == 'candidate' || steps.matching_pr.outputs.number != '' }}
+      pull_number: ${{ steps.matching_pr.outputs.number }}
     steps:
       - id: resolve
         shell: bash
@@ -83,6 +96,61 @@ jobs:
             --automation releasePreflight --event "$EVENT_NAME" >> "$GITHUB_OUTPUT"
         if: steps.resolve.outputs.trusted_sha != ''
         name: Read activation before dependencies and credentials
+      - name: Find a matching internal pull request
+        id: matching_pr
+        if: github.repository == 'asphyx0r/git-starter-kit' && steps.resolve.outputs.enabled == 'true' &&
+          github.event_name == 'push' && github.ref_type == 'branch' &&
+          github.ref_name != github.event.repository.default_branch && !startsWith(github.ref_name, 'codex/release-preflight-')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AFTER: ${{ github.event.after }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          filter="$(cat <<'PY'
+          import json, os, sys
+          env = os.environ
+          requests = json.load(sys.stdin)
+          if isinstance(requests, list) and len(requests) == 1:
+              pr = requests[0]
+              head, base = pr["head"], pr["base"]
+              if (pr["state"] == "open" and head["repo"]["full_name"] == base["repo"]["full_name"] == env["GITHUB_REPOSITORY"]
+                      and base["ref"] == env["BASE"] and head["ref"] == env["GITHUB_REF_NAME"]
+                      and head["sha"] == env["AFTER"] == env["GITHUB_SHA"] and type(pr["number"]) is int):
+                  sys.stdout.write(str(pr["number"]))
+          PY
+          )"
+          if number="$(timeout 20s gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open \
+            -f "head=$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" -f "base=$BASE" -f per_page=2 |
+            python3 -I -S -c "$filter")" &&
+            [[ "$number" =~ ^[1-9][0-9]*$ ]]; then
+            printf 'number=%s\n' "$number" >> "$GITHUB_OUTPUT"
+          else
+            echo 'No unique internal pull request established. Running a full qualification.'
+          fi
+      - name: Check out internal dependency update
+        id: dependency_source
+        if: github.repository == 'asphyx0r/git-starter-kit' && steps.resolve.outputs.enabled == 'true' &&
+          ((github.event_name == 'push' && github.ref_type == 'branch' && startsWith(github.ref_name, 'dependabot/')) ||
+          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+          startsWith(github.head_ref, 'dependabot/')))
+        # actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check dependency update consistency
+        if: steps.dependency_source.outcome == 'success'
+        shell: bash
+        env:
+          AUDIT_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$AUDIT_COMMIT_SHA"
+          python3 -B -S tools/quality/check-versions.py
+          python3 -B -S tools/repository-audit/workflow-contracts.py --repository-root . --action-pins-only
       - name: Check out candidate source without changing activation
         # actions/checkout@v7.0.1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -93,6 +161,7 @@ jobs:
         if: github.repository == 'asphyx0r/git-starter-kit' && steps.resolve.outputs.enabled != 'false' && (github.event_name
           == 'release' || (github.event_name == 'push' && github.ref_type == 'tag'))
       - name: Resolve immutable qualification candidate
+        id: candidate
         shell: bash
         run: |
           set -euo pipefail
@@ -115,8 +184,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
-        if: github.repository == 'asphyx0r/git-starter-kit' && steps.resolve.outputs.enabled != 'false' && (github.event_name
-          == 'release' || (github.event_name == 'push' && github.ref_type == 'tag'))
+        if: steps.candidate.outputs.decision == 'candidate'
         continue-on-error: true
   quality-linux:
     needs: activation
@@ -259,7 +327,8 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
-        if: steps.scope.outputs.scope == 'source'
+        if: steps.scope.outputs.scope == 'source' && (needs.activation.outputs.producer == 'true' ||
+          needs.activation.outputs.consumer == 'true' || env.QUALIFICATION_EXPERIMENT == 'true')
         continue-on-error: true
   compatibility-windows:
     needs: activation
@@ -353,7 +422,8 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
-        if: steps.scope.outputs.scope == 'source'
+        if: steps.scope.outputs.scope == 'source' && (needs.activation.outputs.producer == 'true' ||
+          needs.activation.outputs.consumer == 'true' || env.QUALIFICATION_EXPERIMENT == 'true')
         continue-on-error: true
       - name: Set up Python 3.15 for workflow contracts
         if: steps.scope.outputs.scope == 'source'
@@ -381,10 +451,11 @@ jobs:
   qualification:
     name: Choose common qualification
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     needs:
       - activation
       - quality-linux
@@ -392,11 +463,14 @@ jobs:
     if: needs.activation.outputs.enabled == 'true'
     outputs:
       decision: ${{ steps.decision.outputs.decision }}
+      attempt: ${{ github.run_attempt }}
     env:
       VERIFY_REUSE: ${{ github.repository == 'asphyx0r/git-starter-kit' && needs.quality-linux.outputs.scope == 'source'
-        && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag')) }}
+        && needs.activation.outputs.consumer == 'true' && (github.event_name == 'release' || (github.event_name
+        == 'push' && (github.ref_type == 'tag' || (github.ref_type == 'branch' && needs.activation.outputs.pull_number != '')))) }}
     steps:
       - name: Checkout repository
+        if: env.VERIFY_REUSE == 'true'
         # actions/checkout@v7.0.1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -404,6 +478,7 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
       - name: Verify exact audit revision
+        if: env.VERIFY_REUSE == 'true'
         shell: bash
         env:
           AUDIT_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -420,15 +495,18 @@ jobs:
         if: env.VERIFY_REUSE == 'true'
         shell: bash
         run: |
-          python -m pip install --disable-pip-version-check \
-            --require-hashes --requirement tools/quality/requirements.lock
+          set -euo pipefail
+          python -B tools/quality/coverage-artifacts.py requirements --output "$RUNNER_TEMP/coverage-requirements.txt"
+          python -m pip install --disable-pip-version-check --require-hashes --no-deps \
+            --only-binary=:all: \
+            --requirement "$RUNNER_TEMP/coverage-requirements.txt"
       - name: Download selected candidate
         # actions/download-artifact@v8.0.2
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: qualification-candidate-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}
-        if: env.VERIFY_REUSE == 'true'
+        if: env.VERIFY_REUSE == 'true' && needs.activation.outputs.pull_number == ''
         continue-on-error: true
       - name: Download fresh linux
         # actions/download-artifact@v8.0.2
@@ -450,6 +528,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test "$SCOPE" = "$WINDOWS_SCOPE"
           if [[ "$VERIFY_REUSE" == true ]]; then
             python -B tools/quality/qualification.py verify \
               --candidate "$RUNNER_TEMP/candidate.json" --fresh "$RUNNER_TEMP/fresh" \
@@ -458,8 +537,11 @@ jobs:
             printf 'decision=full\n' >>"$GITHUB_OUTPUT"
           fi
         env:
+          SCOPE: ${{ needs.quality-linux.outputs.scope }}
+          WINDOWS_SCOPE: ${{ needs.compatibility-windows.outputs.scope }}
           AUDIT_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           GH_TOKEN: ${{ github.token }}
+          QUALIFICATION_PR_NUMBER: ${{ needs.activation.outputs.pull_number }}
         id: decision
       - name: Retain verified original pair
         # actions/upload-artifact@v7.0.2
@@ -475,6 +557,8 @@ jobs:
     name: Measured qualification - linux
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      attempt: ${{ github.run_attempt }}
     needs:
       - activation
       - quality-linux
@@ -524,12 +608,28 @@ jobs:
       - name: Install verified external tools
         shell: bash
         run: |
+          archive_args=()
+          if [[ "${QUALIFICATION_EXPERIMENT:-}" == true ]]; then
+            archive_args=(--archive-cache "$RUNNER_TEMP/quality-archives")
+          fi
           python tools/quality/install-external-tools.py \
             --platform linux-x64 \
-            --install-root "$RUNNER_TEMP/quality-tools"
+            --install-root "$RUNNER_TEMP/quality-tools" \
+            "${archive_args[@]}"
           echo "$RUNNER_TEMP/quality-tools/bin" >> "$GITHUB_PATH"
           echo "PSModulePath=$RUNNER_TEMP/quality-tools/Modules:${PSModulePath:-}" \
             >> "$GITHUB_ENV"
+      - name: Upload verified tool archives
+        if: env.QUALIFICATION_EXPERIMENT == 'true'
+        continue-on-error: true
+        # actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: quality-archives-linux-${{ hashFiles('tools/quality/versions.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/quality-archives
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: warn
       - name: Record actual heavy environment before tests
         shell: bash
         run: |
@@ -579,6 +679,8 @@ jobs:
     name: Measured qualification - windows
     runs-on: windows-2025
     timeout-minutes: 45
+    outputs:
+      attempt: ${{ github.run_attempt }}
     needs:
       - activation
       - quality-linux
@@ -630,15 +732,32 @@ jobs:
       - name: Install verified PowerShell and shell tools
         shell: pwsh
         run: |
+          $archiveArgs = @()
+          if ($env:QUALIFICATION_EXPERIMENT -eq 'true') {
+            $archiveArgs = @('--archive-cache', "$env:RUNNER_TEMP/quality-archives")
+          }
           python tools/quality/install-external-tools.py `
             --platform windows-x64 `
             --tool PSScriptAnalyzer `
             --tool shellcheck `
             --tool shfmt `
-            --install-root "$env:RUNNER_TEMP/quality-tools"
+            --install-root "$env:RUNNER_TEMP/quality-tools" `
+            @archiveArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP/quality-tools/bin"
           Add-Content $env:GITHUB_ENV `
             "PSModulePath=$env:RUNNER_TEMP/quality-tools/Modules$([IO.Path]::PathSeparator)$env:PSModulePath"
+      - name: Upload verified tool archives
+        if: env.QUALIFICATION_EXPERIMENT == 'true'
+        continue-on-error: true
+        # actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: quality-archives-windows-${{ hashFiles('tools/quality/versions.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/quality-archives
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: warn
       - name: Record actual heavy environment before tests
         shell: bash
         run: |
@@ -665,7 +784,6 @@ jobs:
             -o "$env:RUNNER_TEMP/coverage/windows/coverage.json"
 
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item -LiteralPath "$env:RUNNER_TEMP/tests.json" -Destination "$env:RUNNER_TEMP/coverage/windows/tests.json"
       - name: Verify Git Bash hooks on Windows
         shell: bash
         run: |
@@ -710,6 +828,7 @@ jobs:
           DECISION_RESULT: ${{ needs.qualification.result }}
           DECISION: ${{ needs.qualification.outputs.decision }}
           SCOPE: ${{ needs.quality-linux.outputs.scope }}
+          WINDOWS_SCOPE: ${{ needs.compatibility-windows.outputs.scope }}
           HEAVY_LINUX_RESULT: ${{ needs.quality-linux-heavy.result }}
           HEAVY_WINDOWS_RESULT: ${{ needs.compatibility-windows-heavy.result }}
         run: |
@@ -718,8 +837,10 @@ jobs:
           test "$LINUX_RESULT" = success
           test "$WINDOWS_RESULT" = success
           test "$DECISION_RESULT" = success
+          test "$SCOPE" = "$WINDOWS_SCOPE"
           case "$DECISION" in
             reuse)
+              test "$SCOPE" = source
               test "$HEAVY_LINUX_RESULT" = skipped
               test "$HEAVY_WINDOWS_RESULT" = skipped
               ;;
@@ -737,6 +858,23 @@ jobs:
             *) exit 1 ;;
           esac
         name: Require selected checks to succeed
+      - name: Require one qualification attempt
+        if: needs.quality-linux.outputs.scope == 'source'
+        shell: bash
+        env:
+          DECISION: ${{ needs.qualification.outputs.decision }}
+          DECISION_ATTEMPT: ${{ needs.qualification.outputs.attempt }}
+          LINUX_ATTEMPT: ${{ needs.quality-linux-heavy.outputs.attempt }}
+          WINDOWS_ATTEMPT: ${{ needs.compatibility-windows-heavy.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          if [[ "$DECISION_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ||
+            ( "$DECISION" == full && ( "$LINUX_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ||
+              "$WINDOWS_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ) ) ]]; then
+            echo '::error::Incompatible qualification attempts. Select Re-run all jobs.' >&2
+            exit 1
+          fi
+          echo 'If an artifact is missing, select Re-run all jobs to produce a new pair.'
       - name: Checkout repository
         # actions/checkout@v7.0.1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -761,8 +899,11 @@ jobs:
         if: needs.quality-linux.outputs.scope == 'source'
         shell: bash
         run: |
-          python -m pip install --disable-pip-version-check \
-            --require-hashes --requirement tools/quality/requirements.lock
+          set -euo pipefail
+          python -B tools/quality/coverage-artifacts.py requirements --output "$RUNNER_TEMP/coverage-requirements.txt"
+          python -m pip install --disable-pip-version-check --require-hashes --no-deps \
+            --only-binary=:all: \
+            --requirement "$RUNNER_TEMP/coverage-requirements.txt"
       - name: Download Linux coverage
         if: needs.quality-linux.outputs.scope == 'source' && needs.qualification.outputs.decision == 'full'
         # actions/download-artifact@v8.0.2
@@ -795,7 +936,8 @@ jobs:
         with:
           name: qualification-fresh-linux-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/fresh
-        if: needs.quality-linux.outputs.scope == 'source'
+        if: needs.quality-linux.outputs.scope == 'source' && (needs.activation.outputs.producer == 'true' ||
+          needs.qualification.outputs.decision == 'reuse')
         continue-on-error: ${{ needs.qualification.outputs.decision == 'full' }}
       - name: Download fresh windows
         # actions/download-artifact@v8.0.2
@@ -803,7 +945,8 @@ jobs:
         with:
           name: qualification-fresh-windows-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/fresh
-        if: needs.quality-linux.outputs.scope == 'source'
+        if: needs.quality-linux.outputs.scope == 'source' && (needs.activation.outputs.producer == 'true' ||
+          needs.qualification.outputs.decision == 'reuse')
         continue-on-error: ${{ needs.qualification.outputs.decision == 'full' }}
       - name: Download verified original qualification
         # actions/download-artifact@v8.0.2
@@ -840,7 +983,7 @@ jobs:
           python -B tools/quality/qualification.py seal \
             --measurements "$RUNNER_TEMP/coverage" --fresh "$RUNNER_TEMP/fresh" \
             --destination "$RUNNER_TEMP/qualification" --output "$RUNNER_TEMP/seal.json"
-        if: github.repository == 'asphyx0r/git-starter-kit' && needs.quality-linux.outputs.scope == 'source' &&
+        if: needs.activation.outputs.producer == 'true' && needs.quality-linux.outputs.scope == 'source' &&
           needs.qualification.outputs.decision == 'full'
         env:
           AUDIT_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -931,13 +1074,21 @@ jobs:
           python -m pip install --disable-pip-version-check \
             --require-hashes --requirement tools/quality/requirements.lock
           npm ci --ignore-scripts --prefix tools/quality
+      - name: Download verified tool archives
+        continue-on-error: true
+        # actions/download-artifact@v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: quality-archives-${{ matrix.platform }}-${{ hashFiles('tools/quality/versions.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/quality-archives
       - name: Install verified Linux tools
         if: matrix.platform == 'linux'
         shell: bash
         run: |
           set -euo pipefail
           python tools/quality/install-external-tools.py \
-            --platform linux-x64 --install-root "$RUNNER_TEMP/quality-tools"
+            --platform linux-x64 --install-root "$RUNNER_TEMP/quality-tools" \
+            --archive-cache "$RUNNER_TEMP/quality-archives"
           echo "$RUNNER_TEMP/quality-tools/bin" >> "$GITHUB_PATH"
           echo "PSModulePath=$RUNNER_TEMP/quality-tools/Modules:${PSModulePath:-}" >> "$GITHUB_ENV"
       - name: Install verified Windows tools
@@ -947,7 +1098,8 @@ jobs:
           python tools/quality/install-external-tools.py `
             --platform windows-x64 `
             --tool PSScriptAnalyzer --tool shellcheck --tool shfmt `
-            --install-root "$env:RUNNER_TEMP/quality-tools"
+            --install-root "$env:RUNNER_TEMP/quality-tools" `
+            --archive-cache "$env:RUNNER_TEMP/quality-archives"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP/quality-tools/bin"
           Add-Content $env:GITHUB_ENV `

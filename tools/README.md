@@ -255,11 +255,24 @@ interactive confirmations and Git initialization around these operations.
 
 ```text
 usage: python tools/initialize-repository.py [-h] [--version] [--dry-run] [-v] \
-  {validate,prepare} --path PATH [--tag TAG]
+  {validate,prepare} --path PATH [--tag TAG] [--require-new-origin]
 ```
 
-`validate` reads the package inventory, paths, modes and repository schema.
-`prepare` requires an initialized Git repository, writes the initial changelog,
+`validate` checks the package inventory, paths, modes and repository schema.
+It accepts a fresh ZIP extraction or an existing repository without commits.
+Both operations check the raw SHA-256 of each immutable file. For editable
+paths and the optional `GSK_TRUSTED_INVENTORY_SHA256` check, see
+[Package integrity before initialization](../docs/release-package.md#package-integrity-before-initialization).
+The launchers select `main` before calling `prepare`. Both operations reject
+an existing tag matching `--tag`. The launchers pass `--require-new-origin`
+when given `--remote` to reject a conflicting remote before changing the target.
+
+Run the launchers and `prepare` with `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`
+and `GIT_COMMON_DIR` unset. They reject nonempty overrides even in a dry run to
+avoid writing to another repository. Read-only `validate` accepts an isolated index.
+
+`prepare` requires the root of a Git repository on an unborn `main` branch,
+including during `--dry-run`. A real run writes the initial changelog,
 sets declared modes, stages the exact system inventory and prepares/checks release
 artifacts from that index. It does not create a commit or tag. `--tag` defaults to
 `v1.0.0`; prepare validates the shared release tool's strict v-prefixed SemVer
@@ -910,6 +923,7 @@ usage: powershell -NoProfile -File tools\git-init.ps1 [options]
 options:
   -h, --help       show version and help
       --version    show version only
+      --dry-run    validate and preview without changing the target
   -v, --verbose    show additional execution traces
   -p, --path PATH  target repository root, required
   -r, --remote URL optional origin remote URL
@@ -924,11 +938,11 @@ exist and contain files. If `.git` metadata already exists, it must be readable
 and the repository must not already have commits.
 
 The script asks for confirmation, previews files Git can commit, asks for a
-second confirmation, warns on risky paths when needed, then creates the initial
-commit from the exact temporary file accepted by `commitlint --edit` and the
-forced `.githooks/commit-msg` hook. It compares the recorded message with that
-file before renaming the branch to `main` and creating an annotated tag. It
-pushes only when `--remote` is provided.
+second confirmation and warns on risky paths when needed. It selects `main`
+before preparing the initial commit. It uses the exact temporary message
+file accepted by `commitlint --edit` and the forced `.githooks/commit-msg`
+hook. It checks the recorded message against that file before creating an
+annotated tag. It pushes only when `--remote` is provided.
 
 ### Usage/Examples
 
@@ -960,11 +974,17 @@ powershell -NoProfile -File tools\git-init.ps1 --version
 
 - `-h`, `--help`: prints the version and usage information, then exits.
 - `--version`: prints the script version, then exits.
+- `--dry-run` checks the package, selected tag and local Git state without
+  changing the target or contacting the remote.
 - `-v`, `--verbose`: prints Git commands before running them.
 - `-p PATH`, `--path PATH`: target repository root. This option is required.
   The path must be an existing non-empty directory.
-- `-r URL`, `--remote URL`: optional remote URL. When provided, the script adds
-  it as `origin` and runs `git push -u origin main --tags`.
+- `-r URL`, `--remote URL` adds `origin` and requests an atomic push of
+  `main` and the selected tag only. An existing `origin` stops initialization
+  before any target changes. On push failure, the script keeps both local
+  references and never retries without `--atomic`. Check the remote references
+  before retrying. Git 2.43.0 servers using `receive.hideRefs` can accept one
+  reference while rejecting the hidden one despite advertising atomic support.
 - `-t TAG`, `--tag TAG`: annotated Git tag to create. Defaults to `v1.0.0`.
   The tag must be a SemVer tag prefixed with `v`.
 
@@ -1015,9 +1035,11 @@ Review the file preview before confirming the commit. If risky paths are
 reported, inspect them carefully and cancel unless they are intentional.
 
 The target must contain readable `.githooks/commit-msg` and
-`commitlint.config.cjs` files. Install Commitlint and every tool required by
-the target hooks before initialization. Any Commitlint or hook failure blocks
-`HEAD`, the tag, and the optional push.
+`commitlint.config.cjs` files. Before initialization, install Commitlint and
+the tools required by the target hooks. For the standard hooks, run
+`npm ci --ignore-scripts --prefix tools/quality` from the target root to
+install the locked Node dependencies locally. Any Commitlint or hook failure
+blocks `HEAD`, the tag, and the optional push.
 
 Use `--remote` only after checking that the target remote URL is correct. When
 `--remote` is omitted, the initializer creates only local Git history.
@@ -1046,6 +1068,7 @@ usage: bash tools/git-init.sh [options]
 options:
   -h, --help       show version and help
       --version    show version only
+      --dry-run    validate and preview without changing the target
   -v, --verbose    show additional execution traces
   -p, --path PATH  target repository root, required
   -r, --remote URL optional origin remote URL
@@ -1060,11 +1083,11 @@ target directory, and readable `.git` metadata if `.git` already exists. The
 target repository must not already have commits.
 
 The script asks for confirmation, previews files Git can commit, asks for a
-second confirmation, warns on risky paths when needed, then creates the initial
-commit from the exact temporary file accepted by `commitlint --edit` and the
-forced `.githooks/commit-msg` hook. It compares the recorded message with that
-file before renaming the branch to `main` and creating an annotated tag. It
-pushes only when `--remote` is provided.
+second confirmation and warns on risky paths when needed. It selects `main`
+before preparing the initial commit. It uses the exact temporary message
+file accepted by `commitlint --edit` and the forced `.githooks/commit-msg`
+hook. It checks the recorded message against that file before creating an
+annotated tag. It pushes only when `--remote` is provided.
 
 ### Usage/Examples
 
@@ -1094,11 +1117,17 @@ bash tools/git-init.sh --version
 
 - `-h`, `--help`: prints the version and usage information, then exits.
 - `--version`: prints the script version, then exits.
+- `--dry-run` checks the package, selected tag and local Git state without
+  changing the target or contacting the remote.
 - `-v`, `--verbose`: prints Git commands before running them.
 - `-p PATH`, `--path PATH`: target repository root. This option is required.
   The path must be an existing non-empty directory.
-- `-r URL`, `--remote URL`: optional remote URL. When provided, the script adds
-  it as `origin` and runs `git push -u origin main --tags`.
+- `-r URL`, `--remote URL` adds `origin` and requests an atomic push of
+  `main` and the selected tag only. An existing `origin` stops initialization
+  before any target changes. On push failure, the script keeps both local
+  references and never retries without `--atomic`. Check the remote references
+  before retrying. Git 2.43.0 servers using `receive.hideRefs` can accept one
+  reference while rejecting the hidden one despite advertising atomic support.
 - `-t TAG`, `--tag TAG`: annotated Git tag to create. Defaults to `v1.0.0`.
   The tag must be a SemVer tag prefixed with `v`.
 
@@ -1117,9 +1146,11 @@ Review the file preview before confirming the commit. If risky paths are
 reported, inspect them carefully and cancel unless they are intentional.
 
 The target must contain readable and executable `.githooks/commit-msg` and a
-readable `commitlint.config.cjs`. Install Commitlint and every tool required by
-the target hooks before initialization. Any Commitlint or hook failure blocks
-`HEAD`, the tag, and the optional push.
+readable `commitlint.config.cjs`. Before initialization, install Commitlint and
+the tools required by the target hooks. For the standard hooks, run
+`npm ci --ignore-scripts --prefix tools/quality` from the target root to
+install the locked Node dependencies locally. Any Commitlint or hook failure
+blocks `HEAD`, the tag, and the optional push.
 
 Use `--remote` only after checking that the target remote URL is correct. When
 `--remote` is omitted, the initializer creates only local Git history.
@@ -1165,8 +1196,8 @@ execute:
 
 `merge-pull-request.py` provides the local request side and workflow execution
 side of the guarded squash merge path. `request` validates the exact message,
-repository, default branch, pull request head, effective required-check
-contexts, repository auto-merge setting, and applicable merge-queue rules
+repository, default branch, pull request head, required checks and their
+configured GitHub App identities, repository auto-merge setting and merge-queue rules
 before it sends one `guarded-squash-merge` repository dispatch. It then waits
 for the workflow-specific `Guarded merge <UUID>` run.
 
@@ -1255,7 +1286,7 @@ permissions remain unchanged.
   without mutation.
 - Selects runs by workflow ID, `push` or `release` event, exact SHA, expected ref, and
   inclusive creation timestamp.
-- Requires exactly one completed successful run for every repeated `--ref`.
+- Requires one completed successful run for every workflow and ref pair.
 - Rejects missing, ambiguous, failed, cancelled, skipped, or neutral runs.
 - Ignores manual, scheduled, stale, unrelated-workflow, and unrelated-ref runs.
 
@@ -1264,7 +1295,8 @@ permissions remain unchanged.
 ```text
 usage: verify-repository-audit-runs.py [-h] [--version] [--dry-run] [-v]
                                        --repository OWNER/REPO
-                                       --workflow-id ID --sha SHA --ref REF
+                                       --workflow-id ID [--workflow-id ID ...]
+                                       --sha SHA --ref REF
                                        [--event {push,release}]
                                        --created-after UTC
                                        [--timeout-seconds SECONDS]
@@ -1281,14 +1313,15 @@ immediately before the corresponding push, and supplies every expected branch
 or tag with a separate `--ref` argument. Every `gh api` subprocess receives at
 most 30 seconds and never more than the remaining global timeout.
 
-The release-package workflow also calls this verifier with `--event release`
-for each required workflow, using the original release publication timestamp.
-The default remains `push` for existing preflight and final-push callers.
+The release-package workflow calls this verifier once with `--event release`
+and one `--workflow-id` per required workflow. All IDs share the original
+release publication timestamp, the exact SHA and the same deadline. The default
+event remains `push` for preflight and final-push callers.
 
-Use one verifier instance for each exact repository/workflow/event/SHA/ref set
-and creation-time bound. Keep its process handle and default 5-second polling;
-parallel outer `gh run list` or `gh run view` loops add no gate evidence. Read
-additional logs when diagnosing a failure.
+Each poll reads one paginated result set for the repository, event and SHA.
+All required workflows must succeed for every requested ref in that set.
+Keep the verifier's process handle and default 5-second polling interval.
+Use additional logs only when diagnosing a failure.
 
 ### Usage/Examples
 
@@ -1324,7 +1357,8 @@ python tools/verify-repository-audit-runs.py \
   GitHub.
 - `-v`, `--verbose`: prints timestamped polling details.
 - `--repository OWNER/REPO`: selects the GitHub repository.
-- `--workflow-id ID`: selects the resolved numeric workflow ID.
+- `--workflow-id ID` selects a positive numeric workflow ID. Repeat this option
+  for each distinct required workflow.
 - `--event {push,release}`: selects the required event, default `push`.
 - `--sha SHA`: selects the exact 40-character target commit SHA.
 - `--ref REF`: declares one expected branch or tag; repeat as needed.
@@ -1368,9 +1402,10 @@ report in its temporary directory and removes it during cleanup.
 This CI helper seals successful source-repository coverage measurements and
 combines the Linux and Windows branch data using the installed Coverage.py API.
 It belongs to the source repository and is excluded from consumer packages.
-Run it from the repository root with the locked quality environment. It requires
-`AUDIT_COMMIT_SHA`, `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`; the workflow first
-verifies that the checkout matches that full commit SHA.
+Run it from the repository root with the locked quality environment. The
+standalone `tests` command works without a hosted identity. For CI artifacts,
+the workflow supplies `AUDIT_COMMIT_SHA`, `GITHUB_RUN_ID` and
+`GITHUB_RUN_ATTEMPT` and checks out that exact commit.
 
 ```bash
 python tools/quality/coverage-artifacts.py tests --output /path/to/tests.json
@@ -1383,22 +1418,29 @@ python tools/quality/check-coverage.py /path/to/coverage/combined.json
 python tools/quality/check-coverage.py /path/to/coverage/linux-rechecked.json
 ```
 
-These examples show the command interfaces; raw Coverage data must already
-exist for `export`. `tests` runs the complete Python discovery and records
-counts, outcome and duration; run it under Coverage for the measured suite.
-`shell` runs the six
-Linux behavior suites or the two focused Windows hook suites, writing
-`shell.json` and `shell.log`. `environment` records the selected Python,
+For each platform, run `tests` under Coverage and save its `tests.json` beside
+the raw data file from the same run. The report records the outcome,
+duration and counts for each discovered suite. The audit checks the inventory
+against tracked Python suites. An entirely skipped suite needs an explicit
+exception for that suite and platform. The local and hosted audits use the
+same test reporter.
+`shell` runs the six Linux behavior suites or the two focused Windows hook
+suites. Each suite has a 900-second budget including process cleanup. On a
+timeout, the runner stops the process tree, preserves partial output in
+`shell.log`, records `timed_out` and exit code 124 in `shell.json`, and skips
+the remaining suites. A timed-out result cannot qualify for reuse.
+`environment` records the selected Python,
 platform, runner image and actual toolchain versions. These commands do not
 install dependencies or create a reusable qualification by themselves. Use
 separate environment output paths before and after the heavy suites.
 
-`export` requires a new destination directory and writes `.coverage` and
-`metadata.json`. Metadata binds the data and measured source hashes to the
-commit, run, attempt, Coverage version and policy hash. `combine` requires both
-platform subdirectories with matching metadata and unchanged data/source files;
-it rejects absent, linked, unsafe, empty or line-only inputs. It unions normalized
-OS paths in memory and writes `combined.json` and `linux-rechecked.json`.
+`export` requires a new destination directory and writes `.coverage`,
+`tests.json` and `metadata.json`. Metadata binds the raw data, test report and
+measured source hashes to the commit, run, attempt, Coverage version and policy
+hash. `combine` checks the metadata and inputs for both platforms. It rejects
+missing, linked, unsafe, empty or line-only inputs. It combines normalized OS
+paths in memory and writes `combined.json` and `linux-rechecked.json`. Both
+reports must cover the full inventory of tracked Python modules under `tools/`.
 Measurement commands propagate suite failures; successful operations return
 `0`, validation/access errors return `1`, and invalid arguments return `2`.
 Use `--help` or a command's `--help` for its syntax.
@@ -1416,10 +1458,10 @@ consume one verified original pair through the separately guarded
 [controlled CI qualification](../docs/release-package.md#controlled-ci-qualification)
 protocol; it never substitutes an unverified OS artifact from another run.
 When retrying `Repository audit`, select **Re-run all jobs** on the original
-run. Both OS measurements must belong to that new attempt; rerunning only a
-failed job can leave the other OS artifact bound to an earlier attempt, which
-`combine` correctly rejects. Never rename artifacts or rewrite their metadata
-to bypass that mismatch.
+run. A full qualification needs both OS measurements from the new attempt.
+A reused pair keeps its original producer run and attempt. Retrying only a
+failed job can mix attempts, which `combine` rejects. Never rename artifacts
+or rewrite their metadata to bypass that mismatch.
 Consumer repositories skip source coverage but execute their declared project
 checks in both existing OS jobs. Ordinary branch pushes cancel superseded runs;
 PR, tag, release, manual and release-preflight evidence retain distinct groups.
@@ -1438,11 +1480,27 @@ Consumers do not receive this helper. Local exhaustive profiles and ordinary
 coverage combination retain their existing checks. Missing or unverifiable
 proof before the shared decision selects a full current qualification.
 
-In that decision job, source PRs, ordinary branch pushes (including the default
-branch), manual runs and consumers select `full` without preparing Python or
-downloading reuse inputs. Source tag pushes and release events still invoke the
-strict verifier. OS environment captures and aggregate producer sealing remain
-active, so a default-branch push can still produce verified evidence.
+In the canonical repository, an open internal PR targeting the default branch
+always runs a full qualification. Only a push to its exact head repository,
+branch and SHA can reuse that pair. The PR must be the unique matching producer.
+Default-branch pushes, release preflights (`codex/release-preflight-*`), forks
+and manual runs cannot consume PR evidence. SemVer tag pushes and published
+releases can reuse only a full default-branch push at the same SHA.
+
+Both OS preflights run for each event. The decision and aggregate jobs require
+matching Linux and Windows scopes. `resolve` selects a candidate or `full`.
+The push can wait for one matching PR run in progress. `verify` rechecks
+the producer identity, both environments and the packet before selecting
+`reuse` or `full`. Ambiguity, a changed PR or a timeout triggers both heavy
+jobs. Only a full eligible producer can `seal` evidence. After
+`reuse`, the aggregate rejects missing or altered evidence. Qualification
+does not grant write access or replace the separate push and PR checks.
+
+The workflow transfers candidate and environment artifacts only for verification,
+sealing or the manual experiment. Verification and aggregation use the locked
+Coverage requirement and hashes extracted by `coverage-artifacts.py requirements`
+with `--require-hashes --no-deps` at installation. Jobs that run tests still
+install the full locked toolchain.
 
 ## quality/check-versions.py
 
@@ -1499,49 +1557,72 @@ python -B tools/quality/check-versions.py --runtime --tool ruff --tool mypy
 
 ### Updating dependency pins
 
-Treat a Dependabot proposal as incomplete until the registry, direct
-declarations and related locks agree. Complete those files together and retain
-the drift check; do not relax it to accept an isolated version bump. A passing
-declaration check is followed by clean installations, runtime checks, dependency
-audits and the existing full CI qualification.
+Review each Dependabot proposal in a clean checkout of the canonical
+repository. Confirm the upstream source, target version and expected changes.
+Complete the matching steps below in the same pull request, then run the
+shared checks. Run commands from the repository root.
 
-Prepare Dependabot proposals as complete changes before merging: update each
-direct requirement and its entry in `quality/versions.json` together, then
-regenerate the affected lock. The version checker deliberately rejects an
-incomplete proposal; keep that blocking check enabled.
+**GitHub Actions.** Verify the full 40-character commit SHA against the
+upstream release. Update every affected `uses` in `.github/workflows/` and
+the corresponding `ACTION_REFS` entry in
+`tools/repository-audit/workflow-contracts.py` together. Keep the existing
+permissions, guards and contract checks.
 
-For Python, activate a disposable Python 3.11 virtual environment outside the
-checkout and install the pinned lock generator shown below. Keep the existing
-lock file to retain other pinned versions, then run its recorded command. The
-generator environment is separate from the locked quality runtime. Keep Click
-pinned with the generator so its recorded command does not add an unused
-`--no-index` option:
+**Python.** Match direct pins in `tools/quality/requirements.in` to `python`
+in `tools/quality/versions.json`, including extras. Keep the current lock to
+preserve unrelated pins. In a disposable Python 3.11 virtual environment
+outside the checkout, use the pinned generator and Click version below.
+For a transitive update, add `--upgrade-package 'NAME==VERSION'` to
+`pip-compile` with the reviewed package and version. Avoid a general upgrade.
 
 ```bash
 python -m pip install "pip-tools==7.6.1" "click==8.2.1"
 pip-compile --allow-unsafe --generate-hashes \
   --output-file=tools/quality/requirements.lock --strip-extras \
   tools/quality/requirements.in
-python tools/quality/check-versions.py
 ```
 
-For npm, update the selected exact version in `quality/package.json` and the
-registry, regenerate `quality/package-lock.json` without a general dependency
-upgrade, then verify a clean installation and its advisories:
+Keep the hashed pip pin required by pip-api. If the `jsonschema[format]`
+dependency tree changes, update the minimal set in
+`tools/release-artifacts-requirements.txt`. Copy each shared version and its
+complete set of SHA-256 hashes from `tools/quality/requirements.lock`.
+Verify a clean installation of the release lock in a separate empty
+environment.
 
 ```bash
-npm ci --ignore-scripts --prefix tools/quality
-python tools/quality/npm-security.py audit
-python tools/quality/check-versions.py
+python -m pip install --require-hashes -r tools/release-artifacts-requirements.txt
 ```
 
-Use exact `nodeOverrides` entries in the registry for transitive npm pins;
-`package.json` overrides and every matching lock entry must agree. The Python
-lock generator's `--allow-unsafe` includes a hashed pip pin required by pip-api;
-installation continues to require hashes for every dependency.
+**npm.** Match exact `devDependencies` and `overrides` in
+`tools/quality/package.json` to `node` and `nodeOverrides` respectively in
+`tools/quality/versions.json`. For a transitive pin, check every occurrence,
+including nested packages. Regenerate `tools/quality/package-lock.json` from
+the existing lock and reject unrelated changes, missing integrity digests or
+resolved URLs outside `https://registry.npmjs.org/`.
 
-The Linux CI job requires the npm audit and audits of both Python locks to
-succeed. All high or critical npm findings and audit errors block integration.
+```bash
+npm install --package-lock-only --ignore-scripts --prefix tools/quality \
+  --registry=https://registry.npmjs.org/
+```
+
+**Shared checks.** Review the diff, then use a fresh quality environment
+with the required external tools available. Keep it separate from the lock
+generator and release environments.
+
+```bash
+python -B tools/quality/check-versions.py
+python -m pip install --require-hashes -r tools/quality/requirements.lock
+npm ci --ignore-scripts --prefix tools/quality
+python -B tools/quality/check-versions.py --runtime
+python -B tools/repository-audit/workflow-contracts.py
+python -B -m unittest discover -s tests -p test_release_artifacts.py \
+  -k ReleaseDependencyTests
+python tools/quality/npm-security.py audit
+```
+
+Run both [Python lock audits](#qualitynpm-securitypy) using a disposable
+cache. Stop on any failed check, Python vulnerability, high or critical npm
+finding, or audit error. Require the full CI qualification before merging.
 
 ## quality/npm-security.py
 
@@ -1610,7 +1691,7 @@ strictly below it. Explicit local mode uses a chosen root without `RUNNER_TEMP`.
 ```text
 usage: python tools/quality/install-external-tools.py \
   --platform {linux-x64,windows-x64} \
-  --install-root PATH \
+  --install-root PATH [--archive-cache PATH] \
   [--local] [--dry-run] [-v|--verbose] \
   [--tool {actionlint,shfmt,PSScriptAnalyzer,shellcheck,gitleaks}]
 ```
@@ -1625,6 +1706,15 @@ Subprocess deadlines contain child trees. Network downloads run in contained
 Python children with a 60-second deadline covering headers and body reads,
 a socket timeout and a 128 MiB size limit.
 Archives allow at most 10,000 entries and 512 MiB of expanded file data.
+
+For a manual experiment, `--archive-cache PATH` enables an optional archive
+directory separate from the installation root. In CI, place it strictly under
+`RUNNER_TEMP`. Use an existing parent directory. The cache key includes the
+tool, platform, version and pinned SHA-256. The installer copies a regular
+file into private staging, verifies its digest before extraction and still
+runs the version probe. Missing, unsafe, altered or unavailable entries fall
+back to the pinned download. The installer stores verified downloads without
+overwriting existing entries. Omit the option for the default uncached path.
 
 Selecting PSScriptAnalyzer, including through the default compatible-tool
 selection on either platform, requires `pwsh` with PowerShell 7.4.6 or newer.
@@ -1643,6 +1733,12 @@ implicit local root. `tools/quality/external` is an explicitly ignored example;
 other destinations require a project-owned ignore decision. Existing roots
 are never overwritten or extended, so use a different absent root when changing
 the selected tool set.
+
+Hooks look for Python commands in the active `VIRTUAL_ENV`, then in the
+repository's `.venv` (`Scripts` in Git Bash, `bin` on Linux). For external
+executables they prefer `tools/quality/external/bin`. Both searches fall
+back to `PATH` when the command is absent. A version mismatch blocks the
+check. Keep the session paths below for standalone commands and full audits.
 
 For example, install two selected capabilities on Linux:
 
@@ -1794,15 +1890,19 @@ The hook profiles expose the same implementation used by `.githooks`.
 `hook-pre-commit` scans the staged index with the pinned Gitleaks version and
 checks relevant staged files from an isolated index snapshot. Scanner policy
 and ignore files come from the index, including when the working tree differs.
-Simple Markdown, Bash, and YAML checks export only required indexed files and
-configuration; checks that need repository context use the full index.
+One NUL-delimited Git diff drives the staged selections. A rename contributes
+both its removed path and its added path. Simple Markdown, Bash, and YAML
+checks export only required indexed files and configuration. Lint checks that
+need repository context use the full index independently of the push tests.
 `hook-commit-msg MESSAGE_FILE` validates the message file named by its required
 positional argument against the indexed Commitlint configuration. It exports the
 complete index so tracked relative imports retain their context, snapshots the
-quality declarations and checks the actual Commitlint first. Pre-commit
-checks only the executables its selected validators will use, with expected pins
-from the same indexed snapshot; no installation occurs. PowerShell validation
-loads the registry's exact PSScriptAnalyzer version.
+quality declarations and checks the actual Commitlint first. Pre-commit uses
+the indexed version checker once for declarations and any selected runtime
+checks. Hooks look for local Python and external tools before falling back to
+global installations. A selected tool must match the expected version.
+Hooks never install tools. PowerShell checks the selected files in one
+session with the registry's exact PSScriptAnalyzer version.
 
 For a consumer core, pre-commit reads the managed-path inventory once through
 `tools/project_validation.py --list-owned`. This internal protocol emits a
@@ -1818,18 +1918,22 @@ success, failure and timeout decisions.
 `LOCAL_REF LOCAL_OBJECT_ID REMOTE_REF REMOTE_OBJECT_ID` quadruplets from
 standard input, runs affected test families from the exact pushed objects with
 a 900-second timeout per selected family, and validates new SemVer release tags.
-Both hooks use one affected-path mapping. A standalone Python tool selects its
-test module; isolated test changes select that test. The public initializer
+The push uses the test mapping for each affected path. A standalone Python
+tool selects its test module. Isolated test changes select that test. The public initializer
 wrappers select `test_git_init.py`; their Python helper also selects
 `test_initialize_repository.py`. Each selected module runs once. Upgrade changes
-select the upgrade suite, and workflow changes select Actionlint and semantic
-workflow contracts.
+select the upgrade suite. Workflow changes select Actionlint at the version
+declared by the pushed revision and the semantic workflow contracts.
+Changes to the audit and package publication workflows also select their
+specialized qualification and publication tests, respectively.
 Each hook wrapper selects the common hook suite and its own focused suite.
 Shared runtime, configuration and unknown paths select the complete Python suite
 and all six shell suites: common hooks, commit messages, pre-commit, pre-push,
 repository audit and agent rules transfer.
-Selections are combined for repeated pushed objects and executed once per suite;
-missing suites or an empty mandatory selection fail. The exhaustive shell behavior
+Selections are combined for repeated pushed objects and executed once per suite.
+The hook can skip a documentation-only checkout when the pushed object proves
+that no source or application checks apply. Missing suites or an empty
+mandatory selection fail. The exhaustive shell behavior
 and audit suites remain mandatory in Linux CI.
 
 Workflow contracts retain explicit events, check names, dependencies, permissions,
@@ -1895,8 +1999,8 @@ cannot make a failed complete audit successful. Evidence validity, retry
 authorization, log/resume records and cleanup are described in the
 [canonical validation pilot](../docs/release-package.md#validation-evidence-and-optimization-pilot).
 
-In GitHub Actions, each isolated quality job installs the Python and npm locks
-once and invokes the external-tool installer once for the tools compatible with
+In GitHub Actions, each OS job running the full toolchain installs the Python
+and npm locks once and invokes the external-tool installer once for tools compatible with
 its platform. Setup actions cache pip and npm downloads using dependency locks;
 the npm key also includes the declared runtime policy. Installation still uses
 `--require-hashes` and `npm ci --ignore-scripts`. The workflow uses no Go setup or

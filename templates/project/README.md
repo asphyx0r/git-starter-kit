@@ -7,8 +7,16 @@ purpose, prerequisites and minimal application usage before publishing it.
 ## Installation
 
 Download the `with-agent-rules.zip` asset from a published
-[starter release](https://github.com/asphyx0r/git-starter-kit/releases), extract
-it into a new empty project directory, and run commands from that directory.
+[starter release](https://github.com/asphyx0r/git-starter-kit/releases).
+Before extraction, compare its SHA-256 with the expected ZIP digest from a
+trusted independent source. Stop on a mismatch. Extract the verified ZIP into
+a new empty project directory and run commands from that directory.
+Keep the system files unchanged until initialization finishes. If you also
+have a trusted SHA-256 for the original `_starter-kit-files.json`, set
+`GSK_TRUSTED_INVENTORY_SHA256` to those 64 hexadecimal characters in the
+initialization session. The embedded inventory alone cannot prove the ZIP's
+origin.
+
 The companion `upgrade-toolkit.zip` is for reviewed updates to existing projects.
 A source clone is for maintaining the starter itself.
 

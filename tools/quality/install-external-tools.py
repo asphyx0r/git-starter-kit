@@ -1000,12 +1000,83 @@ def _publish(staging: Path, destination: Path) -> None:
         raise OSError(code, os.strerror(code), str(destination))
 
 
+def _archive_cache_entry(
+    directory: Path | None, name: str, install_root: Path, runner_temp: Path | None
+) -> Path | None:
+    if directory is None:
+        return None
+    try:
+        raw_root = directory.absolute()
+        if runner_temp is not None and not raw_root.is_relative_to(runner_temp.anchor):
+            return None
+        for part in raw_root.parts[1:]:
+            _normalized_member_name(part)
+            if any(ord(character) < 32 for character in part):
+                return None
+        if any(_is_link(component) for component in _path_chain(raw_root / name)):
+            return None
+        # Reject links before expanding Windows short names for containment checks.
+        root = raw_root.resolve(strict=False)
+        if runner_temp is not None and (
+            root == runner_temp or not root.is_relative_to(runner_temp)
+        ):
+            return None
+        if root.is_relative_to(install_root) or install_root.is_relative_to(root):
+            return None
+        return root / name
+    except (InstallerError, OSError, ValueError):
+        return None
+
+
+def _read_cached_archive(entry: Path, private_copy: Path, digest: str) -> bool:
+    # Never extract from a shared path, even after checking its digest.
+    try:
+        info = entry.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or not 0 < info.st_size <= MAX_DOWNLOAD_BYTES
+        ):
+            return False
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(entry, flags), "rb") as source:
+            if not os.path.samestat(info, os.fstat(source.fileno())):
+                return False
+            remaining = info.st_size
+            with private_copy.open("xb") as output:
+                while remaining:
+                    chunk = source.read(min(remaining, 64 * 1024))
+                    if not chunk:
+                        return False
+                    output.write(chunk)
+                    remaining -= len(chunk)
+                if source.read(1):
+                    return False
+        return hmac.compare_digest(_sha256(private_copy), digest)
+    except OSError:
+        return False
+
+
+def _store_cached_archive(artifact: Path, entry: Path) -> None:
+    try:
+        if entry.exists() or any(_is_link(part) for part in _path_chain(entry)):
+            return
+        entry.parent.mkdir(exist_ok=True)
+        if not _is_link(entry.parent):
+            _publish(artifact, entry)
+    except (InstallerError, OSError):
+        # A concurrent writer or unavailable cache must not invalidate an install.
+        return
+
+
 def install_tools(
     registry: dict[str, Any],
     *,
     platform_name: str,
     install_root: Path,
     runner_temp: Path | None = None,
+    archive_cache: Path | None = None,
     tool_names: list[str] | None = None,
     open_url: Callable[..., Any] | None = None,
     run_command: Callable[..., subprocess.CompletedProcess[str]] | None = None,
@@ -1042,16 +1113,28 @@ def install_tools(
         staging.mkdir()
         for index, tool_name in enumerate(selected):
             record = platform_record(validated["external"][tool_name], platform_name)
-            artifact = downloads / f"{index}.artifact"
-            if open_url is None:
-                _bounded_download(tool_name, record, artifact)
-            else:
-                _download(tool_name, record, artifact, open_url)
-            actual_digest = _sha256(artifact)
-            if not hmac.compare_digest(actual_digest, record["sha256"]):
-                raise InstallerError(f"{tool_name}: digest mismatch")
+            entry = _archive_cache_entry(
+                archive_cache,
+                f"{tool_name}-{platform_name}-{record['version']}-{record['sha256']}.artifact",
+                final_root,
+                None if local else temporary_root,
+            )
+            artifact = downloads / f"{index}.cached"
+            cached = entry is not None and _read_cached_archive(
+                entry, artifact, record["sha256"]
+            )
+            if not cached:
+                artifact = downloads / f"{index}.artifact"
+                if open_url is None:
+                    _bounded_download(tool_name, record, artifact)
+                else:
+                    _download(tool_name, record, artifact, open_url)
+                if not hmac.compare_digest(_sha256(artifact), record["sha256"]):
+                    raise InstallerError(f"{tool_name}: digest mismatch")
             installed_path = _install_artifact(tool_name, record, artifact, staging)
             _probe_tool(tool_name, record, installed_path, staging, runner)
+            if entry is not None and not cached:
+                _store_cached_archive(artifact, entry)
         validate_install_root(final_root, temporary_root, local=local)
         missing_parents: list[Path] = []
         parent = final_root.parent
@@ -1103,6 +1186,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--platform", choices=sorted(PLATFORM_NAMES), required=True)
     parser.add_argument("--install-root", type=Path, required=True)
+    parser.add_argument(
+        "--archive-cache",
+        type=Path,
+        help="reuse verified archives from a separate directory under RUNNER_TEMP in CI",
+    )
     parser.add_argument("--tool", action="append", choices=TOOL_NAMES)
     return parser
 
@@ -1120,6 +1208,7 @@ def main(arguments: list[str] | None = None) -> int:
             registry,
             platform_name=options.platform,
             install_root=options.install_root,
+            archive_cache=options.archive_cache,
             runner_temp=Path(runner_temp_value) if runner_temp_value else None,
             tool_names=options.tool,
             local=options.local,

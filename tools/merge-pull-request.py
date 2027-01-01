@@ -49,6 +49,40 @@ REPOSITORY_MERGE_POLICY_QUERY = (
     "repository(owner: $owner, name: $repository) { autoMergeAllowed "
     "mergeCommitAllowed rebaseMergeAllowed squashMergeAllowed } }"
 )
+PULL_REQUEST_CHECKS_QUERY = """query PullRequestChecks(
+  $owner: String!
+  $repository: String!
+  $number: Int!
+  $endCursor: String
+) {
+  repository(owner: $owner, name: $repository) {
+    pullRequest(number: $number) {
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            statusCheckRollup {
+              contexts(first: 100, after: $endCursor) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  __typename
+                  ... on StatusContext { context state }
+                  ... on CheckRun {
+                    name status conclusion
+                    checkSuite {
+                      app { databaseId }
+                      workflowRun { event workflow { name } }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}"""
 PULL_REQUEST_MUTATION_STATE_QUERY = """query PullRequestMergeQueueState(
   $owner: String!
   $repository: String!
@@ -469,7 +503,9 @@ def _require_guard_activation(repository: str, rules: list[dict[str, Any]]) -> N
         )
 
 
-def _load_guard_policy(repository: str, default_branch: str) -> frozenset[str]:
+def _load_guard_policy(
+    repository: str, default_branch: str
+) -> frozenset[tuple[str, int | None]]:
     _require_repository_merge_policy(repository)
     encoded_branch = quote(default_branch, safe="")
     pages = _run_gh_json(
@@ -484,7 +520,7 @@ def _load_guard_policy(repository: str, default_branch: str) -> frozenset[str]:
         raise MergeRequestError("GitHub returned invalid effective branch rules.")
 
     rules = [rule for page in pages for rule in page]
-    required_checks: set[str] = set()
+    required_checks: set[tuple[str, int | None]] = set()
     for rule in rules:
         if not isinstance(rule, dict) or not isinstance(rule.get("type"), str):
             raise MergeRequestError("GitHub returned invalid effective branch rules.")
@@ -521,7 +557,7 @@ def _load_guard_policy(repository: str, default_branch: str) -> frozenset[str]:
                 raise MergeRequestError(
                     "GitHub returned an unsupported required-status-check rule shape."
                 )
-            required_checks.add(configured_check["context"])
+            required_checks.add((configured_check["context"], integration_id))
     _require_guard_activation(repository, rules)
     return frozenset(required_checks)
 
@@ -616,6 +652,72 @@ def _load_pull_request_mutation_state(
     )
 
 
+def _load_pull_request_checks(
+    repository: str, pull_request: int, head_oid: str
+) -> list[dict[str, Any]]:
+    owner, repository_name = repository.split("/", maxsplit=1)
+    pages = _run_gh_json(
+        [
+            "api",
+            "graphql",
+            "--paginate",
+            "--slurp",
+            "-f",
+            f"query={PULL_REQUEST_CHECKS_QUERY}",
+            "-F",
+            f"owner={owner}",
+            "-F",
+            f"repository={repository_name}",
+            "-F",
+            f"number={pull_request}",
+        ]
+    )
+    invalid = "GitHub returned invalid pull request checks."
+    if not isinstance(pages, list) or not pages:
+        raise MergeRequestError(invalid)
+    checks = []
+    try:
+        for index, page in enumerate(pages):
+            if "errors" in page:
+                raise MergeRequestError(invalid)
+            pr = page["data"]["repository"]["pullRequest"]
+            commit = pr["commits"]["nodes"][0]["commit"]
+            if commit["oid"] != head_oid:
+                raise MergeRequestError(
+                    "The pull request head changed while reading checks."
+                )
+            contexts = commit["statusCheckRollup"]["contexts"]
+            if contexts["pageInfo"]["hasNextPage"] is not (
+                index + 1 < len(pages)
+            ) or not isinstance(contexts["nodes"], list):
+                raise MergeRequestError(invalid)
+            for node in contexts["nodes"]:
+                if node["__typename"] == "StatusContext":
+                    checks.append({"name": node["context"], "state": node["state"]})
+                    continue
+                if node["__typename"] != "CheckRun":
+                    raise MergeRequestError(invalid)
+                suite = node["checkSuite"]
+                app = suite["app"]
+                run = suite["workflowRun"]
+                checks.append(
+                    {
+                        "name": node["name"],
+                        "state": node["conclusion"]
+                        if node["status"] == "COMPLETED"
+                        else None,
+                        "integration_id": app.get("databaseId")
+                        if isinstance(app, dict)
+                        else None,
+                        "event": run["event"] if run else None,
+                        "workflow": run["workflow"]["name"] if run else None,
+                    }
+                )
+    except (IndexError, KeyError, TypeError) as error:
+        raise MergeRequestError(invalid) from error
+    return checks
+
+
 def _validate_pull_request(
     repository: str,
     default_branch: str,
@@ -625,7 +727,7 @@ def _validate_pull_request(
     if pull_request <= 0:
         raise MergeRequestError("Pull request number must be positive.")
     required_checks = _load_guard_policy(repository, default_branch)
-    if "Repository audit" not in required_checks:
+    if not any(context == "Repository audit" for context, _ in required_checks):
         raise MergeRequestError(
             "The Repository audit context is not an effective required check."
         )
@@ -663,36 +765,27 @@ def _validate_pull_request(
             "The pull request head changed after the request was sealed."
         )
 
-    checks = _run_gh_json(
-        [
-            "pr",
-            "checks",
-            str(pull_request),
-            "--repo",
-            repository,
-            "--json",
-            "bucket,event,link,name,state,workflow",
-        ],
-        allowed_returncodes=(0, 1, 8),
-    )
-    if not isinstance(checks, list):
-        raise MergeRequestError("GitHub returned invalid pull request checks.")
-    for required_check in sorted(required_checks):
-        observed = [
-            check
-            for check in checks
-            if isinstance(check, dict) and check.get("name") == required_check
-        ]
+    checks = _load_pull_request_checks(repository, pull_request, head_oid)
+    for required_check, integration_id in sorted(
+        required_checks, key=lambda pair: (pair[0], pair[1] or 0)
+    ):
+        observed = [check for check in checks if check["name"] == required_check]
         if not observed:
             raise MergeRequestError(f"The required check {required_check} is missing.")
         if any(check.get("state") != "SUCCESS" for check in observed):
             raise MergeRequestError(
                 f"The required check {required_check} has not succeeded."
             )
+        if integration_id is not None and any(
+            type(check.get("integration_id")) is not int
+            or check["integration_id"] != integration_id
+            for check in observed
+        ):
+            raise MergeRequestError(
+                f"The required check {required_check} must come from integration {integration_id}."
+            )
     repository_audits = [
-        check
-        for check in checks
-        if isinstance(check, dict) and check.get("name") == "Repository audit"
+        check for check in checks if check["name"] == "Repository audit"
     ]
     if not any(check.get("event") == "pull_request" for check in repository_audits):
         raise MergeRequestError(

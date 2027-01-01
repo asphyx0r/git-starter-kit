@@ -119,7 +119,6 @@ INITIALIZE_ONLY_PATHS = frozenset(
     }
 )
 INITIALIZE_ONLY_PREFIXES = ("tools/repository-audit/",)
-REPLACE_PREFIXES = ("tools/quality/",)
 MERGE_PATHS = frozenset(
     {
         ".betterleaks.toml",
@@ -248,8 +247,6 @@ def strategy_for(path: str, *, audit_runtime_managed: bool = False) -> str:
         return "initialize-only"
     if path in MERGE_PATHS:
         return "merge"
-    if path.startswith(REPLACE_PREFIXES):
-        return "replace"
     return "replace"
 
 
@@ -260,6 +257,14 @@ def is_core_path(path: str) -> bool:
         and not path.startswith(SOURCE_ONLY_PREFIXES)
         and path not in RESERVED_STATE_PATHS
     )
+
+
+def _is_core_file(path: str, mode: str) -> bool:
+    if mode == "160000" or not is_core_path(path):
+        return False
+    if mode not in {"100644", "100755"}:
+        raise ManifestError(f"Unsupported Git mode for {path}: {mode}")
+    return True
 
 
 def index_records(root: Path) -> list[tuple[str, str, str]]:
@@ -273,11 +278,8 @@ def index_records(root: Path) -> list[tuple[str, str, str]]:
         if stage != "0":
             raise ManifestError("The Git index contains unmerged entries.")
         path = validate_relative_path(raw_path.decode("utf-8"))
-        if mode not in {"100644", "100755"}:
-            raise ManifestError(f"Unsupported Git mode for {path}: {mode}")
-        if not is_core_path(path):
-            continue
-        records.append((path, mode, object_id))
+        if _is_core_file(path, mode):
+            records.append((path, mode, object_id))
     return records
 
 
@@ -290,11 +292,8 @@ def tree_records(root: Path, treeish: str) -> list[tuple[str, str, str]]:
         metadata, raw_path = raw.split(b"\t", 1)
         mode, object_type, object_id = metadata.decode("ascii").split(" ")
         path = validate_relative_path(raw_path.decode("utf-8"))
-        if object_type != "blob" or not is_core_path(path):
-            continue
-        if mode not in {"100644", "100755"}:
-            raise ManifestError(f"Unsupported Git mode for {path}: {mode}")
-        records.append((path, mode, object_id))
+        if object_type == "blob" and _is_core_file(path, mode):
+            records.append((path, mode, object_id))
     return records
 
 
@@ -398,7 +397,8 @@ def validate_release(value: Any, label: str) -> dict[str, str]:
 def validate_manifest(value: dict[str, Any]) -> dict[str, Any]:
     if set(value) != {"schemaVersion", "source", "current", "files"}:
         raise ManifestError("Manifest contains unsupported top-level fields.")
-    if value.get("schemaVersion") != 1:
+    schema_version = value.get("schemaVersion")
+    if type(schema_version) is not int or schema_version != 1:
         raise ManifestError("Unsupported starter-kit manifest schema.")
     source = validate_release(value.get("source"), "source")
     current = validate_release(value.get("current"), "current")
@@ -410,7 +410,9 @@ def validate_manifest(value: dict[str, Any]) -> dict[str, Any]:
     for raw_entry in raw_files:
         if not isinstance(raw_entry, dict) or set(raw_entry) != ENTRY_KEYS:
             raise ManifestError("Core entries must contain the exact file fields.")
-        entry = {key: str(raw_entry[key]) for key in ENTRY_KEYS}
+        if not all(isinstance(field, str) for field in raw_entry.values()):
+            raise ManifestError("Core file fields must be strings.")
+        entry = raw_entry.copy()
         path = validate_relative_path(entry["path"])
         if path in seen or not is_core_path(path):
             raise ManifestError(f"Invalid or duplicate core path: {path}")

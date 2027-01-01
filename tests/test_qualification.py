@@ -99,6 +99,14 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(candidate["artifact"]["id"], 71)
         self.assertEqual(candidate["producer"]["created_at"], self.run["created_at"])
 
+    def test_artifact_size_checked_before_download_when_available(self):
+        self.artifact["size_in_bytes"] = self.q.ARCHIVE_LIMIT
+        self.assertIn("producer", self.resolve())
+        for size in (self.q.ARCHIVE_LIMIT + 1, 0, True, "123"):
+            with self.subTest(size=size):
+                self.artifact["size_in_bytes"] = size
+                self.assertEqual(self.resolve()["decision"], "full")
+
     def test_malformed_full_candidate_still_selects_common_full(self):
         result = self.q.verify(
             self.root,
@@ -236,11 +244,12 @@ class QualificationTests(unittest.TestCase):
             )
             self.assertEqual(result["decision"], "full")
 
-    def test_cli_fallback_outputs_never_control_activation(self):
+    def test_cli_distinguishes_candidate_from_verified_reuse_and_full(self):
         event = self.root / "event.json"
         event.write_text('{"action":"published"}')
         output = self.root / "result.json"
         github_output = self.root / "outputs"
+        self.run["created_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         environment = {
             "GITHUB_EVENT_PATH": str(event),
             "GITHUB_REPOSITORY": self.context["repository"],
@@ -258,7 +267,11 @@ class QualificationTests(unittest.TestCase):
             redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(self.q.main(["resolve", "--output", str(output)]), 0)
-            self.assertFalse(github_output.exists())
+            self.assertEqual(github_output.read_text(), "decision=candidate\n")
+            self.assertNotIn("decision", json.loads(output.read_text()))
+            with mock.patch.dict(self.run, {"conclusion": "failure"}):
+                self.assertEqual(self.q.main(["resolve", "--output", str(output)]), 0)
+                self.assertEqual(json.loads(output.read_text())["decision"], "full")
             self.assertEqual(
                 self.q.main(
                     [
@@ -292,7 +305,10 @@ class QualificationTests(unittest.TestCase):
                 ),
                 0,
             )
-        self.assertEqual(github_output.read_text(), "decision=full\nsealed=false\n")
+        self.assertEqual(
+            github_output.read_text(),
+            "decision=candidate\ndecision=full\ndecision=full\nsealed=false\n",
+        )
         with (
             mock.patch.dict(
                 os.environ, {"GITHUB_EVENT_PATH": str(self.root / "missing")}
@@ -414,6 +430,21 @@ class QualificationPacketTests(unittest.TestCase):
         self.fresh = self.root / "fresh"
         self.fresh.mkdir()
         self.packet = self.root / "packet"
+        suites = [
+            "test_repository_audit.sh",
+            "test_agent_rules_transfer.sh",
+            "test_quality_hooks.sh",
+            "test_quality_pre_commit.sh",
+            "test_commit_message_validation.sh",
+            "test_quality_pre_push.sh",
+            "test_additional.sh",
+        ]
+        (self.root / "tests").mkdir()
+        for suite in suites:
+            (self.root / "tests" / suite).touch()
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True, timeout=15)
+        subprocess.run(["git", "add", "tests"], cwd=self.root, check=True, timeout=15)
+        (self.root / "tests/test_untracked.sh").touch()
         self.context = {
             "repository": "asphyx0r/git-starter-kit",
             "sha": SHA,
@@ -443,6 +474,13 @@ class QualificationPacketTests(unittest.TestCase):
         (self.root / "tools/quality/pyproject.toml").write_text(
             '[tool.coverage.run]\nbranch = true\nrelative_files = true\nsource = ["tools"]\n'
         )
+        (self.root / "tests/test_example.py").touch()
+        subprocess.run(
+            ["git", "add", "tools", "tests/test_example.py"],
+            cwd=self.root,
+            check=True,
+            timeout=15,
+        )
         self.run = {
             "id": 40,
             "run_attempt": 2,
@@ -471,6 +509,19 @@ class QualificationPacketTests(unittest.TestCase):
         self.environment.start()
         self.addCleanup(self.environment.stop)
         artifacts = self.q.module("coverage-artifacts")
+        artifacts.write_json(
+            self.root / "tests.json",
+            {
+                "run": 6,
+                "skipped": 1,
+                "failures": 0,
+                "errors": 0,
+                "expected_failures": 0,
+                "unexpected_successes": 0,
+                "seconds": 2.0,
+                "suites": {"tests/test_example.py": {"run": 6, "skipped": 1}},
+            },
+        )
         for platform in ("linux", "windows"):
             raw = self.root / ("raw-" + platform)
             data = CoverageData(basename=str(raw))
@@ -503,24 +554,23 @@ class QualificationPacketTests(unittest.TestCase):
                 artifacts.write_json(folder / name, facts)
             artifacts.write_json(self.fresh / f"{platform}.json", facts)
             artifacts.write_json(
-                folder / "tests.json",
-                {
-                    "run": 6,
-                    "skipped": 1,
-                    "failures": 0,
-                    "errors": 0,
-                    "expected_failures": 0,
-                    "unexpected_successes": 0,
-                    "seconds": 2.0,
-                },
-            )
-            artifacts.write_json(
                 folder / "shell.json",
                 {
                     "platform": platform,
                     "suites": [
                         {"command": command, "returncode": 0, "seconds": 1.0}
-                        for command in artifacts.shell_suites(platform)
+                        for command in (
+                            [["bash", f"tests/{suite}"] for suite in suites]
+                            if platform == "linux"
+                            else [
+                                [
+                                    "bash",
+                                    "tests/test_quality_pre_commit.sh",
+                                    "--windows",
+                                ],
+                                ["bash", "tests/test_quality_pre_push.sh", "--windows"],
+                            ]
+                        )
                     ],
                 },
             )
@@ -568,7 +618,7 @@ class QualificationPacketTests(unittest.TestCase):
             return self.archive_bytes
         self.fail(endpoint)
 
-    def archive(self, *, rehash=False):
+    def archive(self, *, rehash=False, compression=zipfile.ZIP_STORED):
         if rehash:
             packet = self.q.load(self.packet / "packet.json")
             packet["files"] = {
@@ -577,7 +627,7 @@ class QualificationPacketTests(unittest.TestCase):
             }
             (self.packet / "packet.json").write_text(json.dumps(packet))
         output = io.BytesIO()
-        with zipfile.ZipFile(output, "w") as zipped:
+        with zipfile.ZipFile(output, "w", compression=compression) as zipped:
             for path in self.packet.rglob("*"):
                 if path.is_file():
                     zipped.write(path, path.relative_to(self.packet).as_posix())
@@ -597,6 +647,359 @@ class QualificationPacketTests(unittest.TestCase):
             api=self.api,
             now=NOW,
         )
+
+    def reseal(self, destination):
+        fresh = self.root / "producer-fresh"
+        fresh.mkdir(exist_ok=True)
+        for platform in ("linux", "windows"):
+            (fresh / f"{platform}.json").write_bytes(
+                (self.packet / platform / "environment-before.json").read_bytes()
+            )
+        return self.q.seal(
+            self.root,
+            {**self.context, "ref": "refs/heads/main", "run": "40", "attempt": "2"},
+            self.measurements,
+            fresh,
+            destination,
+            api=self.api,
+        )
+
+    def prepare_pull(self):
+        repository = {"id": 13, "full_name": self.q.REPOSITORY}
+        self.pull = {
+            "number": 17,
+            "state": "open",
+            "head": {"ref": "feature/test", "sha": SHA, "repo": repository},
+            "base": {"ref": "main", "sha": "f" * 40, "repo": repository},
+        }
+        self.run.update(
+            event="pull_request",
+            head_branch="feature/test",
+            repository=repository,
+            head_repository=repository,
+            pull_requests=[copy.deepcopy(self.pull)],
+        )
+        self.pull_context = {
+            **self.context,
+            "event": "pull_request",
+            "action": "synchronize",
+            "ref": "refs/pull/17/merge",
+            "pr_number": 17,
+            "pull_request": self.pull,
+            "run": "40",
+            "attempt": "2",
+        }
+        self.context.update(ref="refs/heads/feature/test", pr_number="17")
+        self.pull_fresh = self.root / "pull-fresh"
+        self.pull_fresh.mkdir()
+        for platform in ("linux", "windows"):
+            (self.pull_fresh / f"{platform}.json").write_bytes(
+                (self.packet / platform / "environment-before.json").read_bytes()
+            )
+        original_api = self.api
+
+        def pull_api(endpoint, *, binary=False):
+            if endpoint.endswith("/git-starter-kit"):
+                return {**repository, "default_branch": "main"}
+            if "/pulls?" in endpoint:
+                self.assertIn("state=open", endpoint)
+                return (
+                    [self.pull] if "head=asphyx0r%3Afeature%2Ftest" in endpoint else []
+                )
+            return original_api(endpoint, binary=binary)
+
+        self.api = pull_api
+
+    def seal_pull(self):
+        return self.q.seal(
+            self.root,
+            self.pull_context,
+            self.measurements,
+            self.pull_fresh,
+            self.root / "pull-packet",
+            api=self.api,
+        )
+
+    def test_pull_pair_uses_event_number_for_seal_and_activation_hint_for_push(self):
+        self.prepare_pull()
+        event = self.root / "event.json"
+        event.write_text(
+            json.dumps(
+                {"number": 17, "action": "synchronize", "pull_request": self.pull}
+            )
+        )
+        environment = {
+            "GITHUB_EVENT_PATH": str(event),
+            "GITHUB_REPOSITORY": self.q.REPOSITORY,
+            "AUDIT_COMMIT_SHA": SHA,
+            "GITHUB_RUN_ID": "40",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REF": "refs/pull/17/merge",
+            "QUALIFICATION_PR_NUMBER": "18",
+        }
+        with mock.patch.dict(os.environ, environment):
+            self.assertEqual(self.q.context_from_environment(), self.pull_context)
+            os.environ["GITHUB_EVENT_NAME"] = "push"
+            self.assertEqual(self.q.context_from_environment()["pr_number"], "18")
+
+    def test_pull_pair_only_serves_the_exact_internal_branch_push(self):
+        self.prepare_pull()
+        self.assertEqual(
+            self.q.resolve(self.root, self.pull_context)["decision"], "full"
+        )
+        sealed = self.seal_pull()
+        self.assertTrue(sealed["sealed"], sealed)
+        self.packet = self.root / "pull-packet"
+        self.archive()
+        for change in (
+            {"event": "release", "action": "published", "ref": "refs/tags/v1.2.3"},
+            {"event": "push", "ref": "refs/tags/v1.2.3"},
+            {"event": "push", "ref": "refs/heads/main"},
+            {"ref": "refs/heads/codex/release-preflight-test"},
+            {"ref": "refs/heads/other"},
+            {"pr_number": "18"},
+            {"pr_number": ""},
+            {"repository": "other/repository"},
+            {"sha": "c" * 40},
+        ):
+            with self.subTest(change=change), mock.patch.dict(self.context, change):
+                self.assertEqual(self.verify()["decision"], "full")
+        with mock.patch.object(self.q.time, "sleep") as pause:
+            self.run.update(status="in_progress", conclusion=None)
+            pause.side_effect = lambda _: self.run.update(
+                status="completed", conclusion="success"
+            )
+            result = self.verify()
+            self.assertEqual(result["decision"], "reuse", result)
+            pause.assert_called_once_with(30)
+            self.assertEqual(result["producer"]["pull_request"]["number"], 17)
+
+    def test_pull_pair_rejects_forks_wrong_target_closed_or_wrong_run(self):
+        self.prepare_pull()
+        for item, change in (
+            (self.pull, {"state": "closed"}),
+            (self.pull["base"], {"ref": "other"}),
+            (self.pull["base"], {"sha": "d" * 40}),
+            (self.pull["head"], {"repo": {"id": 42, "full_name": "other/fork"}}),
+            (self.pull["head"], {"sha": "c" * 40}),
+            (self.run, {"id": 41}),
+            (self.run, {"run_attempt": 3}),
+            (self.run, {"pull_requests": []}),
+            (self.run, {"pull_requests": [self.pull, self.pull]}),
+            (self.run, {"head_repository": {"full_name": "other/fork"}}),
+        ):
+            with self.subTest(change=change), mock.patch.dict(item, change):
+                self.assertFalse(self.seal_pull()["sealed"])
+                self.assertFalse((self.root / "pull-packet").exists())
+
+    def test_pull_pair_rechecks_open_head_run_and_all_trusted_inputs(self):
+        self.prepare_pull()
+        self.assertTrue(self.seal_pull()["sealed"])
+        self.packet = self.root / "pull-packet"
+        self.archive()
+        original_api = self.api
+        for selector, response in (
+            ("/pulls?", []),
+            ("/pulls?", [self.pull, self.pull]),
+            ("/pulls?", [{**self.pull, "state": "closed"}]),
+            ("/runs?", [{"workflow_runs": []}]),
+            ("/runs?", [{"workflow_runs": [self.run, self.run]}]),
+            ("/runs/40", {**self.run, "run_attempt": 3}),
+            ("/runs/40", {**self.run, "conclusion": "failure"}),
+            ("/runs/40", {**self.run, "pull_requests": []}),
+            (
+                "/contents/tools/quality/requirements.lock?",
+                {"encoding": "base64", "content": "WA=="},
+            ),
+        ):
+
+            def changed(endpoint, *, binary=False):
+                if endpoint.endswith(selector) or (
+                    "?" in selector and selector in endpoint
+                ):
+                    return response
+                return original_api(endpoint, binary=binary)
+
+            with (
+                self.subTest(selector=selector, response=response),
+                mock.patch.object(self, "api", side_effect=changed),
+                mock.patch.object(self.q.time, "sleep") as pause,
+            ):
+                self.assertEqual(self.verify()["decision"], "full")
+                self.assertFalse((self.root / "verified").exists())
+                pause.assert_not_called()
+
+    def test_pull_pair_falls_back_when_default_branch_advances_during_wait(self):
+        self.prepare_pull()
+        self.assertTrue(self.seal_pull()["sealed"])
+        self.packet = self.root / "pull-packet"
+        self.archive()
+        self.run.update(status="queued", conclusion=None)
+        original_api = self.api
+
+        def moved_base(endpoint, *, binary=False):
+            if "/commits?" in endpoint and self.run["status"] == "completed":
+                return [{"sha": "d" * 40}]
+            return original_api(endpoint, binary=binary)
+
+        with (
+            mock.patch.object(self, "api", side_effect=moved_base),
+            mock.patch.object(self.q.time, "sleep") as pause,
+        ):
+            pause.side_effect = lambda _: self.run.update(
+                status="completed", conclusion="success"
+            )
+            result = self.verify()
+            self.assertEqual(result["decision"], "full")
+            self.assertIn("base changed", result["reason"])
+            self.assertFalse((self.root / "verified").exists())
+
+    def test_pull_pair_stops_waiting_on_deadline_or_changed_run(self):
+        self.prepare_pull()
+        self.run.update(status="in_progress", conclusion=None)
+        with (
+            mock.patch.object(self.q.time, "monotonic", side_effect=[0, 781]),
+            mock.patch.object(self.q.time, "sleep") as pause,
+        ):
+            result = self.verify()
+            self.assertEqual(result["decision"], "full")
+            self.assertIn("timed out", result["reason"])
+            pause.assert_not_called()
+        with mock.patch.object(self.q.time, "sleep") as pause:
+            pause.side_effect = lambda _: self.run.update(
+                status="completed", conclusion="success", run_attempt=3
+            )
+            result = self.verify()
+            self.assertEqual(result["decision"], "full")
+            self.assertIn("changed", result["reason"])
+            pause.assert_called_once_with(30)
+
+    def test_pull_pair_checks_trust_before_and_after_waiting(self):
+        self.prepare_pull()
+        self.run.update(status="queued", conclusion=None)
+        with (
+            mock.patch.object(
+                self.q, "trusted_inputs", side_effect=ValueError("drift")
+            ),
+            mock.patch.object(self.q.time, "sleep") as pause,
+        ):
+            result = self.verify()
+            self.assertEqual(result["decision"], "full")
+            self.assertEqual(result["reason"], "drift")
+            pause.assert_not_called()
+        with (
+            mock.patch.object(
+                self.q, "trusted_inputs", side_effect=[{}, ValueError("changed")]
+            ),
+            mock.patch.object(self.q.time, "sleep") as pause,
+        ):
+            pause.side_effect = lambda _: self.run.update(
+                status="completed", conclusion="success"
+            )
+            result = self.verify()
+            self.assertEqual(result["decision"], "full")
+            self.assertEqual(result["reason"], "changed")
+            pause.assert_called_once_with(30)
+
+    def test_seal_retries_only_transient_windows_cleanup(self):
+        for code, failures, attempts, sealed in (
+            (145, 1, 2, True),
+            (145, 3, 3, False),
+            (5, 1, 1, False),
+        ):
+            with self.subTest(code=code, failures=failures):
+                directory = tempfile.TemporaryDirectory(dir=self.root)
+                self.addCleanup(directory.cleanup)
+                error = OSError("pending deletion")
+                error.winerror = code
+                with (
+                    mock.patch.object(
+                        self.q.tempfile, "TemporaryDirectory", return_value=directory
+                    ),
+                    mock.patch.object(
+                        directory,
+                        "cleanup",
+                        wraps=directory.cleanup,
+                        side_effect=[error] * failures + [mock.DEFAULT],
+                    ) as cleanup,
+                ):
+                    result = self.reseal(self.root / f"seal-{code}-{failures}")
+                self.assertEqual(result["sealed"], sealed, result)
+                self.assertEqual(cleanup.call_count, attempts)
+                if sealed:
+                    self.assertFalse(Path(directory.name).exists())
+                else:
+                    self.assertIn("pending deletion", result["reason"])
+
+    def test_exact_expanded_limit_including_packet_can_be_reused(self):
+        limit = sum(p.stat().st_size for p in self.packet.rglob("*") if p.is_file())
+        target = self.root / "exact"
+        with mock.patch.object(self.q, "ARCHIVE_LIMIT", limit):
+            result = self.reseal(target)
+            self.assertTrue(result["sealed"], result)
+            self.packet = target
+            self.archive(compression=zipfile.ZIP_DEFLATED)
+            self.assertLess(len(self.archive_bytes), limit)
+            self.assertEqual(self.verify()["decision"], "reuse")
+
+    def test_packet_metadata_counts_towards_the_limit(self):
+        data_size = sum(
+            (self.packet / name).stat().st_size for name in self.q.PACKET_FILES
+        )
+        metadata_size = (self.packet / "packet.json").stat().st_size
+        for limit in (data_size, data_size + metadata_size - 1):
+            with (
+                self.subTest(limit=limit),
+                mock.patch.object(self.q, "ARCHIVE_LIMIT", limit),
+            ):
+                target = self.root / str(limit)
+                result = self.reseal(target)
+                self.assertFalse(result["sealed"], result)
+                self.assertIn("size limit", result["reason"])
+                self.assertFalse(target.exists())
+
+    def test_oversized_log_rejected_before_measurement_validation(self):
+        target = self.root / "oversized"
+        limit = 256 * 1024
+        (self.measurements / "linux/shell.log").write_bytes(b"x" * (limit + 1))
+        with (
+            mock.patch.object(self.q, "ARCHIVE_LIMIT", limit),
+            mock.patch.object(self.q, "validate_pair") as validate,
+        ):
+            result = self.reseal(target)
+        self.assertFalse(result["sealed"], result)
+        self.assertIn("size limit", result["reason"])
+        validate.assert_not_called()
+        self.assertFalse(target.exists())
+
+    def test_zip_overhead_can_exceed_limit_even_for_small_files(self):
+        for name in self.q.PACKET_FILES:
+            (self.measurements / name).write_bytes(b"x")
+        target = self.root / "small"
+        limit = len(self.q.PACKET_FILES) + (self.packet / "packet.json").stat().st_size
+        with (
+            mock.patch.object(self.q, "ARCHIVE_LIMIT", limit),
+            mock.patch.object(self.q, "validate_pair"),
+        ):
+            result = self.reseal(target)
+        self.assertFalse(result["sealed"], result)
+        self.assertIn("archive", result["reason"])
+        self.assertFalse(target.exists())
+
+    def test_failed_zip_measurement_leaves_no_partial_packet(self):
+        destination = self.root / "output" / "packet"
+        with mock.patch.object(zipfile.ZipFile, "write", side_effect=OSError("full")):
+            result = self.reseal(destination)
+        self.assertEqual(result, {"sealed": False, "reason": "full"})
+        self.assertEqual(list(destination.parent.iterdir()), [])
+
+    def test_reseal_preserves_an_existing_empty_destination(self):
+        destination = self.root / "existing"
+        destination.mkdir()
+        result = self.reseal(destination)
+        self.assertFalse(result["sealed"], result)
+        self.assertEqual(list(destination.iterdir()), [])
 
     def test_roundtrip_reuses_complete_original_pair_without_refresh(self):
         before = {
@@ -716,6 +1119,18 @@ class QualificationPacketTests(unittest.TestCase):
                 self.assertEqual(self.verify()["decision"], "full")
                 path.write_bytes(content)
 
+    def test_rejects_missing_mandatory_shell_suite_in_checkout(self):
+        (self.root / "tests/test_quality_hooks.sh").unlink()
+        self.assertEqual(self.verify()["decision"], "full")
+
+    def test_rejects_timeout_even_when_shell_exit_code_is_zero(self):
+        path = self.packet / "linux/shell.json"
+        report = json.loads(path.read_bytes())
+        report["suites"][-1].update(timed_out=True, timeout_seconds=30)
+        path.write_text(json.dumps(report))
+        self.archive(rehash=True)
+        self.assertEqual(self.verify()["decision"], "full")
+
     def test_changed_locks_policy_registry_workflow_or_validator_is_full(self):
         for relative in self.q.INPUTS:
             with self.subTest(path=relative):
@@ -771,6 +1186,24 @@ class QualificationPacketTests(unittest.TestCase):
                         now=NOW,
                     )
                     self.assertEqual(result["decision"], "full")
+
+    def test_reuse_rejects_missing_or_skipped_suites_despite_green_totals(self):
+        path = self.packet / "windows/tests.json"
+        metadata_path = path.with_name("metadata.json")
+        report = self.q.load(path)
+        metadata = self.q.load(metadata_path)
+        for suites in (
+            {},
+            {"tests/test_example.py": {"run": 6, "skipped": 6}},
+            {"tests/test_example.py": {"run": 5, "skipped": 1}},
+        ):
+            with self.subTest(suites=suites):
+                path.write_text(json.dumps({**report, "suites": suites}))
+                metadata["tests"] = self.q.digest(path)
+                metadata_path.write_text(json.dumps(metadata))
+                self.archive(rehash=True)
+                self.assertEqual(self.verify()["decision"], "full")
+                self.assertFalse((self.root / "verified").exists())
 
     def test_altered_linux_raw_coverage_cannot_hide_behind_green_combined(self):
         artifacts = self.q.module("coverage-artifacts")

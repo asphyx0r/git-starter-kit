@@ -436,14 +436,13 @@ the builder replaces or excludes.
 - Notes: Delegates its input and arguments to the shared `hook-pre-push`
   profile. The profile checks out each affected pushed object in a validated
   disposable local clone, assigns that clone the pushed remote URL, runs the
-  selected Python test modules or the focused hook and commit-message shell suites,
-  and validates each pushed `refs/tags/v*` tree with the tracked release
-  artifact tool. The exhaustive repository-audit shell suite remains a CI
-  responsibility. Shared and unknown paths select all Python tests and the
-  existing focused shell suites; selected test families have a 900-second limit.
-  Workflow changes also run
-  Actionlint and semantic contracts. Historical and non-release refs are not
-  reclassified.
+  selected Python and shell suites, and validates each pushed `refs/tags/v*`
+  tree with the tracked release artifact tool. A documentation-only source
+  change can skip the clone when no checks apply to that revision. Shared and
+  unknown paths select all Python tests and the full shell suite inventory.
+  Selected test families have a 900-second limit. Workflow changes also run
+  the pinned Actionlint and semantic contracts. Historical and non-release
+  refs retain their classification.
 
 ### `.gitignore`
 
@@ -533,11 +532,14 @@ the builder replaces or excludes.
 - Type: `file`
 - Status: `optional`
 - Goal: Records the managed files in an enriched release package.
-- Usage: Generated inside the ZIP and used by cumulative upgrade tooling.
+- Usage: The builder generates it inside the ZIP. Initialization requires it,
+  and cumulative upgrades use it to identify managed files.
 - Notes: Schema 3 stores raw and canonical SHA-256 digests, content kinds, Git
   modes, and `agent-rules`, `replace`, `merge`, `initialize-only`, or
   `starter-kit-state` strategies. The manifest does not include its own
-  digest.
+  digest. The initializer checks raw SHA-256 values for schemas 1 through 3.
+  See [Package integrity before initialization](release-package.md#package-integrity-before-initialization)
+  for editable paths and the optional `GSK_TRUSTED_INVENTORY_SHA256` check.
 
 ### `starter-kit-manifest.json`
 
@@ -958,10 +960,12 @@ the builder replaces or excludes.
   system index used by the public initializers.
 - Usage: Use the public initializer. Both `validate` and `prepare` accept
   `--path`, `--tag` and `--dry-run`.
-- Notes: Validates the tag and checks the inventory before changing files.
-  An actual `prepare` requires the repository root, an unborn `main` branch
-  and no existing history. It prepares the changelog, release artifacts and
-  index modes only after those checks pass.
+- Notes: `validate` accepts a fresh extraction or a repository without commits.
+  Both operations check the selected tag and inventory. With `--remote`, the
+  launchers pass `--require-new-origin` to reject an existing `origin`.
+  Even in dry-run mode, `prepare` requires the repository root, an unborn
+  `main` branch and no existing history. Only a real run prepares the
+  changelog, release artifacts and index modes.
 
 ### `tools/quality/pyproject.toml`
 
@@ -1097,8 +1101,8 @@ the builder replaces or excludes.
 - Notes: Validates staged snapshots without modifying them, resolves locked
   local tools, runs affected pushed-object tests in isolated local clones, and
   retains release-tag artifact validation. Clone guards compare directory
-  identities so equivalent Git Bash mount paths remain valid. One affected-path
-  mapping selects snapshots and test modules for both hooks.
+  identities so equivalent Git Bash mount paths remain valid. The staged lint
+  snapshot depends on the selected validators. Push test selection is separate.
   Source test edits select their own suite. A deleted or renamed test selects
   the remaining tests in its family from the pushed revision. Initializer
   tools select initializer tests. Hook wrappers select common and focused
@@ -1430,7 +1434,8 @@ the builder replaces or excludes.
   and separates prompts and traces from command results. Commitlint and
   the repository hooks validate the first commit message from a temporary
   UTF-8 file. The initializer verifies the recorded message, tags the commit
-  and pushes only when `--remote` is supplied.
+  and pushes only when `--remote` is supplied. This requires a new `origin`
+  and an atomic push of `main` and the selected tag only.
 
 ### `tools/git-init.sh`
 
@@ -1448,7 +1453,8 @@ the builder replaces or excludes.
   sensitive paths and runtime storage. Verbose traces go to standard error.
   Commitlint and the repository hooks validate the first commit message from
   a temporary file. The initializer verifies the recorded message, tags the
-  commit and pushes only when `--remote` is supplied.
+  commit and pushes only when `--remote` is supplied. This requires a new
+  `origin` and an atomic push of `main` and the selected tag only.
 
 ### `tests/`
 

@@ -4,19 +4,38 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import logging
 import os
+import re
 import stat
 import subprocess
 import sys
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path, PurePosixPath
-
-from process_runner import run as run_process
+from types import ModuleType
 
 INVENTORY = "_starter-kit-files.json"
+# Never let the inventory's upgrade strategy exempt a system file.
+CUSTOMIZABLE = frozenset(
+    {
+        ".starter-kit-project.json",
+        "CHANGELOG.md",
+        "CODE_OF_CONDUCT.md",
+        "CONTRIBUTING.md",
+        "LICENSE",
+        "README.md",
+        "SECURITY.md",
+        "SUPPORT.md",
+        "docs/SKILLS.md",
+        "docs/repository-files.md",
+        "docs/repository-migration.md",
+        "tools/README.md",
+    }
+)
 CONTEXT = "tools/git-inventory-context"
 CONTEXT_FILES = {
     "HEAD": b"ref: refs/heads/main\n",
@@ -50,9 +69,19 @@ class InitializationError(RuntimeError):
     """A package cannot safely initialize a system-only repository."""
 
 
+@cache
+def _load_helper(name: str) -> ModuleType:
+    """Defer sibling imports until the package inventory has been checked."""
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def run(command: list[str]) -> bytes:
     logging.debug("%s", " ".join(command))
-    result = run_process(command, timeout=300)
+    result = _load_helper("process_runner.py").run(command, timeout=300)
     if result.returncode:
         raise InitializationError(
             result.stderr.decode("utf-8", errors="replace").strip()
@@ -61,15 +90,31 @@ def run(command: list[str]) -> bytes:
     return result.stdout
 
 
+def _is_unshared_file(path: Path, *, allow_missing: bool = False) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return allow_missing
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    if info.st_nlink > 1:
+        raise InitializationError(f"Hard-linked package file: {path}")
+    return True
+
+
 def load_inventory(root: Path) -> dict[str, str]:
     resolved_root = root.resolve()
     inventory_path = root / INVENTORY
-    if inventory_path.is_symlink() or not inventory_path.is_file():
+    if not _is_unshared_file(inventory_path):
         raise InitializationError(
             "Extract the composed starter release ZIP into a new directory; "
             f"its {INVENTORY} inventory is required. A source clone is not supported."
         )
-    value = json.loads(inventory_path.read_text(encoding="utf-8"))
+    inventory = inventory_path.read_bytes()
+    trusted = os.environ.get("GSK_TRUSTED_INVENTORY_SHA256")
+    if trusted is not None and hashlib.sha256(inventory).hexdigest() != trusted.lower():
+        raise InitializationError(f"Trusted inventory SHA-256 mismatch: {INVENTORY}")
+    value = json.loads(inventory.decode("utf-8"))
     if (
         not isinstance(value, dict)
         or type(value.get("schemaVersion")) is not int
@@ -116,11 +161,17 @@ def load_inventory(root: Path) -> dict[str, str]:
         path = root / name
         if not path.resolve().is_relative_to(resolved_root):
             raise InitializationError(f"Package path resolves outside target: {name}")
-        if (
-            any(parent.is_symlink() for parent in (path, *path.parents))
-            or not path.is_file()
+        if not _is_unshared_file(path) or any(
+            parent.is_symlink() for parent in path.parents
         ):
             raise InitializationError(f"Missing or unsafe package file: {name}")
+        digest = entry.get("sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise InitializationError(f"Invalid package SHA-256: {name}")
+        if name not in CUSTOMIZABLE:
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                    raise InitializationError(f"Package SHA-256 mismatch: {name}")
         seen.add(name.casefold())
         modes[name] = mode
     if (
@@ -133,7 +184,7 @@ def load_inventory(root: Path) -> dict[str, str]:
         )
     for name in GENERATED:
         path = root / name
-        if path.is_symlink() or (path.exists() and not path.is_file()):
+        if not _is_unshared_file(path, allow_missing=True):
             raise InitializationError(f"Unsafe generated system file: {name}")
         modes[name] = "100644"
     return modes
@@ -221,11 +272,7 @@ def validate(root: Path) -> dict[str, str]:
 
 def validate_tag(tag: str) -> None:
     """Use the release tool's SemVer contract before initialization mutates anything."""
-    path = Path(__file__).with_name("release-artifacts.py")
-    spec = importlib.util.spec_from_file_location("initializer_release_artifacts", path)
-    assert spec is not None and spec.loader is not None
-    artifacts = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(artifacts)
+    artifacts = _load_helper("release-artifacts.py")
     try:
         artifacts.version_from_ref(tag)
     except artifacts.ReleaseArtifactError as error:
@@ -243,22 +290,38 @@ def prepare_text(root: Path, tag: str, release_date: str) -> None:
     )
 
 
-def require_unborn_main(root: Path) -> None:
+def require_initial_state(
+    root: Path, tag: str, *, prepare: bool, require_new_origin: bool
+) -> None:
     git = ["git", "-C", str(root)]
-    if not (root / ".git").exists() or not root.samefile(
-        os.fsdecode(run([*git, "rev-parse", "--show-toplevel"]).removesuffix(b"\n"))
-    ):
-        raise InitializationError("prepare requires the root of a Git repository.")
-    if run([*git, "symbolic-ref", "HEAD"]).strip() != b"refs/heads/main":
-        raise InitializationError("prepare requires the main branch.")
-    if run([*git, "rev-list", "--all", "--max-count=1"]):
-        raise InitializationError("prepare requires a repository without commits.")
+    if not (root / ".git").exists():
+        if prepare:
+            raise InitializationError("prepare requires the root of a Git repository.")
+        # A fresh ZIP inherits global remotes, but never a parent repository.
+        git.extend([f"--git-dir={root / CONTEXT}", f"--work-tree={root}"])
+    else:
+        top = run([*git, "rev-parse", "--show-toplevel"]).removesuffix(b"\n")
+        if not root.samefile(os.fsdecode(top)):
+            raise InitializationError("prepare requires the root of a Git repository.")
+        if run([*git, "for-each-ref", "--format=%(refname)", f"refs/tags/{tag}"]):
+            raise InitializationError(f"Tag already exists in target repository: {tag}")
+        if run([*git, "rev-list", "--all", "--max-count=1"]):
+            if prepare:
+                raise InitializationError(
+                    "prepare requires a repository without commits."
+                )
+            raise InitializationError("Target repository already has commits.")
+        branch = run([*git, "symbolic-ref", "HEAD"]).strip()
+        if not branch.startswith(b"refs/heads/"):
+            raise InitializationError("Target HEAD must reference an unborn branch.")
+        if prepare and branch != b"refs/heads/main":
+            raise InitializationError("prepare requires the main branch.")
+    if require_new_origin and b"origin" in run([*git, "remote"]).splitlines():
+        raise InitializationError("Remote origin already exists in target repository.")
 
 
-def prepare_index(root: Path, tag: str, release_date: str) -> None:
-    validate_tag(tag)
-    require_unborn_main(root)
-    modes = validate(root)
+def prepare_index(root: Path, tag: str, modes: dict[str, str]) -> None:
+    release_date = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     prepare_text(root, tag, release_date)
     # Exact inventory paths prevent application files from being added implicitly.
     paths = sorted(name for name in modes if (root / name).is_file())
@@ -315,22 +378,42 @@ def main() -> int:
     parser.add_argument("operation", choices=("validate", "prepare"))
     parser.add_argument("--path", required=True, type=Path)
     parser.add_argument("--tag", default="v1.0.0")
+    parser.add_argument(
+        "--require-new-origin",
+        action="store_true",
+        help="reject an existing origin before the initializer adds a remote",
+    )
     args = parser.parse_args()
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.WARNING, format="%(message)s"
     )
     try:
+        if args.operation == "prepare":
+            for name in (
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_COMMON_DIR",
+            ):
+                if os.environ.get(name):
+                    raise InitializationError(
+                        f"Unset {name} before initializing a Git repository."
+                    )
         root = args.path.resolve()
-        if args.dry_run or args.operation == "validate":
-            validate_tag(args.tag)
-            validate(root)
-            if args.dry_run:
-                print(
-                    f"Dry run: prepare system text and release artifacts from the main index for {args.tag}."
-                )
-        else:
-            release_date = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            prepare_index(root, args.tag, release_date)
+        modes = validate(root)
+        validate_tag(args.tag)
+        require_initial_state(
+            root,
+            args.tag,
+            prepare=args.operation == "prepare",
+            require_new_origin=args.require_new_origin,
+        )
+        if args.dry_run:
+            print(
+                f"Dry run: prepare system text and release artifacts from the main index for {args.tag}."
+            )
+        elif args.operation == "prepare":
+            prepare_index(root, args.tag, modes)
         return 0
     except (
         InitializationError,

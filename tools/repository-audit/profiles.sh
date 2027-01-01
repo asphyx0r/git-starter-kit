@@ -124,16 +124,52 @@ run_commitlint_readonly() {
   fi
 }
 
-audit_shell_paths=(
+required_shell_suites=(
+  test_repository_audit.sh
+  test_agent_rules_transfer.sh
+  test_quality_hooks.sh
+  test_quality_pre_commit.sh
+  test_commit_message_validation.sh
+  test_quality_pre_push.sh
+)
+
+# Keep the baseline in execution order, then append newly tracked suites.
+list_shell_suites() {
+  local root="$1" entry path suite listing_fd listing_pid
+  local tracked=' ' required=" ${required_shell_suites[*]} "
+  local -a entries suites=("${required_shell_suites[@]}")
+  exec {listing_fd}< <(git -C "${root}" ls-files --stage -z -- ':(glob)tests/test_*.sh') || return
+  listing_pid=$!
+  mapfile -d '' -t entries <&"${listing_fd}" || return
+  exec {listing_fd}<&- || return
+  wait "${listing_pid}" || return
+  for entry in "${entries[@]}"; do
+    path="${entry#*$'\t'}"
+    if [[ ! "${entry}" =~ ^100(644|755)\ [[:xdigit:]]+\ 0$'\t' ||
+      ! "${path}" =~ ^tests/test_[A-Za-z0-9_]+\.sh$ ||
+      -L "${root}/tests" || -L "${root}/${path}" || ! -f "${root}/${path}" ]]; then
+      printf 'Invalid tracked shell suite: %s\n' "${path}" >&2
+      return 1
+    fi
+    suite="${path#tests/}"
+    tracked+="${suite} "
+    if [[ "${required}" != *" ${suite} "* ]]; then
+      suites+=("${suite}")
+    fi
+  done
+  for suite in "${required_shell_suites[@]}"; do
+    if [[ "${tracked}" != *" ${suite} "* ]]; then
+      printf 'Missing mandatory shell suite: %s\n' "${suite}" >&2
+      return 1
+    fi
+  done
+  printf '%s\n' "${suites[*]}"
+}
+
+audit_shell_scripts=(
   .githooks/pre-commit
   .githooks/pre-push
   .githooks/commit-msg
-  tests/test_commit_message_validation.sh
-  tests/test_quality_hooks.sh
-  tests/test_quality_pre_commit.sh
-  tests/test_quality_pre_push.sh
-  tests/test_agent_rules_transfer.sh
-  tests/test_repository_audit.sh
   tools/git-init.sh
   tools/repository-audit.sh
   tools/repository-audit/common.sh
@@ -146,7 +182,12 @@ audit_shell_paths=(
 )
 
 run_shell_syntax_checks() {
-  local shell_path
+  local shell_path inventory
+  local -a suites
+  # Every source profile starts here. Reuse this exact list for ShellCheck and shfmt.
+  inventory="$(list_shell_suites .)" || return
+  read -r -a suites <<<"${inventory}"
+  audit_shell_paths=("${audit_shell_scripts[@]}" "${suites[@]/#/tests/}")
   for shell_path in "${audit_shell_paths[@]}"; do
     bash -n "${shell_path}" || return
   done
@@ -170,18 +211,14 @@ run_python_coverage() {
   local coverage_cmd
   local python_cmd
   local coverage_status=0
-  local -a suite=(-m unittest discover -s tests -p 'test_*.py')
   coverage_cmd="$(resolve_hook_command python coverage coverage.exe)" || return
   python_cmd="$(resolve_hook_python)" || return
   ensure_audit_temp || return
-  if [[ -n "${1:-}" ]]; then
-    suite=(tools/quality/coverage-artifacts.py tests --output "${audit_temp}/tests.json")
-  fi
 
   COVERAGE_FILE="${audit_temp}/.coverage" \
     "${coverage_cmd}" run \
     --rcfile=tools/quality/pyproject.toml \
-    "${suite[@]}" || coverage_status=$?
+    tools/quality/coverage-artifacts.py tests --output "${audit_temp}/tests.json" || coverage_status=$?
   COVERAGE_FILE="${audit_temp}/.coverage" \
     "${coverage_cmd}" json --rcfile=tools/quality/pyproject.toml \
     --fail-under=0 -o "${audit_temp}/coverage.json" || return $?
@@ -193,13 +230,13 @@ run_python_coverage() {
     "${python_cmd}" tools/quality/coverage-artifacts.py export \
       "${audit_temp}/.coverage" "$1" --platform linux || return
     cp "${audit_temp}/coverage.json" "$1/coverage.json" || return
-    cp "${audit_temp}/tests.json" "$1/tests.json" || return
   fi
   return "${coverage_status}"
 }
 
 run_shell_behavior_tests() {
-  local shell_test
+  local shell_test inventory
+  local -a suites
   if [[ -n "${AUDIT_COVERAGE_DIR:-}" ]]; then
     local python_cmd
     python_cmd="$(resolve_hook_python)" || return
@@ -208,14 +245,10 @@ run_shell_behavior_tests() {
     return
   fi
 
-  for shell_test in \
-    tests/test_repository_audit.sh \
-    tests/test_agent_rules_transfer.sh \
-    tests/test_quality_hooks.sh \
-    tests/test_quality_pre_commit.sh \
-    tests/test_commit_message_validation.sh \
-    tests/test_quality_pre_push.sh; do
-    bash "${shell_test}" || return $?
+  inventory="$(list_shell_suites .)" || return
+  read -r -a suites <<<"${inventory}"
+  for shell_test in "${suites[@]}"; do
+    bash "tests/${shell_test}" || return $?
   done
 }
 

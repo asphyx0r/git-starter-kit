@@ -142,9 +142,8 @@ jobs:
           if [[ -n "$DRAFT_RELEASE_SNAPSHOT_PATH" ]]; then
             prepare_args+=(--draft-release-snapshot "$DRAFT_RELEASE_SNAPSHOT_PATH")
           fi
+          # prepare verifies the staged bundle before publishing it atomically.
           python -B tools/historical-release-repair.py prepare "${prepare_args[@]}"
-          python -B tools/historical-release-repair.py verify \
-            --repository-root "$GITHUB_WORKSPACE" --bundle-dir "$BUNDLE_DIR"
 
       - name: Resolve reviewed artifact
         if: inputs.publish
@@ -205,8 +204,6 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          actual_hash="$(sha256sum "$BUNDLE_DIR/candidate.json" | cut -d' ' -f1)"
-          test "$actual_hash" = "$EXPECTED_HASH"
           python - <<'PY'
           import hashlib
           import json
@@ -344,7 +341,8 @@ jobs:
                   "Unexpected files in sealed candidate bundle.")
           regular(root / "candidate.json")
           candidate_bytes = (root / "candidate.json").read_bytes()
-          require(hashlib.sha256(candidate_bytes).hexdigest() == os.environ["EXPECTED_CANDIDATE_SHA256"],
+          candidate_hash = hashlib.sha256(candidate_bytes).hexdigest()
+          require(candidate_hash == os.environ["EXPECTED_CANDIDATE_SHA256"],
                   "Sealed candidate hash changed.")
           candidate = json.loads(candidate_bytes)
           require(candidate["schemaVersion"] == 1 and candidate["repository"] == repository
@@ -477,7 +475,7 @@ jobs:
               "v2.0.1": 357402329, "v2.1.0": 362702751,
               "v2.8.0": 383049548, "v2.11.0": 388017021,
           }
-          require((original is None and tag not in profile_ids)
+          require((original is None and tag not in profile_ids and not before)
                   or (original is not None and original["id"] == profile_ids.get(tag)),
                   "Historical release snapshot does not match the closed repair profile.")
 
@@ -498,6 +496,14 @@ jobs:
 
           release = read_release()
           identity_keys = ("id", "tag_name", "draft", "prerelease", "published_at", "updated_at", "body")
+          if original is None:
+              identity_keys += ("name",)
+          draft_body = candidate["notes"] + f"\n<!-- historical-repair-candidate-sha256:{candidate_hash} -->"
+
+          def matching_draft(current):
+              return (current["tag_name"] == tag and current["name"] == tag
+                      and current["draft"] is True and current["prerelease"] is False
+                      and current["published_at"] is None and current["body"] == draft_body)
 
           def same_snapshot(current, snapshot):
               return all(current.get(key) == snapshot.get(key) for key in identity_keys)
@@ -509,6 +515,7 @@ jobs:
           def final_release(current):
               return (current["tag_name"] == tag and current["draft"] is False
                       and current["prerelease"] is False and current.get("published_at")
+                      and (original is not None or current["name"] == tag)
                       and current.get("body") == candidate["notes"])
 
           if original is not None:
@@ -516,13 +523,23 @@ jobs:
                       and (same_release_fields(release, original) or final_release(release)),
                       "Historical release identity or snapshot changed.")
           elif release is not None:
-              require(final_release(release) and release["name"] == tag,
-                      "Unexpected release appeared before repair.")
+              require(matching_draft(release) or final_release(release),
+                      "Unexpected release or draft for a different historical candidate.")
+
+          def check_asset_metadata(asset, name):
+              require(asset["name"] == name and asset["state"] == "uploaded"
+                      and type(asset["id"]) is int and asset["id"] > 0,
+                      "Invalid remote asset identity or state.")
+              size, digest = expected[name]
+              require(type(asset["size"]) is int and asset["size"] == size,
+                      "Remote asset size changed.")
+              require(asset.get("digest") in (None, "sha256:" + digest), "Remote asset digest changed.")
 
           def check_assets(current, *, complete):
               if current is None:
                   require(not before, "Original assets have no release.")
                   return {}
+              require(type(current["id"]) is int and current["id"] > 0, "Invalid release ID.")
               assets = []
               page = 1
               while True:
@@ -532,14 +549,14 @@ jobs:
                       break
                   page += 1
               found = {}
+              asset_ids = set()
               for asset in assets:
                   name = asset["name"]
-                  require(name in expected and name not in found and asset["state"] == "uploaded",
-                          "Unexpected, duplicate, or incomplete remote asset.")
+                  require(name in expected and name not in found and asset["id"] not in asset_ids,
+                          "Unexpected or duplicate remote asset.")
+                  check_asset_metadata(asset, name)
+                  asset_ids.add(asset["id"])
                   size, digest = expected[name]
-                  require(asset["size"] == size, "Remote asset size changed.")
-                  require(not asset.get("digest") or asset["digest"] == "sha256:" + digest,
-                          "Remote asset digest changed.")
                   if name in before:
                       require(asset["id"] == before[name]["id"], "Original asset ID changed.")
                   content = api(prefix + f"/releases/assets/{asset['id']}", binary=True,
@@ -551,15 +568,12 @@ jobs:
               require(not complete or set(found) == set(expected), "Remote payload is incomplete.")
               return found
 
-          found = check_assets(release, complete=False)
+          found = check_assets(release, complete=release is not None and final_release(release))
           if original is not None and release is not None and not final_release(release):
               # GitHub updates the release timestamp when uploading an approved asset.
               progress = set(found) - set(before)
               require(release["updated_at"] == original["updated_at"] or bool(progress),
                       "Release timestamp changed without approved repair progress.")
-          if release is not None and final_release(release):
-              require(set(found) == set(expected) or original is None,
-                      "Release state changed before all assets were verified.")
           check_source()
           check_latest()
           refreshed = read_release()
@@ -569,10 +583,13 @@ jobs:
                   "Release changed before repair mutations.")
           if release is None:
               release = api(prefix + "/releases", "POST", data={
-                  "tag_name": tag, "name": tag, "body": candidate["notes"],
-                  "draft": False, "prerelease": False, "make_latest": "false",
+                  "tag_name": tag, "name": tag, "body": draft_body,
+                  "draft": True, "prerelease": False, "make_latest": "false",
               })
-              require(final_release(release), "Created release identity is unexpected.")
+              require(type(release["id"]) is int and release["id"] > 0 and matching_draft(release),
+                      "Created draft identity is unexpected.")
+              require(same_snapshot(api(prefix + f"/releases/{release['id']}"), release),
+                      "Created draft changed before uploading assets.")
           baseline = dict(release)
           uploaded_names = set()
           for entry in candidate["payload"]:
@@ -583,7 +600,7 @@ jobs:
                   + quote(entry["name"], safe=""), "POST",
                   arguments=("-H", "Content-Type: application/octet-stream",
                              "--input", str(payload / entry["name"])))
-              require(uploaded["name"] == entry["name"], "Upload response name changed.")
+              check_asset_metadata(uploaded, entry["name"])
               found[entry["name"]] = uploaded
               uploaded_names.add(entry["name"])
           verified = check_assets(release, complete=True)
@@ -602,6 +619,9 @@ jobs:
               })
           require(current["id"] == release["id"] and final_release(current),
                   "Final historical release state is invalid.")
+          current = api(prefix + f"/releases/{release['id']}")
+          require(current["id"] == release["id"] and final_release(current),
+                  "Published release changed after promotion.")
           final_assets = check_assets(current, complete=True)
           require(all(final_assets[name]["id"] == asset["id"] for name, asset in verified.items()),
                   "Asset ID changed after promotion.")

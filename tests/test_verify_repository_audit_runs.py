@@ -50,10 +50,132 @@ def make_run(
 
 
 class VerifyRepositoryAuditRunsTests(unittest.TestCase):
+    def joint_args(self, *workflow_ids, timeout=0):
+        return [
+            "--repository",
+            "owner/repository",
+            "--event",
+            "release",
+            "--sha",
+            SHA,
+            "--ref",
+            "v1.1.1",
+            "--created-after",
+            "2026-07-31T13:41:00Z",
+            "--timeout-seconds",
+            str(timeout),
+            *(
+                part
+                for identifier in workflow_ids
+                for part in ("--workflow-id", str(identifier))
+            ),
+        ]
+
+    def test_joint_workflows_share_one_query_and_cover_every_ref(self):
+        runs = [
+            make_run(index, ref, event="release", workflow_id=workflow_id)
+            for index, (workflow_id, ref) in enumerate(
+                ((123, "main"), (456, "main"), (123, "v1.1.1"), (456, "v1.1.1")), 1
+            )
+        ]
+        with (
+            patch.object(MODULE, "_query_runs", return_value=runs) as query,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            status = MODULE.main([*self.joint_args(123, 456), "--ref", "main"])
+        self.assertEqual(status, 0)
+        query.assert_called_once_with("owner/repository", SHA, 30, "release")
+        for run in runs:
+            self.assertIn(
+                f"Workflow {run['workflow_id']} succeeded for {run['head_branch']}: run_id={run['id']} ",
+                output.getvalue(),
+            )
+
+    def test_joint_workflows_block_missing_wrong_failed_or_ambiguous_runs(self):
+        first = make_run(1, "v1.1.1", event="release")
+        second = make_run(2, "v1.1.1", event="release", workflow_id=456)
+        for first_runs in (
+            [],
+            [dict(first, event="push")],
+            [dict(first, head_sha="1" * 40)],
+            [dict(first, head_branch="v1.1.0")],
+            [dict(first, created_at="2026-07-31T13:40:59Z")],
+            [dict(first, conclusion="cancelled")],
+            [dict(first, status="in_progress", conclusion=None)],
+            [first, dict(first, id=3)],
+        ):
+            with (
+                self.subTest(first_runs=first_runs),
+                patch.object(MODULE, "_query_runs", return_value=[*first_runs, second]),
+                redirect_stdout(io.StringIO()) as output,
+                redirect_stderr(io.StringIO()) as errors,
+            ):
+                self.assertEqual(MODULE.main(self.joint_args(123, 456)), 1)
+                self.assertIn("Workflow 123", errors.getvalue())
+                self.assertEqual(output.getvalue(), "")
+
+    def test_joint_workflows_share_deadline_and_recheck_prior_success(self):
+        first = make_run(1, "v1.1.1", event="release")
+        second = make_run(2, "v1.1.1", event="release", workflow_id=456)
+        with (
+            patch.object(MODULE.time, "monotonic", return_value=100) as clock,
+            patch.object(
+                MODULE.time,
+                "sleep",
+                side_effect=lambda delay: setattr(
+                    clock, "return_value", clock.return_value + delay
+                ),
+            ),
+            patch.object(
+                MODULE, "_query_runs", side_effect=[[first], [second]]
+            ) as query,
+            redirect_stderr(io.StringIO()) as errors,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(MODULE.main(self.joint_args(123, 456, timeout=7)), 1)
+        self.assertEqual([call.args[2] for call in query.call_args_list], [7, 2])
+        self.assertIn("Timed out", errors.getvalue())
+        self.assertEqual(output.getvalue(), "")
+
+    def test_joint_workflows_block_immediately_when_another_run_is_pending(self):
+        failed = make_run(
+            2, "v1.1.1", event="release", workflow_id=456, conclusion="failure"
+        )
+        with (
+            patch.object(MODULE, "_query_runs", return_value=[failed]) as query,
+            patch.object(
+                MODULE.time, "sleep", side_effect=AssertionError("waited after failure")
+            ),
+            redirect_stderr(io.StringIO()) as errors,
+        ):
+            self.assertEqual(MODULE.main(self.joint_args(123, 456, timeout=60)), 1)
+        query.assert_called_once()
+        self.assertIn("Workflow 456 failed", errors.getvalue())
+
+    def test_joint_workflows_dry_run_lists_all_ids_without_querying(self):
+        with (
+            patch.object(MODULE, "_query_runs") as query,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(MODULE.main([*self.joint_args(123, 456), "--dry-run"]), 0)
+        query.assert_not_called()
+        self.assertIn("workflow_id=123,456", output.getvalue())
+
+    def test_joint_workflows_reject_duplicate_and_nonpositive_ids_before_query(self):
+        for identifiers in ((123, 123), (0, 456), (-1, 456)):
+            with (
+                self.subTest(ids=identifiers),
+                patch.object(MODULE, "_query_runs") as query,
+                redirect_stderr(io.StringIO()) as errors,
+            ):
+                self.assertEqual(MODULE.main(self.joint_args(*identifiers)), 1)
+                query.assert_not_called()
+                self.assertIn("--workflow-id", errors.getvalue())
+
     def wait_for(self, runs, refs=("main", "v1.1.1"), event="push"):
         return MODULE._wait_for_runs(
             repository="owner/repository",
-            workflow_id=123,
+            workflow_ids=[123],
             sha=SHA,
             expected_refs=refs,
             created_after=CREATED_AFTER,
@@ -62,7 +184,7 @@ class VerifyRepositoryAuditRunsTests(unittest.TestCase):
             verbose=False,
             query_runs=lambda _repository, _sha: runs,
             event=event,
-        )
+        )[123]
 
     def test_release_requires_exact_release_event_identity(self):
         matching = make_run(1, "v1.1.1", event="release")
@@ -262,14 +384,14 @@ class VerifyRepositoryAuditRunsTests(unittest.TestCase):
                 set(
                     MODULE._wait_for_runs(
                         repository="owner/repository",
-                        workflow_id=123,
+                        workflow_ids=[123],
                         sha=SHA,
                         expected_refs=("main", "v1.1.1"),
                         created_after=CREATED_AFTER,
                         timeout_seconds=0,
                         poll_seconds=0,
                         verbose=False,
-                    )
+                    )[123]
                 ),
                 {"main", "v1.1.1"},
             )
@@ -288,7 +410,7 @@ class VerifyRepositoryAuditRunsTests(unittest.TestCase):
         ):
             MODULE._wait_for_runs(
                 repository="owner/repository",
-                workflow_id=123,
+                workflow_ids=[123],
                 sha=SHA,
                 expected_refs=("main", "v1.1.1"),
                 created_after=CREATED_AFTER,
@@ -312,7 +434,7 @@ class VerifyRepositoryAuditRunsTests(unittest.TestCase):
         ):
             MODULE._wait_for_runs(
                 repository="owner/repository",
-                workflow_id=123,
+                workflow_ids=[123],
                 sha=SHA,
                 expected_refs=("main", "v1.1.1"),
                 created_after=CREATED_AFTER,
@@ -347,7 +469,7 @@ class VerifyRepositoryAuditRunsTests(unittest.TestCase):
         ):
             MODULE._wait_for_runs(
                 repository="owner/repository",
-                workflow_id=123,
+                workflow_ids=[123],
                 sha=SHA,
                 expected_refs=("main", "v1.1.1"),
                 created_after=CREATED_AFTER,
@@ -634,7 +756,7 @@ class VerifyRepositoryAuditRunsTests(unittest.TestCase):
     def test_validation_rejects_unsafe_or_inconsistent_arguments(self):
         valid_arguments = {
             "repository": "owner/repository",
-            "workflow_id": 123,
+            "workflow_ids": [123],
             "sha": SHA,
             "refs": ["main", "v1.1.1"],
             "created_after": "2026-07-31T13:41:00Z",
@@ -643,7 +765,7 @@ class VerifyRepositoryAuditRunsTests(unittest.TestCase):
         }
         scenarios = (
             ({"repository": "owner"}, "--repository must use the OWNER/REPO format"),
-            ({"workflow_id": 0}, "--workflow-id must be positive"),
+            ({"workflow_ids": [0]}, "--workflow-id must be positive"),
             ({"sha": "abc123"}, "--sha must contain exactly 40 hexadecimal"),
             ({"timeout_seconds": -1}, "--timeout-seconds must not be negative"),
             ({"poll_seconds": -1}, "--poll-seconds must not be negative"),
@@ -690,7 +812,7 @@ class VerifyRepositoryAuditRunsTests(unittest.TestCase):
         ):
             verified = MODULE._wait_for_runs(
                 repository="owner/repository",
-                workflow_id=123,
+                workflow_ids=[123],
                 sha=SHA,
                 expected_refs=("main", "v1.1.1"),
                 created_after=CREATED_AFTER,
@@ -698,7 +820,7 @@ class VerifyRepositoryAuditRunsTests(unittest.TestCase):
                 poll_seconds=1,
                 verbose=True,
                 query_runs=query_runs,
-            )
+            )[123]
 
         self.assertEqual(set(verified), {"main", "v1.1.1"})
         self.assertRegex(

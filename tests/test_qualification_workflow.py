@@ -41,6 +41,163 @@ class QualificationWorkflowTests(unittest.TestCase):
             timeout=30,
         )
 
+    def test_dependency_preflight_stops_drift_before_hosted_installations(self):
+        source = self.step("activation", "Check out internal dependency update")
+        check = self.step("activation", "Check dependency update consistency")
+        self.assertIn("github.event.pull_request.head.repo.full_name", source["if"])
+        self.assertIn("dependabot/", source["if"])
+        self.assertIs(source["with"]["persist-credentials"], False)
+        self.assertEqual(check["if"], "steps.dependency_source.outcome == 'success'")
+        self.assertNotIn("GH_TOKEN", check["env"])
+        self.assertFalse(check.get("continue-on-error"))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ("tools/quality", "tools/repository-audit"):
+                (root / name).mkdir(parents=True)
+            versions = root / "tools/quality/check-versions.py"
+            pins = root / "tools/repository-audit/workflow-contracts.py"
+            command = dict(check)
+            command["run"] = command["run"].replace(
+                "python3", '"' + sys.executable.replace("\\", "/") + '"'
+            )
+            sha = "1" * 40
+            command["run"] = f"git() {{ echo {sha}; }}\n" + command["run"]
+            for revision, declarations, actions, expected in (
+                ("0" * 40, 0, 0, 1),
+                (sha, 12, 0, 12),
+                (sha, 0, 13, 13),
+                (sha, 0, 0, 0),
+            ):
+                versions.write_text(f"raise SystemExit({declarations})")
+                pins.write_text(
+                    "import sys\nassert '--action-pins-only' in sys.argv\n"
+                    f"raise SystemExit({actions})"
+                )
+                result = self.run_step(command, root, {"AUDIT_COMMIT_SHA": revision})
+                self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_only_eligible_source_events_transfer_environment_and_seal(self):
+        steps = self.workflow["jobs"]["activation"]["outputs"]
+        self.assertIn("github.event.repository.default_branch", steps["producer"])
+        self.assertIn("steps.candidate.outputs.decision", steps["consumer"])
+        for platform in ("quality-linux", "compatibility-windows"):
+            upload = self.step(platform, "Upload fresh environment")
+            for predicate in (
+                "steps.scope.outputs.scope == 'source'",
+                "needs.activation.outputs.producer == 'true'",
+                "needs.activation.outputs.consumer == 'true'",
+            ):
+                self.assertIn(predicate, upload["if"])
+        seal = self.step("repository-audit", "Seal eligible full producer")
+        self.assertIn("needs.activation.outputs.producer == 'true'", seal["if"])
+        self.assertIn("decision == 'full'", seal["if"])
+        for job in ("repository-audit", "qualification"):
+            install = self.step(job, "Install locked coverage runtime")
+            self.assertIn("coverage-artifacts.py requirements", install["run"])
+            self.assertIn("--require-hashes", install["run"])
+            self.assertIn("--no-deps", install["run"])
+            self.assertIn("--only-binary=:all:", install["run"])
+
+    def test_internal_push_needs_one_exact_open_request_and_never_reverses_roles(self):
+        activation = self.workflow["jobs"]["activation"]
+        lookup = self.step("activation", "Find a matching internal pull request")
+        self.assertIn("github.event_name == 'push'", lookup["if"])
+        self.assertIn(
+            "!startsWith(github.ref_name, 'codex/release-preflight-')", lookup["if"]
+        )
+        self.assertIn(
+            "github.ref_name != github.event.repository.default_branch", lookup["if"]
+        )
+        self.assertIn(
+            "steps.matching_pr.outputs.number", activation["outputs"]["consumer"]
+        )
+        self.assertIn(
+            "github.event.pull_request.head.repo.id", activation["outputs"]["producer"]
+        )
+        for job in ("activation", "qualification"):
+            self.assertEqual(
+                self.workflow["jobs"][job]["permissions"]["pull-requests"], "read"
+            )
+        context = {
+            "GH_REPO": "asphyx0r/git-starter-kit",
+            "SCOPE": "source",
+            "CANDIDATE": "true",
+            "EVENT_NAME": "push",
+            "REF_TYPE": "branch",
+            "PULL_NUMBER": "17",
+        }
+        self.assertEqual(self.reuse_prefilter(context), "true")
+        for changed in (
+            {"EVENT_NAME": "pull_request"},
+            {"PULL_NUMBER": ""},
+            {"CANDIDATE": "false"},
+            {"GH_REPO": "other/repository"},
+        ):
+            self.assertEqual(self.reuse_prefilter({**context, **changed}), "false")
+        step = self.step("qualification", "Choose one qualification path")
+        self.assertEqual(
+            step["env"]["QUALIFICATION_PR_NUMBER"],
+            "${{ needs.activation.outputs.pull_number }}",
+        )
+        self.assertIn(
+            "needs.activation.outputs.pull_number == ''",
+            self.step("qualification", "Download selected candidate")["if"],
+        )
+
+    def test_pull_lookup_checks_api_result_before_emitting_any_number(self):
+        step = dict(self.step("activation", "Find a matching internal pull request"))
+        step["run"] = (
+            'timeout() { shift; "$@"; }\n'
+            'gh() { printf "%s" "$REPLY_JSON"; return "$GH_STATUS"; }\n'
+            + step["run"].replace(
+                "python3", '"' + sys.executable.replace("\\", "/") + '"'
+            )
+        )
+        identity = {"full_name": "asphyx0r/git-starter-kit"}
+        head = {"sha": "1" * 40, "ref": "fix/a+b&c", "repo": identity}
+        request = {
+            "number": 17,
+            "state": "open",
+            "base": {"ref": "main", "repo": identity},
+            "head": head,
+        }
+        for response, code, expected in (
+            ([request], 0, "number=17\n"),
+            ([request], 1, ""),
+            ([], 0, ""),
+            ([request, request], 0, ""),
+            ([{**request, "state": "closed"}], 0, ""),
+            ([{**request, "head": {**head, "sha": "2" * 40}}], 0, ""),
+            (
+                [{**request, "head": {**head, "repo": {"full_name": "fork/repo"}}}],
+                0,
+                "",
+            ),
+        ):
+            with (
+                self.subTest(data=response, code=code),
+                tempfile.TemporaryDirectory() as root,
+            ):
+                output = Path(root) / "outputs"
+                output.touch()
+                result = self.run_step(
+                    step,
+                    root,
+                    {
+                        "GITHUB_REPOSITORY": identity["full_name"],
+                        "GITHUB_REPOSITORY_OWNER": "asphyx0r",
+                        "GITHUB_REF_NAME": head["ref"],
+                        "GITHUB_SHA": head["sha"],
+                        "AFTER": head["sha"],
+                        "GITHUB_OUTPUT": str(output),
+                        "BASE": "main",
+                        "GH_STATUS": str(code),
+                        "REPLY_JSON": json.dumps(response),
+                    },
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output.read_text(), expected)
+
     def reuse_prefilter(self, environment):
         self.assertIn(
             "VERIFY_REUSE", self.workflow["jobs"]["qualification"].get("env", {})
@@ -50,6 +207,8 @@ class QualificationWorkflowTests(unittest.TestCase):
         for context, variable in (
             ("github.repository", "GH_REPO"),
             ("needs.quality-linux.outputs.scope", "SCOPE"),
+            ("needs.activation.outputs.consumer", "CANDIDATE"),
+            ("needs.activation.outputs.pull_number", "PULL_NUMBER"),
             ("github.event_name", "EVENT_NAME"),
             ("github.ref_type", "REF_TYPE"),
         ):
@@ -68,9 +227,10 @@ class QualificationWorkflowTests(unittest.TestCase):
             job["outputs"]["decision"], "${{ steps.decision.outputs.decision }}"
         )
         for name in (
+            "Checkout repository",
+            "Verify exact audit revision",
             "Set up Python",
             "Install locked coverage runtime",
-            "Download selected candidate",
             "Download fresh linux",
             "Download fresh windows",
         ):
@@ -121,6 +281,8 @@ class QualificationWorkflowTests(unittest.TestCase):
                 environment = {
                     "GH_REPO": repository,
                     "SCOPE": scope,
+                    "WINDOWS_SCOPE": scope,
+                    "CANDIDATE": "true",
                     "EVENT_NAME": event,
                     "REF_TYPE": ref_type,
                 }
@@ -151,10 +313,15 @@ class QualificationWorkflowTests(unittest.TestCase):
                 environment = {
                     "GH_REPO": "asphyx0r/git-starter-kit",
                     "SCOPE": "source",
+                    "WINDOWS_SCOPE": "source",
+                    "CANDIDATE": "true",
                     "EVENT_NAME": event,
                     "REF_TYPE": "tag",
                 }
                 self.assertEqual(self.reuse_prefilter(environment), "true")
+                self.assertEqual(
+                    self.reuse_prefilter({**environment, "CANDIDATE": "false"}), "false"
+                )
                 event_path = Path(temporary) / "event.json"
                 event_path.write_text(
                     json.dumps({"action": "published" if event == "release" else ""})
@@ -197,6 +364,7 @@ class QualificationWorkflowTests(unittest.TestCase):
             "DECISION_RESULT": "success",
             "DECISION": "full",
             "SCOPE": "source",
+            "WINDOWS_SCOPE": "source",
             "HEAVY_LINUX_RESULT": "success",
             "HEAVY_WINDOWS_RESULT": "success",
         }
@@ -214,6 +382,11 @@ class QualificationWorkflowTests(unittest.TestCase):
                         self.run_step(step, ROOT, {**base, key: result}).returncode, 0
                     )
         self.assertEqual(self.run_step(step, ROOT, base).returncode, 0)
+        for value in ("project", "", "unexpected"):
+            self.assertNotEqual(
+                self.run_step(step, ROOT, {**base, "WINDOWS_SCOPE": value}).returncode,
+                0,
+            )
         reuse = {
             **base,
             "DECISION": "reuse",
@@ -221,6 +394,11 @@ class QualificationWorkflowTests(unittest.TestCase):
             "HEAVY_WINDOWS_RESULT": "skipped",
         }
         self.assertEqual(self.run_step(step, ROOT, reuse).returncode, 0)
+        project = {**reuse, "SCOPE": "project", "WINDOWS_SCOPE": "project"}
+        self.assertNotEqual(self.run_step(step, ROOT, project).returncode, 0)
+        self.assertEqual(
+            self.run_step(step, ROOT, {**project, "DECISION": "full"}).returncode, 0
+        )
         for key in ("LINUX_RESULT", "WINDOWS_RESULT", "DECISION_RESULT"):
             self.assertNotEqual(
                 self.run_step(step, ROOT, {**reuse, key: "failure"}).returncode, 0
@@ -242,6 +420,7 @@ class QualificationWorkflowTests(unittest.TestCase):
                 {
                     "GH_REPO": "example/consumer",
                     "SCOPE": "project",
+                    "WINDOWS_SCOPE": "project",
                     "VERIFY_REUSE": "false",
                     "GITHUB_OUTPUT": str(output),
                     "RUNNER_TEMP": temporary,
@@ -456,6 +635,53 @@ main "$MODE"
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(output.read_text())["run"], 1)
+
+    def test_partial_rerun_is_diagnosed_before_downloading_any_coverage(self):
+        aggregate = self.workflow["jobs"]["repository-audit"]
+        step = self.step("repository-audit", "Require one qualification attempt")
+        self.assertEqual(step["if"], "needs.quality-linux.outputs.scope == 'source'")
+        self.assertLess(
+            aggregate["steps"].index(step),
+            aggregate["steps"].index(
+                self.step("repository-audit", "Checkout repository")
+            ),
+        )
+        for variable, job in (
+            ("DECISION_ATTEMPT", "qualification"),
+            ("LINUX_ATTEMPT", "quality-linux-heavy"),
+            ("WINDOWS_ATTEMPT", "compatibility-windows-heavy"),
+        ):
+            self.assertEqual(
+                self.workflow["jobs"][job]["outputs"]["attempt"],
+                "${{ github.run_attempt }}",
+            )
+            self.assertEqual(
+                step["env"][variable], "${{ needs." + job + ".outputs.attempt }}"
+            )
+        for decision, selected, linux, windows, expected in (
+            ("full", "2", "2", "2", 0),
+            ("full", "2", "1", "2", 1),
+            ("full", "2", "2", "1", 1),
+            ("full", "2", "", "2", 1),
+            ("full", "2", "1", "1", 1),
+            ("reuse", "2", "", "", 0),
+            ("reuse", "1", "", "", 1),
+        ):
+            with self.subTest(path=decision, attempt=selected, pair=(linux, windows)):
+                result = self.run_step(
+                    step,
+                    ROOT,
+                    {
+                        "GITHUB_RUN_ATTEMPT": "2",
+                        "DECISION": decision,
+                        "DECISION_ATTEMPT": selected,
+                        "LINUX_ATTEMPT": linux,
+                        "WINDOWS_ATTEMPT": windows,
+                    },
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected:
+                    self.assertIn("Re-run all jobs", result.stderr)
 
     def test_proof_lost_after_common_decision_fails_aggregate(self):
         step = self.step(

@@ -9,12 +9,13 @@ import importlib.util
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, overload
+from typing import Any, Literal, NamedTuple, overload
 
 # Load the sibling by path for standalone and importlib-based callers alike.
 _GIT_SPEC = importlib.util.spec_from_file_location(
@@ -648,44 +649,109 @@ def manifest_bytes(manifest: dict[str, Any]) -> bytes:
     return (json.dumps(manifest, ensure_ascii=False, indent=4) + "\n").encode("utf-8")
 
 
+class _OutputState(NamedTuple):
+    status: os.stat_result
+    content: bytes
+
+
+def _stage_output(
+    target: Path, content: bytes, cleanup: list[Path], original: _OutputState | None
+) -> Path:
+    handle, raw_path = tempfile.mkstemp(
+        dir=target.parent, prefix=f".{target.name}.", suffix=".tmp"
+    )
+    path = Path(raw_path)
+    cleanup.append(path)
+    with os.fdopen(handle, "wb") as stream:
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    if original is not None and os.name != "nt":
+        path.chmod(original.status.st_mode & 0o777)
+    return path
+
+
+def _matches_output(target: Path, expected: _OutputState | None) -> bool:
+    def unchanged(status: os.stat_result) -> bool:
+        current = target.lstat()
+        return (
+            os.path.samestat(current, status)
+            and current.st_mode == status.st_mode
+            and current.st_mtime_ns == status.st_mtime_ns
+            and current.st_size == status.st_size
+        )
+
+    try:
+        if expected is None:
+            target.lstat()
+            return False
+        return (
+            unchanged(expected.status)
+            and target.read_bytes() == expected.content
+            and unchanged(expected.status)
+        )
+    except FileNotFoundError:
+        return expected is None
+
+
 def write_outputs(root: Path, outputs: dict[str, bytes]) -> None:
-    previous: dict[str, bytes | None] = {}
+    previous: dict[str, _OutputState | None] = {}
     temporary: dict[str, Path] = {}
-    replaced: list[str] = []
+    cleanup: list[Path] = []
+    replaced: dict[str, _OutputState] = {}
     write_error: BaseException | None = None
     rollback_failures: list[str] = []
     cleanup_failures: list[str] = []
     try:
         for relative_path, content in outputs.items():
             target = root / relative_path
-            previous[relative_path] = target.read_bytes() if target.exists() else None
-            handle, raw_path = tempfile.mkstemp(
-                dir=root, prefix=f".{relative_path}.", suffix=".tmp"
+            try:
+                status = target.lstat()
+            except FileNotFoundError:
+                previous[relative_path] = None
+            else:
+                if not stat.S_ISREG(status.st_mode):
+                    raise ReleaseArtifactError(f"Not a regular output file: {target}")
+                previous[relative_path] = _OutputState(status, target.read_bytes())
+            temporary[relative_path] = _stage_output(
+                target, content, cleanup, previous[relative_path]
             )
-            temporary[relative_path] = Path(raw_path)
-            with os.fdopen(handle, "wb") as stream:
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-        for relative_path in outputs:
-            replaced.append(relative_path)
-            os.replace(temporary[relative_path], root / relative_path)
+        for relative_path, content in outputs.items():
+            target = root / relative_path
+            staged = temporary[relative_path]
+            expected = _OutputState(staged.stat(), content)
+            if not _matches_output(target, previous[relative_path]):
+                raise OSError(
+                    f"Concurrent change preserved before publication: {target}"
+                )
+            # Record ownership before replace in case it succeeds then raises.
+            replaced[relative_path] = expected
+            os.replace(staged, target)
     except BaseException as error:
         write_error = error
         for relative_path in reversed(replaced):
             target = root / relative_path
-            old_content = previous[relative_path]
+            original = previous[relative_path]
             try:
-                if target.exists() and target.read_bytes() == old_content:
+                if temporary[relative_path].exists():
                     continue
-                if old_content is None:
-                    target.unlink(missing_ok=True)
+                restore = (
+                    _stage_output(target, original.content, cleanup, original)
+                    if original is not None
+                    else None
+                )
+                if not _matches_output(target, replaced[relative_path]):
+                    raise ReleaseArtifactError(
+                        "Concurrent change preserved during rollback"
+                    )
+                if restore is None:
+                    target.unlink()
                 else:
-                    target.write_bytes(old_content)
+                    os.replace(restore, target)
             except BaseException as restore_error:
                 rollback_failures.append(f"{target}: {restore_error}")
     finally:
-        for path in temporary.values():
+        for path in cleanup:
             try:
                 path.unlink(missing_ok=True)
             except BaseException as cleanup_error:

@@ -270,7 +270,6 @@ def measured(q, folder, platform):
         )
     target = folder / "measurements"
     artifacts.export(ROOT, raw, target, platform)
-    shutil.copyfile(tests, target / "tests.json")
     data, _ = artifacts.read_data(raw, ROOT)
     try:
         artifacts.coverage_report(ROOT, [data], target / "coverage.json")

@@ -22,13 +22,34 @@ SPEC.loader.exec_module(POLICY)
 
 
 class CoveragePolicyTests(unittest.TestCase):
-    def run_policy(self, totals, *, branch_coverage=True, subprocess_cli=False):
+    @classmethod
+    def setUpClass(cls):
+        names = subprocess.check_output(
+            ["git", "-C", str(SCRIPT.parents[2]), "ls-files", "-z", "--", "tools/*.py"]
+        )
+        cls.files = {
+            name: {
+                "summary": {"num_statements": 1, "covered_lines": 1},
+                "executed_lines": [1],
+                "missing_lines": [],
+            }
+            for name in names.decode().split("\0")
+            if name
+        }
+
+    def run_policy(
+        self, totals, *, branch_coverage=True, subprocess_cli=False, files=None
+    ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             report = root / "coverage.json"
             report.write_text(
                 json.dumps(
-                    {"meta": {"branch_coverage": branch_coverage}, "totals": totals}
+                    {
+                        "meta": {"branch_coverage": branch_coverage},
+                        "totals": totals,
+                        "files": self.files if files is None else files,
+                    }
                 ),
                 encoding="utf-8",
             )
@@ -60,6 +81,24 @@ class CoveragePolicyTests(unittest.TestCase):
             return result, summary.read_text(
                 encoding="utf-8"
             ) if summary.exists() else ""
+
+    def test_perfect_totals_cannot_hide_a_missing_production_module(self):
+        files = self.files.copy()
+        missing = "tools/quality/check-coverage.py"
+        del files[missing]
+        for inventory in (files, {**files, missing: {}}):
+            with self.subTest(present=missing in inventory):
+                result, _ = self.run_policy(
+                    {
+                        "num_statements": 100,
+                        "covered_lines": 100,
+                        "num_branches": 20,
+                        "covered_branches": 20,
+                    },
+                    files=inventory,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(missing, result.stderr)
 
     def test_high_statement_coverage_does_not_hide_missing_branches(self):
         result, summary = self.run_policy(
@@ -148,6 +187,7 @@ class CoveragePolicyTests(unittest.TestCase):
     def test_stdout_without_github_summary(self):
         report = {
             "meta": {"branch_coverage": True},
+            "files": self.files,
             "totals": {
                 "num_statements": 2,
                 "covered_lines": 2,

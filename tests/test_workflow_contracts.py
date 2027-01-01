@@ -102,6 +102,76 @@ class WorkflowContractTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def run_pin_preflight(self, root):
+        return subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-B",
+                str(VALIDATOR),
+                "--action-pins-only",
+                "--repository-root",
+                str(root),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    def test_action_pins_only_accepts_current_presentations_without_dependencies(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workflows = root / ".github/workflows"
+            shutil.copytree(ROOT / ".github/workflows", workflows)
+            path = workflows / "release-artifacts.yml"
+            expected = self.validator.ACTION_REFS["checkout"]
+            content = path.read_text(encoding="utf-8")
+            path.write_text(
+                "# uses: actions/checkout@ignored\n"
+                + content.replace(
+                    f"uses: {expected}", f"'uses': \"{expected}\" # pinned"
+                ),
+                encoding="utf-8",
+            )
+            result = self.run_pin_preflight(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.validate("release-artifacts", self.validator.load_workflow(path))
+
+    def test_action_pins_only_reports_reviewed_and_changed_refs_for_all_workflows(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workflows = root / ".github/workflows"
+            shutil.copytree(ROOT / ".github/workflows", workflows)
+            changed = "a" * 40
+            expected_refs = {}
+            for name in (*WORKFLOWS, "historical-release-repair"):
+                path = workflows / f"{name}.yml"
+                action = "setup-python" if name == "agent-rules-update" else "checkout"
+                expected = self.validator.ACTION_REFS[action]
+                content = path.read_text(encoding="utf-8")
+                self.assertIn(expected, content)
+                expected_refs[path.name] = expected
+                path.write_text(
+                    content.replace(expected, f"actions/{action}@{changed}", 1),
+                    encoding="utf-8",
+                )
+            result = self.run_pin_preflight(root)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            for filename, expected in expected_refs.items():
+                with self.subTest(filename=filename):
+                    self.assertIn(filename, result.stderr)
+                    self.assertIn(expected, result.stderr)
+            self.assertIn(changed, result.stderr)
+            self.assertIn("ACTION_REFS", result.stderr)
+            self.assertIn("synchroniz", result.stderr.lower())
+            with self.assertRaises(self.validator.ContractError):
+                self.validate(
+                    "release-artifacts",
+                    self.validator.load_workflow(workflows / "release-artifacts.yml"),
+                )
+
     def setUp(self):
         if self._testMethodName == "test_cli_accepts_current_workflows":
             return
@@ -135,6 +205,107 @@ class WorkflowContractTests(unittest.TestCase):
 
     def validate(self, name, workflow):
         self.validator.validate_workflow(name, workflow, self.registry)
+
+    def test_audit_contracts_have_independent_jobs_and_inputs(self):
+        make = self.validator.repository_audit_contract
+        first = make("20.0.0")
+        second = make("24.0.0")
+        self.assertEqual(first["env"]["NODE_VERSION"], "20.0.0")
+        self.assertEqual(second["env"]["NODE_VERSION"], "24.0.0")
+        expected = copy.deepcopy(first)
+        steps = first["jobs"]["quality-linux"]["steps"]
+        steps[0]["with"]["persist-credentials"] = True
+        next(step for step in steps if "run" in step)["run"] = "exit 0"
+        for job, contract in first["jobs"].items():
+            if job != "quality-linux":
+                self.assertEqual(contract, expected["jobs"][job])
+            self.assertEqual(second["jobs"][job], expected["jobs"][job])
+        self.assertEqual(make("20.0.0"), expected)
+
+    def test_repeated_validation_checks_the_actual_coverage_command(self):
+        workflow = self.read_workflow("repository-audit")
+        self.validate("repository-audit", workflow)
+        steps = workflow["jobs"]["repository-audit"]["steps"]
+        gate = next(
+            step for step in steps if "check-coverage.py" in step.get("run", "")
+        )
+        original = gate["run"]
+        gate["run"] = "exit 0"
+        with self.assertRaises(self.validator.ContractError):
+            self.validate("repository-audit", workflow)
+        gate["run"] = original
+        self.validate("repository-audit", workflow)
+
+    def test_separate_app_credentials_require_a_coordinated_contract_change(self):
+        # Rehearse the proposed cutover in memory. Keep production validation strict.
+        roles = (
+            (
+                "agent-rules-update",
+                "publish",
+                "agent-rules-proposal",
+                "AGENT_RULES_PROPOSAL_APP",
+            ),
+            (
+                "guarded-pull-request-merge",
+                "guarded-merge",
+                "guarded-merge",
+                "GUARDED_MERGE_APP",
+            ),
+        )
+        contracts = self.validator.CONTRACTS
+        version = self.registry["policy"]["nodeCiVersion"]
+        for name, job_id, environment, prefix in roles:
+            with self.subTest(role=job_id):
+                workflow = self.read_workflow(name)
+                self.validate(name, workflow)
+                expected = contracts[name](version)
+                for source in (workflow, expected):
+                    job = source["jobs"][job_id]
+                    job["environment"] = environment
+                    token = job["steps"][-2]
+                    self.assertIn("create-github-app-token@", token["uses"])
+                    token["with"]["client-id"] = "${{ vars." + prefix + "_CLIENT_ID }}"
+                    token["with"]["private-key"] = (
+                        "${{ secrets." + prefix + "_PRIVATE_KEY }}"
+                    )
+                with self.assertRaises(self.validator.ContractError):
+                    self.validate(name, workflow)
+                other = next(role for role in roles if role[0] != name)
+                with mock.patch.dict(
+                    contracts, {name: mock.Mock(return_value=expected)}
+                ):
+                    self.validate(name, workflow)
+                    for key, value in (
+                        ("private-key", ""),
+                        ("private-key", "${{ secrets." + other[3] + "_PRIVATE_KEY }}"),
+                        ("client-id", "${{ vars." + other[3] + "_CLIENT_ID }}"),
+                        ("private-key", "${{ secrets.AGENT_RULES_APP_PRIVATE_KEY }}"),
+                        ("repositories", "another-repository"),
+                        ("permission-administration", "write"),
+                    ):
+                        changed = copy.deepcopy(workflow)
+                        job = changed["jobs"][job_id]
+                        job["steps"][-2]["with"][key] = value
+                        with (
+                            self.subTest(key=key),
+                            self.assertRaises(self.validator.ContractError),
+                        ):
+                            self.validate(name, changed)
+                    for boundary in ("environment", "ref", "precheck"):
+                        changed = copy.deepcopy(workflow)
+                        job = changed["jobs"][job_id]
+                        if boundary == "environment":
+                            job[boundary] = other[2]
+                        elif boundary == "ref":
+                            job["steps"][0]["with"]["ref"] = "main"
+                        else:
+                            del job["steps"][-3]
+                        with (
+                            self.subTest(boundary=boundary),
+                            self.assertRaises(self.validator.ContractError),
+                        ):
+                            self.validate(name, changed)
+                self.validate(name, self.read_workflow(name))
 
     def test_embedded_python_normalization_is_version_independent(self):
         script = (
@@ -714,6 +885,7 @@ class WorkflowContractTests(unittest.TestCase):
             **dict.fromkeys(step["env"], "success"),
             "DECISION": "full",
             "SCOPE": "source",
+            "WINDOWS_SCOPE": "source",
         }
         for selected in step["env"]:
             for failure in ("failure", "cancelled", "skipped", ""):
@@ -915,14 +1087,14 @@ class WorkflowContractTests(unittest.TestCase):
         for prefix, suffix in ((" ", " "), ("\t", ""), ("", "\n")):
             with self.subTest(prefix=prefix, suffix=suffix):
                 workflow = self.read_workflow("release-package")
-                publish = workflow["jobs"]["publish"]["steps"][2]
+                publish = workflow["jobs"]["publish"]["steps"][-1]
                 publish["env"]["GH_REPO"] = prefix + publish["env"]["GH_REPO"] + suffix
                 with self.assertRaises(self.validator.ContractError):
                     self.validate("release-package", workflow)
 
     def test_expression_internal_whitespace_remains_accepted(self):
         workflow = self.read_workflow("release-package")
-        publish = workflow["jobs"]["publish"]["steps"][2]
+        publish = workflow["jobs"]["publish"]["steps"][-1]
         publish["env"]["GH_REPO"] = "${{    github.repository\n }}"
         self.validate("release-package", workflow)
 
@@ -1255,6 +1427,43 @@ class WorkflowContractTests(unittest.TestCase):
                 with self.assertRaises(self.validator.ContractError):
                     self.validate(name, workflow)
 
+    def test_release_artifacts_require_a_live_tag_and_shallow_checkout(self):
+        name = "release-artifacts"
+        workflow = self.read_workflow(name)
+        job = workflow["jobs"][name]
+        self.assertEqual(job.get("if"), "github.event.deleted == false")
+        self.assertEqual(job["steps"][0]["with"]["fetch-depth"], 1)
+        self.validate(name, workflow)
+        job["steps"][0]["with"]["fetch-depth"] = 0
+        with self.assertRaises(self.validator.ContractError):
+            self.validate(name, workflow)
+        job["steps"][0]["with"]["fetch-depth"] = 1
+        del job["if"]
+        with self.assertRaises(self.validator.ContractError):
+            self.validate(name, workflow)
+        job["if"] = "github.event.deleted == true"
+        with self.assertRaises(self.validator.ContractError):
+            self.validate(name, workflow)
+
+    def test_sync_required_gates_only_the_external_synchronization(self):
+        name = "agent-rules-update"
+        workflow = self.read_workflow(name)
+        steps = workflow["jobs"]["prepare"]["steps"]
+        sync = next(step for step in steps if "env -i" in step.get("run", ""))
+        seal = next(step for step in steps if step.get("id") == "seal")
+        self.assertEqual(
+            sync.get("if"), "steps.resolve.outputs.sync_required != 'false'"
+        )
+        self.assertNotIn("if", seal)
+        self.validate(name, workflow)
+        del sync["if"]
+        with self.assertRaises(self.validator.ContractError):
+            self.validate(name, workflow)
+        for value in ("true", "false"):
+            sync["if"] = f"steps.resolve.outputs.sync_required == '{value}'"
+            with self.assertRaises(self.validator.ContractError):
+                self.validate(name, workflow)
+
     def test_shallow_checkouts_are_limited_to_transfer_and_aggregation(self):
         for name, jobs in (
             ("agent-rules-update", {"prepare": 1, "publish": 1}),
@@ -1275,6 +1484,41 @@ class WorkflowContractTests(unittest.TestCase):
                     checkout["with"]["fetch-depth"] = 1 - depth
                     with self.assertRaises(self.validator.ContractError):
                         self.validate(name, workflow)
+
+    def test_release_package_verifies_the_selected_commit_before_installing_tools(self):
+        name = "release-package"
+        workflow = self.read_workflow(name)
+        steps = workflow["jobs"]["build"]["steps"]
+        refs, checkout, verify, setup = steps[:4]
+        self.assertEqual(refs.get("id"), "refs")
+        self.assertEqual(
+            checkout["with"]["ref"], "${{ steps.refs.outputs.starter_sha }}"
+        )
+        self.assertEqual(verify["env"]["RELEASE_SHA"], checkout["with"]["ref"])
+        self.assertIn("git rev-parse", verify["run"])
+        self.assertEqual(setup["uses"], self.validator.ACTION_REFS["setup-python"])
+        self.validate(name, workflow)
+        steps[2], steps[3] = setup, verify
+        with self.assertRaises(self.validator.ContractError):
+            self.validate(name, workflow)
+        steps[2], steps[3] = verify, setup
+        checkout["with"]["ref"] = "${{ inputs.tag }}"
+        with self.assertRaises(self.validator.ContractError):
+            self.validate(name, workflow)
+
+    def test_trusted_publication_checks_preserve_both_python_fragments(self):
+        name = "release-package"
+        workflow = self.read_workflow(name)
+        prepare, publish = workflow["jobs"]["publish"]["steps"][-2:]
+        self.assertNotIn("env", prepare)
+        self.assertEqual(publish["id"], "publish")
+        for step in (prepare, publish):
+            normalized = self.validator.normalize_script(step["run"], "bash")
+            self.assertEqual(normalized.count("PYTHON_AST_"), 1)
+        self.validate(name, workflow)
+        publish["run"] = publish["run"].replace("python -I -", "python -")
+        with self.assertRaises(self.validator.ContractError):
+            self.validate(name, workflow)
 
     def test_publication_guards_cannot_be_removed_or_inverted(self):
         mutations = (
@@ -1299,7 +1543,11 @@ class WorkflowContractTests(unittest.TestCase):
         for old, new in mutations:
             with self.subTest(guard=old):
                 workflow = self.read_workflow("release-package")
-                publish = workflow["jobs"]["publish"]["steps"][-1]
+                publish = next(
+                    step
+                    for step in workflow["jobs"]["publish"]["steps"][-2:]
+                    if old in step.get("run", "")
+                )
                 self.assertIn(old, publish["run"])
                 publish["run"] = publish["run"].replace(old, new)
                 with self.assertRaises(self.validator.ContractError):
@@ -1360,6 +1608,12 @@ class WorkflowContractTests(unittest.TestCase):
                 "release-package.yml",
             ),
             ("release-package", "release-checks", '--sha "$RELEASE_SHA"', "--sha HEAD"),
+            (
+                "release-package",
+                "release-checks",
+                '--workflow-id "${workflow_ids[1]}"',
+                '--workflow-id "${workflow_ids[0]}"',
+            ),
             ("release-package", "release-checks", "SECONDS + 1800", "SECONDS + 3600"),
             ("release-package", "release-checks", "timeout 30s gh", "gh"),
             ("agent-rules-update", "prepare", "env -i", "env"),

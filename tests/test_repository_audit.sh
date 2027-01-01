@@ -638,6 +638,7 @@ run_powershell_host_checks() (
   )
   local fixture="${test_temp}/PowerShell host fixture"
   mkdir -p "${fixture}/tools/quality"
+  cp "${source_root}/tools/quality/versions.json" "${fixture}/tools/quality/"
   # This writes literal PowerShell source.
   # shellcheck disable=SC2016
   printf '$null = "valid"\n' >"${fixture}/valid.ps1"
@@ -797,12 +798,12 @@ done
 
 unknown_output="${test_temp}/unknown.out"
 unknown_error="${test_temp}/unknown.err"
-if (
-  cd "${outside_root}"
+unknown_status=0
+(
+  cd "${outside_root}" || exit
   bash "${dispatcher}" unknown >"${unknown_output}" 2>"${unknown_error}"
-); then
-  fail "unknown mode returned success"
-fi
+) || unknown_status=$?
+((unknown_status == 1)) || fail "unknown mode returned ${unknown_status}, expected 1"
 if [[ -s "${unknown_output}" ]]; then
   sed 's/^/  /' "${unknown_output}" >&2
   fail "unknown mode wrote usage to standard output"
@@ -1061,6 +1062,12 @@ tests/test_quality_pre_commit.sh
 tests/test_commit_message_validation.sh
 tests/test_quality_pre_push.sh
 SHELL_BEHAVIOR
+git -C "${source_root}" ls-files -- ':(glob)tests/test_*.sh' >"${test_temp}/tracked-suites"
+while IFS= read -r suite; do
+  if ! grep -Fxq -- "${suite}" "${test_temp}/shell-behavior.expected"; then
+    printf '%s\n' "${suite}" >>"${test_temp}/shell-behavior.expected"
+  fi
+done <"${test_temp}/tracked-suites"
 if ! cmp -s \
   "${test_temp}/shell-behavior.expected" "${shell_behavior_trace}"; then
   diff -u \
@@ -1280,13 +1287,43 @@ set -euo pipefail
 
 printf '%s|%s\n' "${COVERAGE_FILE}" "$*" >>"${QUALITY_COVERAGE_TRACE}"
 if [[ "$1" == json ]]; then
-  printf '%s\n' '{"meta":{"branch_coverage":true},"totals":{"num_statements":100,"covered_lines":100,"num_branches":20,"covered_branches":20}}' >"${COVERAGE_FILE%/.coverage}/coverage.json"
+  "${QUALITY_PROFILE_REAL_PYTHON}" -B - "${COVERAGE_FILE%/.coverage}/coverage.json" <<'PY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+sources = subprocess.check_output(["git", "ls-files", "-z", "--", "tools/*.py"])
+files = {
+    name: {
+        "summary": {"num_statements": 1, "covered_lines": 1},
+        "executed_lines": [1],
+        "missing_lines": [],
+    }
+    for name in sources.decode().split("\0") if name
+}
+report = {
+    "meta": {"branch_coverage": True},
+    "files": files,
+    "totals": {
+        "num_statements": len(files), "covered_lines": len(files),
+        "num_branches": 20, "covered_branches": 20,
+    },
+}
+Path(sys.argv[1]).write_text(json.dumps(report), encoding="utf-8")
+PY
 fi
 if [[ "$1" == run ]]; then
   exit "${QUALITY_COVERAGE_RUN_STATUS:-0}"
 fi
 COVERAGE
 chmod +x "${coverage_bin}/coverage"
+# An activated or local venv would bypass the stub and rerun the Python suite.
+run_with_fixture_path() {
+  local fixture_path="$1"
+  shift
+  VIRTUAL_ENV='' hook_tool_root="${test_temp}" PATH="${fixture_path}" "$@"
+}
 (
   # shellcheck disable=SC1090
   source "${dispatcher}"
@@ -1295,12 +1332,11 @@ chmod +x "${coverage_bin}/coverage"
   # shellcheck disable=SC2034
   audit_temp="${coverage_data}"
   cd "${repository_root}"
-  PATH="${coverage_bin}:${PATH}" \
-    QUALITY_COVERAGE_TRACE="${coverage_trace}" \
-    run_python_coverage
+  QUALITY_COVERAGE_TRACE="${coverage_trace}" \
+    run_with_fixture_path "${coverage_bin}:${PATH}" run_python_coverage
 )
 assert_file_contains "${coverage_trace}" \
-  "${coverage_data}/.coverage|run --rcfile=tools/quality/pyproject.toml"
+  "${coverage_data}/.coverage|run --rcfile=tools/quality/pyproject.toml tools/quality/coverage-artifacts.py tests --output ${coverage_data}/tests.json"
 assert_file_contains "${coverage_trace}" \
   "${coverage_data}/.coverage|report --rcfile=tools/quality/pyproject.toml"
 assert_file_contains "${coverage_trace}" \
@@ -1315,9 +1351,8 @@ coverage_failure_trace="${test_temp}/coverage-failure.trace"
   # shellcheck disable=SC2034
   audit_temp="${coverage_data}"
   cd "${repository_root}"
-  if PATH="${coverage_bin}:${PATH}" \
-    QUALITY_COVERAGE_TRACE="${coverage_failure_trace}" \
-    QUALITY_COVERAGE_RUN_STATUS=7 run_python_coverage; then
+  if QUALITY_COVERAGE_TRACE="${coverage_failure_trace}" QUALITY_COVERAGE_RUN_STATUS=7 \
+    run_with_fixture_path "${coverage_bin}:${PATH}" run_python_coverage; then
     fail "coverage reports masked a failing Python suite in a conditional call"
   else
     coverage_status=$?
@@ -1857,7 +1892,7 @@ if (
   cd "${repository_root}"
   require_command() { :; }
   resolve_command() { printf '%s\n' /bin/true; }
-  PATH="${test_temp}/empty-path" run_fast
+  run_with_fixture_path "${test_temp}/empty-path" run_fast
 ) >"${test_temp}/fast-missing.out" 2>"${fast_missing_error}"; then
   fail "fast accepted missing locked Python quality dependencies"
 fi
@@ -2061,27 +2096,38 @@ hook_output="${test_temp}/hook.out"
 (
   # shellcheck disable=SC1090
   source "${dispatcher}"
+  resolve_validation_scope() { fail "hook dispatch resolved the validation scope"; }
   run_hook_pre_commit() {
     printf 'pre-commit|%s|%s|%s\n' "$#" "${1:-}" "${2:-}"
   }
   run_hook_commit_msg() {
     printf 'commit-msg|%s|%s|%s\n' "$#" "${1:-}" "${2:-}"
+    return 17
   }
   run_hook_pre_push() {
     printf 'pre-push|%s|%s|%s\n' "$#" "${1:-}" "${2:-}"
+    cat
+    return 23
   }
-  main hook-pre-commit "value with spaces" second
-  main hook-commit-msg "value with spaces" second
-  main hook-pre-push "value with spaces" second
+  for hook in pre-commit commit-msg pre-push; do
+    hook_status=0
+    main "hook-${hook}" "value with spaces" second <<<$'first ref\nsecond ref' || hook_status=$?
+    printf 'status|%s\n' "${hook_status}"
+  done
 ) >"${hook_output}"
 cat >"${test_temp}/hook.expected" <<'HOOKS'
 pre-commit|2|value with spaces|second
+status|0
 commit-msg|2|value with spaces|second
+status|17
 pre-push|2|value with spaces|second
+first ref
+second ref
+status|23
 HOOKS
 if ! cmp -s "${test_temp}/hook.expected" "${hook_output}"; then
   diff -u "${test_temp}/hook.expected" "${hook_output}" >&2 || true
-  fail "hook profile arguments were not forwarded exactly"
+  fail "hook dispatch changed arguments, standard input or exit status"
 fi
 
 missing_fixture="${test_temp}/module-missing/tools"

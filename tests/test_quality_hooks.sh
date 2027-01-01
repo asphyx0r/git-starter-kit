@@ -136,9 +136,50 @@ fi
 
 # shellcheck disable=SC1090
 source "${dispatcher}"
+
+check_hook_tool_resolution() {
+  local repository_root="${test_temp}/tool repository"
+  local active="${test_temp}/active environment"
+  local global_bin="${test_temp}/global bin"
+  local external="${repository_root}/tools/quality/external/bin"
+  local venv="${repository_root}/.venv"
+  local -x VIRTUAL_ENV='' OSTYPE=linux-gnu
+  local PATH="${global_bin}:${PATH}"
+  local executable
+  mkdir -p "${global_bin}" "${external}" "${venv}/bin" "${venv}/Scripts" "${active}/bin"
+  for executable in "${global_bin}/ruff" "${venv}/bin/python3" "${venv}/bin/ruff" \
+    "${active}/bin/ruff" "${venv}/Scripts/python.exe" "${venv}/Scripts/ruff.exe" \
+    "${external}/shfmt" "${external}/shellcheck.exe"; do
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${executable}"
+    chmod +x "${executable}"
+  done
+  [[ "$(resolve_hook_python)" == "${venv}/bin/python3" ]] || fail 'local Python ignored'
+  [[ "$(resolve_hook_command python ruff ruff.exe)" == "${venv}/bin/ruff" ]] ||
+    fail 'global Ruff shadowed the local executable'
+  [[ "$(resolve_hook_command registry shfmt shfmt.exe)" == "${external}/shfmt" ]] ||
+    fail 'local shfmt ignored'
+  [[ "$(VIRTUAL_ENV="${active}" resolve_hook_command python ruff ruff.exe)" == "${active}/bin/ruff" ]] ||
+    fail 'explicit environment ignored'
+  OSTYPE=msys
+  [[ "$(resolve_hook_python)" == "${venv}/Scripts/python.exe" ]] || fail 'local Windows Python ignored'
+  [[ "$(resolve_hook_command python ruff ruff.exe)" == "${venv}/Scripts/ruff.exe" ]] ||
+    fail 'local Windows Ruff ignored'
+  [[ "$(resolve_hook_command system shellcheck shellcheck.exe)" == "${external}/shellcheck.exe" ]] ||
+    fail 'local Windows ShellCheck ignored'
+  local caller="${repository_root}"
+  repository_root="${test_temp}/no-local-tools"
+  [[ "$(hook_tool_root="${caller}" resolve_hook_python)" == "${venv}/Scripts/python.exe" ]] ||
+    fail 'project clone lost access to the caller environment'
+  [[ "$(resolve_hook_command python ruff ruff.exe)" == "${global_bin}/ruff" ]] ||
+    fail 'missing local executable did not fall back to PATH'
+}
+
 if [[ "${1:-}" == --security ]]; then
-  scanner_bin="${test_temp}/scanner-bin"
+  check_hook_tool_resolution
+  repository_root="${test_temp}/scanner repository"
+  scanner_bin="${repository_root}/tools/quality/external/bin"
   mkdir -p "${scanner_bin}"
+  cp "${source_root}/tools/quality/versions.json" "${repository_root}/tools/quality/"
   cat >"${scanner_bin}/gitleaks" <<'SCANNER'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -150,14 +191,13 @@ printf '%s\n' "$@" >"${QUALITY_SCANNER_TRACE}"
 exit "${QUALITY_SCANNER_STATUS}"
 SCANNER
   chmod +x "${scanner_bin}/gitleaks"
-  export PATH="${scanner_bin}:${PATH}"
   export QUALITY_SCANNER_VERSION=0.0.0 QUALITY_SCANNER_STATUS=42
   export QUALITY_SCANNER_TRACE="${test_temp}/scanner.trace"
-  repository_root="${source_root}"
   if run_full_secret_scan >"${test_temp}/scanner.out" 2>"${test_temp}/scanner.err"; then
     fail 'full scan accepted unpinned Gitleaks'
   fi
   assert_file_contains "${test_temp}/scanner.err" 'Gitleaks version mismatch'
+  assert_file_contains "${test_temp}/scanner.err" 'found 0.0.0'
   [[ ! -e "${QUALITY_SCANNER_TRACE}" ]] || fail 'wrong scanner version ran'
   QUALITY_SCANNER_VERSION="$(python -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["external"]["gitleaks"]["version"])' "${source_root}/tools/quality/versions.json")"
   scanner_status=0
@@ -166,7 +206,7 @@ SCANNER
   for expected in git --config --redact --no-banner --no-color --log-opts=--all --timeout 300; do
     assert_file_contains "${QUALITY_SCANNER_TRACE}" "${expected}"
   done
-  PATH="${test_temp}" resolve_hook_command registry gitleaks gitleaks.exe \
+  repository_root="${test_temp}" PATH="${test_temp}" resolve_hook_command registry gitleaks gitleaks.exe \
     >"${test_temp}/missing-scanner.out" 2>"${test_temp}/missing-scanner.err" &&
     fail 'missing Gitleaks accepted'
   assert_file_contains "${test_temp}/missing-scanner.err" 'Install the pinned gitleaks version'
@@ -176,10 +216,10 @@ fi
 if [[ "${1:-}" == --selection ]]; then
   assert_selection() {
     local run_python=false run_shell=false run_workflows=false
-    local full_snapshot=false python_modules='' shell_modules=''
+    local python_modules='' shell_modules=''
     classify_hook_path "$1"
     [[ "${python_modules}" == "$2" ]] || fail "wrong modules for $1: ${python_modules}"
-    [[ "${full_snapshot}" == "$3" ]] || fail "wrong export policy for $1"
+    [[ "${run_python}" == "$3" ]] || fail "wrong Python test selection for $1"
     [[ "${run_workflows}" == "$4" ]] || fail "wrong workflow policy for $1"
     if (($# == 5)); then
       [[ "${shell_modules}" == "$5" ]] || fail "wrong shell modules for $1: ${shell_modules}"
@@ -189,7 +229,11 @@ if [[ "${1:-}" == --selection ]]; then
   assert_selection tools/starter_kit_upgrade/planning.py test_starter_kit_upgrade.py true false
   assert_selection tools/git_objects.py '*' true false
   assert_selection tools/process_runner.py '*' true false
-  assert_selection .github/workflows/repository-audit.yml test_workflow_contracts.py true true
+  assert_selection .github/workflows/repository-audit.yml \
+    'test_qualification_workflow.py test_workflow_contracts.py' true true
+  assert_selection .github/workflows/release-package.yml \
+    'test_release_publication.py test_workflow_contracts.py' true true
+  assert_selection .github/workflows/release-artifacts.yml test_workflow_contracts.py true true
   assert_selection tools/historical-release-repair.py test_historical_release_repair.py true false
   assert_selection .github/workflows/historical-release-repair.yml \
     'test_historical_release_publication.py test_workflow_contracts.py' true true
@@ -211,13 +255,40 @@ if [[ "${1:-}" == --selection ]]; then
   assert_selection tools/repository-audit/hooks.sh '*' true false '*'
   assert_selection 'tests/test_with spaces.py' '*' true false '*'
   (
-    run_python=false run_shell=false run_workflows=false full_snapshot=false
+    run_python=false run_shell=false run_workflows=false
     python_modules='' shell_modules=''
     classify_hook_path tests/test_git_init.py
     classify_hook_path tools/initialize-repository.py
     classify_hook_path tools/initialize-repository.py
     [[ "${python_modules}" == 'test_git_init.py test_initialize_repository.py' ]] ||
       fail 'initializer suites were not selected exactly once'
+  )
+  (
+    repository_root="${test_temp}/workflow selection"
+    initialize_fixture "${repository_root}"
+    cd "${repository_root}"
+    mkdir -p .github/workflows
+    printf 'audit\n' >.github/workflows/repository-audit.yml
+    printf 'release\n' >.github/workflows/release-package.yml
+    git add .github
+    git commit -q -m 'test: add workflows'
+    before="$(git rev-parse HEAD)"
+    git mv .github/workflows/repository-audit.yml .github/workflows/renamed.yml
+    git rm -q .github/workflows/release-package.yml
+    git commit -q -m 'test: rename and delete workflows'
+    after="$(git rev-parse HEAD)"
+    run_hook_affected_tests() {
+      [[ "$2" == true && "$3" == false && "$5" == true ]] || fail 'wrong workflow checks'
+      local -a selected_modules
+      read -r -a selected_modules <<<"$4"
+      printf '%s\n' "${selected_modules[@]}" | LC_ALL=C sort >>"${test_temp}/workflows.trace"
+    }
+    printf 'refs/heads/main %s refs/heads/main %s\n' "${after}" "${before}" |
+      run_hook_pre_push origin example
+    printf '%s\n' test_qualification_workflow.py test_release_publication.py test_workflow_contracts.py \
+      >"${test_temp}/workflows.expected"
+    cmp -s "${test_temp}/workflows.expected" "${test_temp}/workflows.trace" ||
+      fail 'workflow deletion and rename must select all affected suites exactly once'
   )
   selected_root="${test_temp}/selected tests"
   mkdir -p "${selected_root}/tests"
@@ -260,15 +331,19 @@ class Remaining(unittest.TestCase):
         with open(os.environ["QUALITY_REMAINING_TRACE"], "a", newline="\n") as trace:
             trace.write("python\n")
 PYTHON
-    cat >tests/test_quality_hooks.sh <<'SHELL_TEST'
+    for suite in test_repository_audit test_agent_rules_transfer test_quality_hooks \
+      test_quality_pre_commit test_commit_message_validation test_quality_pre_push; do
+      printf ':\n' >"tests/${suite}.sh"
+    done
+    cat >tests/test_original.sh <<'SHELL_TEST'
 printf '%s\n' "$0" >>"$QUALITY_REMAINING_TRACE"
 SHELL_TEST
-    cp tests/test_quality_hooks.sh tests/test_remaining.sh
+    cp tests/test_original.sh tests/test_remaining.sh
     git add tests
     git commit -q -m 'test: add original modules'
     before="$(git rev-parse HEAD)"
     git rm -q tests/test_git_init.py
-    git mv tests/test_quality_hooks.sh tests/test_renamed.sh
+    git mv tests/test_original.sh tests/test_renamed.sh
     git commit -q -m 'test: remove and rename modules'
     after="$(git rev-parse HEAD)"
     printf 'refs/heads/main %s refs/heads/main %s\n' "${after}" "${before}" |
@@ -376,7 +451,9 @@ exec "${QUALITY_REAL_PYTHON}" "$@"
 OWNERSHIP_PYTHON
   chmod +x "${ownership_bin}/python"
   run_hook_secret_scan() { return 0; }
-  run_hook_runtime_preflight() { return 0; }
+  run_hook_runtime_preflight() {
+    [[ "${run_quality_declarations:-false}" != true ]] || run_hook_quality_declarations "$@"
+  }
   run_hook_markdown() {
     shift
     printf '%s\n' "$@" >"${test_temp}/ownership.markdown"
@@ -458,6 +535,7 @@ fi
 
 affected_root="${test_temp}/affected-root"
 affected_bin="${test_temp}/affected-bin"
+initialize_fixture "${affected_root}"
 mkdir -p "${affected_root}/tests" "${affected_bin}"
 cat >"${affected_bin}/python" <<'PYTHON'
 #!/usr/bin/env bash
@@ -486,6 +564,7 @@ fi
 SHELL_TEST
   chmod +x "${affected_root}/tests/${shell_test}"
 done
+git -C "${affected_root}" add tests
 
 family_timeout_trace="${test_temp}/family-timeout.trace"
 export QUALITY_PY_TRACE="${test_temp}/family-python.trace"
@@ -512,12 +591,12 @@ if ! cmp -s \
   fail "affected Python and shell families did not receive separate 900-second timeouts"
 fi
 cat >"${test_temp}/family-shell.expected" <<'EOF'
-test_quality_hooks.sh
-test_commit_message_validation.sh
-test_quality_pre_commit.sh
-test_quality_pre_push.sh
 test_repository_audit.sh
 test_agent_rules_transfer.sh
+test_quality_hooks.sh
+test_quality_pre_commit.sh
+test_commit_message_validation.sh
+test_quality_pre_push.sh
 EOF
 if ! cmp -s "${test_temp}/family-shell.expected" "${QUALITY_SHELL_TRACE}"; then
   fail 'wildcard selection did not run all six shell suites exactly once'
@@ -600,16 +679,7 @@ for failed_shell_position in 1 2 3 4 5 6; do
   shell_call_trace="${test_temp}/shell-${failed_shell_position}.trace"
   : >"${shell_call_trace}"
   shell_failure_status=$((46 + failed_shell_position))
-  failed_shell_test="$(
-    sed -n "${failed_shell_position}p" <<'EOF'
-test_quality_hooks.sh
-test_commit_message_validation.sh
-test_quality_pre_commit.sh
-test_quality_pre_push.sh
-test_repository_audit.sh
-test_agent_rules_transfer.sh
-EOF
-  )"
+  failed_shell_test="$(sed -n "${failed_shell_position}p" "${test_temp}/family-shell.expected")"
   affected_shell_status=0
   (
     timeout() {
@@ -671,7 +741,7 @@ assert_hook_path_flags() {
   local expected_shell="$3"
   local run_python=false
   local run_shell=false
-  local run_workflows=false full_snapshot=false python_modules=''
+  local run_workflows=false python_modules=''
 
   classify_hook_path "${path}"
   if [[ "${run_python}" != "${expected_python}" ||
@@ -718,7 +788,7 @@ if grep -F "pinned shellcheck" \
   "${test_temp}/missing-shellcheck.err" >/dev/null; then
   fail "ShellCheck diagnostic incorrectly described it as registry-pinned"
 fi
-if PATH="${missing_command_path}" resolve_hook_command python ruff ruff.exe \
+if VIRTUAL_ENV='' PATH="${missing_command_path}" resolve_hook_command python ruff ruff.exe \
   >"${test_temp}/missing-ruff.out" 2>"${test_temp}/missing-ruff.err"; then
   fail "Ruff resolver accepted a missing command"
 fi
@@ -753,7 +823,9 @@ initialize_repository_root() {
 initialize_repository_root
 
 # These validators are traces; real version probes have dedicated integration tests.
-run_hook_runtime_preflight() { return 0; }
+run_hook_runtime_preflight() {
+  [[ "${run_quality_declarations:-false}" != true ]] || run_hook_quality_declarations "$@"
+}
 
 empty_output="${test_temp}/empty.out"
 empty_error="${test_temp}/empty.err"
